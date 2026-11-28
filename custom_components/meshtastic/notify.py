@@ -239,11 +239,16 @@ async def _add_channel_entities(
     ]
     platform = entity_platform.async_get_current_platform()
     entity_registry = er.async_get(hass)
-    # Routes this gateway left on entities of other gateways may point at channels that changed, so drop them
-    # and let the channels it has now add theirs back.
-    for existing in platform.domain_entities.values():
-        if isinstance(existing, MeshtasticChannelNotify):
-            existing.remove_gateway(gateway["num"])
+
+    @callback
+    def _remove_gateway_routes() -> None:
+        for existing in platform.domain_entities.values():
+            if isinstance(existing, MeshtasticChannelNotify):
+                existing.remove_gateway(gateway["num"])
+
+    # A gateway that unloads or reloads may come back with other channels, so it takes its routes off entities of
+    # other gateways and the channels it has then add theirs back.
+    config_entry.async_on_unload(_remove_gateway_routes)
     _migrate_legacy_channel_unique_ids(entity_registry, channels, entities)
     new_entities = []
     for e in entities:

@@ -275,9 +275,13 @@ async def test_a_gateway_that_renames_a_channel_it_shares_leaves_no_stale_route(
         await hass.async_block_till_done()
         assert routes_of(hass, channel_unique_id(on_a)) == {GATEWAY_NUM: 1, B_NUM: 0}
 
+        assert await hass.config_entries.async_unload(entry_b.entry_id)
+        await hass.async_block_till_done()
+        assert routes_of(hass, channel_unique_id(on_a)) == {GATEWAY_NUM: 1}
+
         renamed = channel(0, "Beta", DEFAULT_KEY)
         serve_channels(client_b, [renamed])
-        assert await hass.config_entries.async_reload(entry_b.entry_id)
+        assert await hass.config_entries.async_setup(entry_b.entry_id)
         await hass.async_block_till_done()
 
     assert routes_of(hass, channel_unique_id(on_a)) == {GATEWAY_NUM: 1}
