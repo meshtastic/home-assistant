@@ -295,7 +295,7 @@ async def test_empty_environment_telemetry_emits_event(hass: HomeAssistant) -> N
     node = SimpleNamespace(id=PEER_NUM, long_name="Peer")
 
     await client._on_telemetry(node, {"environmentMetrics": {}})
-
+    await hass.async_block_till_done()
     assert len(events) == 1
     assert events[0]["data"] == {}
     assert events[0]["telemetry_type"] == EventMeshtasticApiTelemetryType.ENVIRONMENT_METRICS
