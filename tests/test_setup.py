@@ -299,3 +299,36 @@ async def test_empty_environment_telemetry_emits_event(hass: HomeAssistant) -> N
     assert len(events) == 1
     assert events[0]["data"] == {}
     assert events[0]["telemetry_type"] == EventMeshtasticApiTelemetryType.ENVIRONMENT_METRICS
+
+
+async def test_environment_sensor_becomes_unavailable_and_recovers(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    fake_client.nodes[PEER_NUM]["environmentMetrics"] = {"distance": 121}
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    entry.runtime_data.coordinator.async_set_updated_data(dict(fake_client.nodes))
+    await hass.async_block_till_done()
+
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, f"{entry.entry_id}_sensor_{PEER_NUM}_environment_distance"
+    )
+    assert entity_id is not None
+
+    assert hass.states.get(entity_id).state == "121"
+    assert hass.states.get(entity_id).state != "unavailable"
+
+    fake_client.nodes[PEER_NUM]["environmentMetrics"] = {}
+    entry.runtime_data.coordinator.async_set_updated_data(dict(fake_client.nodes))
+    await hass.async_block_till_done()
+
+    assert hass.states.get(entity_id).state == "unavailable"
+
+    fake_client.nodes[PEER_NUM]["environmentMetrics"] = {"distance": 131}
+    entry.runtime_data.coordinator.async_set_updated_data(dict(fake_client.nodes))
+    await hass.async_block_till_done()
+
+    assert hass.states.get(entity_id).state == "131"
+    assert hass.states.get(entity_id).state != "unavailable"

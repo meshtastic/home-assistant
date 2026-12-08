@@ -108,6 +108,10 @@ class MeshtasticSensor(MeshtasticNodeEntity, SensorEntity):
         if self.entity_description.attributes_fn is not None:
             self._attr_extra_state_attributes = self.entity_description.attributes_fn(self)
 
+    @property
+    def available(self) -> bool:
+        return super().available and self._attr_available
+
 
 def _build_node_sensors(
     nodes: Mapping[int, Mapping[str, Any]], runtime_data: MeshtasticData
