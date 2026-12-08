@@ -110,7 +110,9 @@ class MeshtasticSensor(MeshtasticNodeEntity, SensorEntity):
 
     @property
     def available(self) -> bool:
-        return super().available and self._attr_available
+        return super().available and (
+            self._attr_available if self.entity_description.key.startswith("environment_") else True
+        )
 
 
 def _build_node_sensors(
