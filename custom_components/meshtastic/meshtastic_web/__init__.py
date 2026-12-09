@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlencode
 
 import homeassistant.helpers.entity_registry as er
-import voluptuous as vol
+import probatio as vol
 from aiohttp import web
 from google.protobuf import message
 from homeassistant.components import websocket_api

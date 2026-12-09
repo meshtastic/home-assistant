@@ -8,7 +8,7 @@ import typing
 from abc import ABC, abstractmethod
 from enum import StrEnum
 
-import voluptuous as vol
+import probatio as vol
 from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity

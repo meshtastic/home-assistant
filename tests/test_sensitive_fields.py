@@ -19,7 +19,7 @@ from .conftest import GATEWAY_NUM
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from pytest_homeassistant.common import MockConfigEntry
 
 SECRET_VALUES = ("secret", "wifi-password", "mqtt-password", "123456", "c2VjcmV0")
 

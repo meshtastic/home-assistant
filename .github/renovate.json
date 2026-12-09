@@ -22,7 +22,7 @@
     {
       "description": "These pins are taken from the pinned Home Assistant release and move by hand with it, never on their own",
       "matchManagers": ["pep621"],
-      "matchPackageNames": ["pytest-homeassistant-custom-component", "protobuf", "josepy", "bleak", "serialx"],
+      "matchPackageNames": ["pytest-homeassistant", "protobuf", "josepy", "bleak", "serialx"],
       "enabled": false
     },
     {

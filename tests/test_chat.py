@@ -10,10 +10,10 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
+import probatio as vol
 import pytest
-import voluptuous as vol
 from homeassistant.helpers import device_registry as dr
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_capture_events
+from pytest_homeassistant.common import MockConfigEntry, async_capture_events
 
 from custom_components.meshtastic.aiomeshtastic.connection import ClientApiConnection
 from custom_components.meshtastic.aiomeshtastic.errors import MeshRoutingError, MeshtasticError
@@ -48,7 +48,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
 
     from homeassistant.core import HomeAssistant
-    from pytest_homeassistant_custom_component.typing import WebSocketGenerator
+    from pytest_homeassistant.typing import WebSocketGenerator
 
     ChatSetup = tuple[MockConfigEntry, MeshtasticChat, "FakeClient"]
 

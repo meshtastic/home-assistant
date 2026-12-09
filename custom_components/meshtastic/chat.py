@@ -16,7 +16,7 @@ import uuid
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
-import voluptuous as vol
+import probatio as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
@@ -511,7 +511,7 @@ class MeshtasticChat:
         return targets
 
     def _device_id(self, node_id: int) -> str | None:
-        device = dr.async_get(self.hass).async_get_device(identifiers={(DOMAIN, str(node_id))})
+        device = dr.async_get(self.hass).async_get_device_by_identifier((DOMAIN, str(node_id)), self.entry.entry_id)
         return device.id if device else None
 
     async def _async_get_channel(self, index: int) -> Mapping[str, Any] | None:
@@ -1053,7 +1053,7 @@ class MeshtasticChat:
         entity_id = entity_registry.async_get_entity_id(DOMAIN, DOMAIN, unique_id)
         if entity_id is None:
             return
-        device = dr.async_get(self.hass).async_get_device(identifiers={(DOMAIN, str(gateway_id))})
+        device = dr.async_get(self.hass).async_get_device_by_identifier((DOMAIN, str(gateway_id)), self.entry.entry_id)
         log_event: MeshtasticDomainMessageLogEventData = {
             "entity_id": entity_id,
             "device_id": device.id if device else None,

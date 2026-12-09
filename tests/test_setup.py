@@ -27,7 +27,7 @@ from .conftest import GATEWAY_NUM, PEER_NUM, FakeClient, make_node
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from pytest_homeassistant.common import MockConfigEntry
 
 OTHER_NUM = 0x33333333
 
@@ -124,7 +124,7 @@ async def test_entities_attach_to_the_config_entry_and_device_without_a_warning(
     await hass.async_block_till_done()
 
     assert "attach a device to an entity" not in caplog.text
-    gateway_device = dr.async_get(hass).async_get_device({(DOMAIN, str(GATEWAY_NUM))})
+    gateway_device = dr.async_get(hass).async_get_device_by_identifier((DOMAIN, str(GATEWAY_NUM)), entry.entry_id)
     registry = er.async_get(hass)
     for unique_id in (
         f"{entry.entry_id}_gateway_{GATEWAY_NUM}",

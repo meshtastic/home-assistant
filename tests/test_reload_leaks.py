@@ -17,7 +17,7 @@ from custom_components.meshtastic.api import EVENT_MESHTASTIC_API_NODE_UPDATED
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from pytest_homeassistant.common import MockConfigEntry
 
 
 @pytest.mark.usefixtures("fake_client")
