@@ -65,7 +65,7 @@ def async_describe_events(
 
         if from_name := event.data.get(EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_FROM_NAME):
             device_name = from_name
-        elif device := device_registry.devices.get(event.data[ATTR_DEVICE_ID]):
+        elif (device_id := event.data[ATTR_DEVICE_ID]) and (device := device_registry.async_get(device_id)):
             device_name = device.name
         else:
             device_name = "?"

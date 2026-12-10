@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-import voluptuous as vol
+import probatio as vol
 from homeassistant.components.device_automation import (
     DEVICE_TRIGGER_BASE_SCHEMA,
     InvalidDeviceAutomationConfig,
@@ -74,7 +74,7 @@ async def async_get_triggers(hass: HomeAssistant, device_id: str) -> list:
     entity_registry = er.async_get(hass)
     device = device_registry.async_get(device_id)
     assert device is not None  # noqa: S101 - dereferenced on the next line
-    is_gateway = device.via_device_id is None
+    is_gateway = isinstance(device, dr.DeviceEntry) and device.via_device_id is None
     triggers = []
 
     def add_trigger(trigger_type: str, entity_id: str | None = None) -> None:

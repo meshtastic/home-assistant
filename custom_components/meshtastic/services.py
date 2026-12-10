@@ -7,7 +7,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, cast
 
-import voluptuous as vol
+import probatio as vol
 from homeassistant.core import (
     HomeAssistant,
     ServiceCall,
@@ -288,8 +288,11 @@ async def _setup_service_send_direct_message_handler(
         if to_node_id == gateway_node["num"]:
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="direct_message_to_self")
 
-        if device_entry.via_device_id:
-            gateway_device_entry = device_registry.async_get(device_entry.via_device_id)
+        parent_device_id = (
+            device_entry.via_device_id if isinstance(device_entry, dr.DeviceEntry) else device_entry.parent_device_id
+        )
+        if parent_device_id:
+            gateway_device_entry = device_registry.async_get(parent_device_id)
             assert gateway_device_entry is not None  # noqa: S101 - dereferenced on the next line
             gateway_node_id = next((int(i[1]) for i in gateway_device_entry.identifiers if i[0] == DOMAIN), None)
             if gateway_node_id != gateway_node["num"]:

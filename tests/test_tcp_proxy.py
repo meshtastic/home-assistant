@@ -343,7 +343,7 @@ async def test_client_arriving_during_stop_is_refused(proxy: server.MeshtasticTc
     assert proxy._clients == {}
 
 
-@pytest.mark.usefixtures("socket_enabled")  # pytest-homeassistant-custom-component blocks sockets
+@pytest.mark.usefixtures("socket_enabled")  # pytest-homeassistant blocks sockets
 async def test_loopback_bootstrap_and_disconnect() -> None:
     """Real asyncio server, socket and framing on loopback; only the upstream interface is faked."""
     proxy = server.MeshtasticTcpProxy(FakeInterface(), host="127.0.0.1")

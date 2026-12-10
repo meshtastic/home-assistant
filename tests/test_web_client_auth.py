@@ -34,8 +34,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
     from homeassistant.core import HomeAssistant
-    from pytest_homeassistant_custom_component.common import MockConfigEntry, MockUser
-    from pytest_homeassistant_custom_component.typing import ClientSessionGenerator, WebSocketGenerator
+    from pytest_homeassistant.common import MockConfigEntry, MockUser
+    from pytest_homeassistant.typing import ClientSessionGenerator, WebSocketGenerator
 
     from .conftest import FakeClient
 

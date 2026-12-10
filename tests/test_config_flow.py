@@ -34,7 +34,7 @@ from .conftest import GATEWAY_KEY, GATEWAY_NUM, HOST, PEER_NUM, canonical, make_
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from pytest_homeassistant.common import MockConfigEntry
 
 NEW_HOST = "192.0.2.99"
 

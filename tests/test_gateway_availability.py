@@ -15,7 +15,7 @@ import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityDescription
 from homeassistant.util import dt as dt_util
-from pytest_homeassistant_custom_component.common import MockConfigEntry, async_fire_time_changed
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.meshtastic.aiomeshtastic import interface as interface_module
 from custom_components.meshtastic.aiomeshtastic.interface import ConnectionState, MeshInterface

@@ -10,13 +10,13 @@ import re
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
+import probatio as vol
 import pytest
-import voluptuous as vol
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant_custom_component.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.meshtastic.aiomeshtastic.interface import ConnectionState
 from custom_components.meshtastic.api import MeshtasticApiClientError
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
     from homeassistant.core import HomeAssistant
-    from pytest_homeassistant_custom_component.typing import ClientSessionGenerator
+    from pytest_homeassistant.typing import ClientSessionGenerator
 
 
 class FakeApiClient(FakeClient):

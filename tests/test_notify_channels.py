@@ -32,7 +32,7 @@ from .conftest import GATEWAY_NUM, FakeClient, make_entry, make_node, make_nodes
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant, ServiceCall
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
+    from pytest_homeassistant.common import MockConfigEntry
 
 DEFAULT_KEY = "AQ=="
 OTHER_KEY = "Ag=="

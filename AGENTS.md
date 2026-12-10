@@ -72,7 +72,7 @@ coordinator.py the node database as coordinator data, keyed by node number
 ## Commands
 
 ```sh
-scripts/setup                 # uv sync --group dev --group test (Home Assistant 2026.8; ruff as pinned in the dev group)
+scripts/setup                 # uv sync --group dev --group test (Home Assistant 2026.12; ruff as pinned in the dev group)
 scripts/lint                  # ruff format . && ruff check . --fix
 uv run ruff check . && uv run ruff format --check .   # what CI runs
 uv run mypy                   # type check, also in CI; config in pyproject.toml
@@ -83,7 +83,7 @@ uv run --no-default-groups --group protobuf bash scripts/generate_protobufs   # 
 scripts/build_web_client vX.Y.Z   # rebuild the bundled web client from a meshtastic/web tag with scripts/web-client/patches
 ```
 
-`hacs.json` sets the minimum Home Assistant version (2026.8.0), which the `dev` group in `pyproject.toml` pins for
+`hacs.json` sets the minimum Home Assistant version (2026.12.1), which the `dev` group in `pyproject.toml` pins for
 development; the code also runs on current releases, so check deprecations against both. Devices are
 per config entry from 2026.8, so look them up with `async_get_device_by_identifier(identifier, entry_id)`.
 
@@ -101,6 +101,6 @@ per config entry from 2026.8, so look them up with `async_get_device_by_identifi
 - Renovate opens the dependency bumps (`.github/renovate.json`) and merges its own minor, patch, pin, digest and
   lock file updates through GitHub auto-merge once the required checks pass; a major update waits for a
   maintainer. A `homeassistant` bump waits for approval on the dependency dashboard issue and is merged by
-  hand; the pins taken from that release (`pytest-homeassistant-custom-component`,
+  hand; the pins taken from that release (`pytest-homeassistant`,
   `protobuf`, `josepy`, `bleak`, `serialx`, the devcontainer's Python) are never bumped by Renovate and move
   by hand with it. Nor are `grpcio-tools` and `mypy-protobuf`, which move only with a protobuf regeneration.
