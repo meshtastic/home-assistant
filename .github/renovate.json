@@ -4,14 +4,32 @@
   "extends": ["config:recommended", ":semanticCommits", ":dependencyDashboard"],
   "labels": ["dependencies"],
   "pep621": { "enabled": true },
-  "lockFileMaintenance": { "enabled": true },
+  "lockFileMaintenance": { "enabled": true, "automerge": true },
   "github-actions": { "pinDigests": true },
   "packageRules": [
     {
-      "description": "The minimum Home Assistant version moves only on purpose, from the dependency dashboard",
+      "description": "Automerge non-major updates for stable versions",
+      "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
+      "matchCurrentVersion": "!/^0/",
+      "automerge": true
+    },
+    {
+      "description": "Automerge patch updates for unstable (0.x) versions",
+      "matchUpdateTypes": ["patch", "pin", "digest"],
+      "matchCurrentVersion": "/^0/",
+      "automerge": true
+    },
+    {
+      "description": "Automerge pins and digests regardless of version",
+      "matchUpdateTypes": ["pin", "digest"],
+      "automerge": true
+    },
+    {
+      "description": "The minimum Home Assistant version moves only on purpose, from the dependency dashboard, and is merged by hand",
       "matchManagers": ["pep621"],
       "matchPackageNames": ["homeassistant"],
-      "dependencyDashboardApproval": true
+      "dependencyDashboardApproval": true,
+      "automerge": false
     },
     {
       "description": "These pins are taken from the pinned Home Assistant release and move by hand with it, never on their own",
