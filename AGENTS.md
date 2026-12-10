@@ -95,8 +95,8 @@ per config entry from 2026.8, so look them up with `async_get_device_by_identifi
 - Fork pull requests from first-time contributors wait for a maintainer to approve their workflow runs.
 - Contributors sign the CLA; the CLA assistant check is not required, so Renovate pull requests merge with it pending.
 - `main` takes changes through the merge queue, squash-merged with Conventional titles. Ruff, Pytest, HACS
-  Validation and Hassfest Validation are required, and the queue refuses a pull request without an approving review
-  from someone with write access, so a maintainer's own pull request merges by ruleset bypass instead.
+  Validation and Hassfest Validation are required; an approving review is not, so a maintainer's own pull request
+  goes through the queue like any other.
   Enqueue only once those four are green (the CLA check may still be pending).
 - Renovate opens the dependency bumps (`.github/renovate.json`) and merges its own minor, patch, pin, digest and
   lock file updates through GitHub auto-merge once the required checks pass; a major update, or a minor update
