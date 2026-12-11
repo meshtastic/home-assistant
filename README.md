@@ -40,7 +40,7 @@ For more details, see the [documentation](#documentation).
 
 ### Recommended: Marketplace or HACS
 
-Home Assistant includes the Marketplace (**Settings** > **Marketplace**), which replaces HACS. The minimum Home Assistant version is 2026.12.1.
+Home Assistant includes the Marketplace (**Settings** > **Marketplace**), which replaces HACS. The minimum Home Assistant version is 2026.12.2.
 
 1. Search for **Meshtastic** in the Marketplace or HACS, or open it directly. On 2026.11 and newer: [![Open the repository in the Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=meshtastic&repository=home-assistant&category=integration) On any version, this link opens the Marketplace (2026.11 and newer) or HACS (older): [![Open the repository](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=meshtastic&repository=home-assistant&category=integration)
 2. Install the integration.
@@ -101,7 +101,7 @@ A Bluetooth connection never starts by pairing. When the radio rejects the first
   ```
 - **Random PIN:** not supported on either backend, since the PIN shown on the radio cannot be entered. Set the radio's Bluetooth pairing mode to a fixed PIN or No PIN.
 
-USB auto-discovery matches nRF52 based radios. ESP32, RP2040 and CH340 boards share their USB IDs with unrelated devices, so those radios are added by entering the serial port by hand. Firmware 2.8 renumbering is handled, see [Node numbers on firmware 2.8](#node-numbers-on-firmware-28). The minimum Home Assistant version is 2026.12.1.
+USB auto-discovery matches nRF52 based radios. ESP32, RP2040 and CH340 boards share their USB IDs with unrelated devices, so those radios are added by entering the serial port by hand. Firmware 2.8 renumbering is handled, see [Node numbers on firmware 2.8](#node-numbers-on-firmware-28). The minimum Home Assistant version is 2026.12.2.
 
 
 ## Supported Platforms

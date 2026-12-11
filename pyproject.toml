@@ -10,7 +10,7 @@ dependencies = []
 [tool.uv]
 package = false
 default-groups = ["dev", "test"]
-# grpcio-tools 1.68.1 needs protobuf<6, Home Assistant 2026.12.1 pins protobuf==7.36.0
+# grpcio-tools 1.68.1 needs protobuf<6, Home Assistant 2026.12.2 pins protobuf==7.36.0
 conflicts = [
   [{ group = "protobuf" }, { group = "dev" }],
   [{ group = "protobuf" }, { group = "test" }],
@@ -19,7 +19,7 @@ conflicts = [
 [dependency-groups]
 dev = [
   "colorlog==6.12.0",
-  "homeassistant==2026.12.1",
+  "homeassistant==2026.12.2",
   "ruff==0.17.7",
   "mypy",
   "types-protobuf",
@@ -33,9 +33,9 @@ test = [
   "pytest",
   "pytest-asyncio",
   "pytest-cov",
-  # tied to homeassistant==2026.12.1 in the dev group
-  "pytest-homeassistant==2026.12.1",
-  # Home Assistant 2026.12.1's own constraint
+  # tied to homeassistant==2026.12.2 in the dev group
+  "pytest-homeassistant==2026.12.2",
+  # Home Assistant 2026.12.2's own constraint
   "protobuf==7.36.0",
 ]
 protobuf = [
