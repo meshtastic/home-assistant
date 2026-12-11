@@ -83,7 +83,7 @@ uv run --no-default-groups --group protobuf bash scripts/generate_protobufs   # 
 scripts/build_web_client vX.Y.Z   # rebuild the bundled web client from a meshtastic/web tag with scripts/web-client/patches
 ```
 
-`hacs.json` sets the minimum Home Assistant version (2026.12.1), which the `dev` group in `pyproject.toml` pins for
+`hacs.json` sets the minimum Home Assistant version (2026.12.2), which the `dev` group in `pyproject.toml` pins for
 development; the code also runs on current releases, so check deprecations against both. Devices are
 per config entry from 2026.8, so look them up with `async_get_device_by_identifier(identifier, entry_id)`.
 
