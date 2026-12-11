@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -18,6 +19,7 @@ from custom_components.meshtastic import services
 from custom_components.meshtastic.api import (
     EVENT_MESHTASTIC_API_TELEMETRY,
     EventMeshtasticApiTelemetryType,
+    MeshtasticApiClient,
     MeshtasticApiClientError,
 )
 from custom_components.meshtastic.const import DOMAIN
@@ -248,3 +250,85 @@ async def test_air_quality_telemetry_events_update_the_coordinator(hass: HomeAss
     await hass.async_block_till_done()
 
     assert entry.runtime_data.coordinator.data[PEER_NUM]["airQualityMetrics"] == {"pm25Standard": 15}
+
+
+@pytest.mark.usefixtures("fake_client")
+async def test_environment_telemetry_clears_stale_metrics(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    hass.bus.async_fire(
+        EVENT_MESHTASTIC_API_TELEMETRY,
+        {
+            "config_entry_id": entry.entry_id,
+            "node": PEER_NUM,
+            "data": {"temperature": 25},
+            "telemetry_type": EventMeshtasticApiTelemetryType.ENVIRONMENT_METRICS,
+        },
+    )
+    await hass.async_block_till_done()
+
+    assert entry.runtime_data.coordinator.data[PEER_NUM]["environmentMetrics"] == {"temperature": 25}
+
+    hass.bus.async_fire(
+        EVENT_MESHTASTIC_API_TELEMETRY,
+        {
+            "config_entry_id": entry.entry_id,
+            "node": PEER_NUM,
+            "data": {},
+            "telemetry_type": EventMeshtasticApiTelemetryType.ENVIRONMENT_METRICS,
+        },
+    )
+    await hass.async_block_till_done()
+
+    assert entry.runtime_data.coordinator.data[PEER_NUM]["environmentMetrics"] == {}
+
+
+async def test_empty_environment_telemetry_emits_event(hass: HomeAssistant) -> None:
+    events = []
+    hass.bus.async_listen(EVENT_MESHTASTIC_API_TELEMETRY, lambda event: events.append(event.data))
+
+    client = MeshtasticApiClient.__new__(MeshtasticApiClient)
+    client._hass = hass
+    client._config_entry_id = "test_entry"
+
+    node = SimpleNamespace(id=PEER_NUM, long_name="Peer")
+
+    await client._on_telemetry(node, {"environmentMetrics": {}})
+    await hass.async_block_till_done()
+    assert len(events) == 1
+    assert events[0]["data"] == {}
+    assert events[0]["telemetry_type"] == EventMeshtasticApiTelemetryType.ENVIRONMENT_METRICS
+
+
+async def test_environment_sensor_becomes_unavailable_and_recovers(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    fake_client.nodes[PEER_NUM]["environmentMetrics"] = {"distance": 121}
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    entry.runtime_data.coordinator.async_set_updated_data(dict(fake_client.nodes))
+    await hass.async_block_till_done()
+
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, f"{entry.entry_id}_sensor_{PEER_NUM}_environment_distance"
+    )
+    assert entity_id is not None
+
+    assert hass.states.get(entity_id).state == "121"
+    assert hass.states.get(entity_id).state != "unavailable"
+
+    fake_client.nodes[PEER_NUM]["environmentMetrics"] = {}
+    entry.runtime_data.coordinator.async_set_updated_data(dict(fake_client.nodes))
+    await hass.async_block_till_done()
+
+    assert hass.states.get(entity_id).state == "unavailable"
+
+    fake_client.nodes[PEER_NUM]["environmentMetrics"] = {"distance": 131}
+    entry.runtime_data.coordinator.async_set_updated_data(dict(fake_client.nodes))
+    await hass.async_block_till_done()
+
+    assert hass.states.get(entity_id).state == "131"
+    assert hass.states.get(entity_id).state != "unavailable"
