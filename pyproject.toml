@@ -19,7 +19,7 @@ conflicts = [
 [dependency-groups]
 dev = [
   "colorlog==6.12.0",
-  "homeassistant==2026.12.1",
+  "homeassistant==2026.12.2",
   "ruff==0.17.7",
   "mypy",
   "types-protobuf",
