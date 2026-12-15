@@ -139,6 +139,9 @@ There are triggers when messages have been sent or have been received.
 Gateway nodes offer more triggers than other nodes. You can further refine the triggers to only fire when a message was 
 sent/received on a particular channel or as direct message.
 
+In the automation, `trigger.event.data` holds the message's `message`, `message_id`, `reply_id` (empty unless it
+is a reply) and `is_reaction`, so an action can reply or react to it.
+
 For anything the device triggers don't cover, use the [events](#events) below with a "Manual Events" trigger.
 
 #### Actions
@@ -234,6 +237,35 @@ the message is an emoji reaction to that message. `beacon` holds `message` and, 
       ack: true
       channel: meshtastic.gateway_brig_channel_primary
       message: 'ECHO: {{ trigger.event.data.message }}'
+  mode: single
+```
+</details>
+
+<details>
+<summary>React to every message in a channel with a 👋 emoji</summary>
+
+```yaml
+- id: '1757011496522'
+  alias: React to every message in a channel with a 👋 emoji
+  description: ''
+  triggers:
+  - domain: meshtastic
+    device_id: 16efde6990a6a09903153abb8624fe38
+    type: channel_message.received
+    entity_id: meshtastic.gateway_brig_channel_primary
+    trigger: device
+  conditions:
+  - alias: Do not react to reactions
+    condition: template
+    value_template: '{{ not trigger.event.data.is_reaction }}'
+  actions:
+  - action: meshtastic.broadcast_channel_message
+    data:
+      ack: false
+      channel: meshtastic.gateway_brig_channel_primary
+      message: 👋
+      reply_id: '{{ trigger.event.data.message_id }}'
+      is_reaction: true
   mode: single
 ```
 </details>
