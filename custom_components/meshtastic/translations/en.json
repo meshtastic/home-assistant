@@ -254,7 +254,7 @@
         },
         "reply_id": {
           "name": "Reply ID",
-          "description": "A message ID to reply to."
+          "description": "The message_id of the message to reply or react to, as the device trigger and the meshtastic_api_text_message event give it."
         },
         "is_reaction": {
           "name": "Send as Reaction",
@@ -280,7 +280,7 @@
         },
         "reply_id": {
           "name": "Reply ID",
-          "description": "A message ID to reply to."
+          "description": "The message_id of the message to reply or react to, as the device trigger and the meshtastic_api_text_message event give it."
         },
         "is_reaction": {
           "name": "Send as Reaction",
@@ -306,7 +306,7 @@
         },
         "reply_id": {
           "name": "Reply ID",
-          "description": "A message ID to reply to."
+          "description": "The message_id of the message to reply or react to, as the device trigger and the meshtastic_api_text_message event give it."
         },
         "is_reaction": {
           "name": "Send as Reaction",

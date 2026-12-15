@@ -60,6 +60,10 @@ from .const import (
 )
 from .data import DATA_COMPONENT, MeshtasticConfigEntry
 
+# a mesh packet id is never 0; 0 in the protobuf means "not a reply", so it would send a plain message or a reaction to
+# no message
+_REPLY_ID_SCHEMA = vol.All(vol.Coerce(int), vol.Range(min=1))
+
 SERVICE_SEND_TEXT_SCHEMA = vol.Schema(
     {
         vol.Required(ATTR_SERVICE_SEND_TEXT_DATA_TEXT): cv.string,
@@ -68,7 +72,7 @@ SERVICE_SEND_TEXT_SCHEMA = vol.Schema(
         vol.Optional(ATTR_SERVICE_DATA_CHANNEL): cv.string,
         vol.Required(ATTR_SERVICE_DATA_ACK, default=False): cv.boolean,
         vol.Optional(ATTR_SERVICE_SEND_TEXT_DATA_SENT_BY): vol.All(cv.string, vol.Length(max=CHAT_SENT_BY_MAX_LENGTH)),
-        vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): cv.positive_int,
+        vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): _REPLY_ID_SCHEMA,
         vol.Optional(ATTR_SERVICE_DATA_IS_REACTION, default=False): cv.boolean,
     }
 )
@@ -78,7 +82,7 @@ SERVICE_SEND_DIRECT_MESSAGE_SCHEMA = vol.Schema(
         vol.Required(ATTR_SERVICE_DATA_TO): cv.string,
         vol.Required(ATTR_SERVICE_SEND_DIRECT_MESSAGE_DATA_MESSAGE): cv.string,
         vol.Required(ATTR_SERVICE_DATA_ACK, default=True): cv.boolean,
-        vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): cv.positive_int,
+        vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): _REPLY_ID_SCHEMA,
         vol.Optional(ATTR_SERVICE_DATA_IS_REACTION, default=False): cv.boolean,
     }
 )
@@ -88,7 +92,7 @@ SERVICE_BROADCAST_CHANNEL_MESSAGE_SCHEMA = vol.Schema(
         vol.Required(ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_CHANNEL): cv.string,
         vol.Required(ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_MESSAGE): cv.string,
         vol.Required(ATTR_SERVICE_DATA_ACK, default=True): cv.boolean,
-        vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): cv.positive_int,
+        vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): _REPLY_ID_SCHEMA,
         vol.Optional(ATTR_SERVICE_DATA_IS_REACTION, default=False): cv.boolean,
     }
 )

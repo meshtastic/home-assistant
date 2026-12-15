@@ -137,6 +137,9 @@ class MeshtasticDomainEventType(enum.StrEnum):
 
 
 EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE: Final = "message"
+EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID: Final = "message_id"
+EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID: Final = "reply_id"
+EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION: Final = "is_reaction"
 
 
 class MeshtasticDomainEventData(TypedDict):
@@ -144,6 +147,11 @@ class MeshtasticDomainEventData(TypedDict):
     type: MeshtasticDomainEventType
     entity_id: NotRequired[str]
     message: NotRequired[str]
+    # the text message's packet id and, as on meshtastic_api_text_message, the id it replies to (None when it is
+    # not a reply) and whether it is a reaction to that message
+    message_id: NotRequired[int]
+    reply_id: NotRequired[int | None]
+    is_reaction: NotRequired[bool]
 
 
 # Primary user facing event

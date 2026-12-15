@@ -1526,7 +1526,8 @@ class MeshInterface:
                 msg = f"Channel #{channel_index} is disabled"
                 raise ValueError(msg)
 
-        if is_reaction and reply_id is None:
+        # 0 is the protobuf default for "not a reply", so it can't be the message a reaction refers to
+        if is_reaction and not reply_id:
             msg = "reply_id is required when sending a reaction"
             raise ValueError(msg)
 

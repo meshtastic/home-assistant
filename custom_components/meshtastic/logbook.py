@@ -29,7 +29,10 @@ from .api import (
 from .const import (
     DOMAIN,
     EVENT_MESHTASTIC_DOMAIN_EVENT,
+    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION,
     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE,
+    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID,
+    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID,
     EVENT_MESHTASTIC_DOMAIN_MESSAGE_LOG,
     EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_FROM_NAME,
     EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_MESSAGE,
@@ -139,12 +142,21 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
         message = data["message"]
 
         if produce_domain_event:
+            # the same message fields as meshtastic_api_text_message, so a device trigger can reply or react
+            message_id = event_data.get("message_id")
+            reply_id = data.get("reply_id")
+            is_reaction = bool(data.get("is_reaction", False))
+
             if from_device:
                 domain_event_data: MeshtasticDomainEventData = {
                     CONF_DEVICE_ID: from_device.id,
                     CONF_TYPE: MeshtasticDomainEventType.MESSAGE_SENT,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE: message,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID: reply_id,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION: is_reaction,
                 }
+                if message_id is not None:
+                    domain_event_data[EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID] = message_id
                 if to_channel_entity_id:
                     domain_event_data[CONF_ENTITY_ID] = to_channel_entity_id
                 if to_dm_entity_id:
@@ -156,7 +168,11 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
                     CONF_DEVICE_ID: to_device.id,
                     CONF_TYPE: MeshtasticDomainEventType.MESSAGE_RECEIVED,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE: message,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID: reply_id,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION: is_reaction,
                 }
+                if message_id is not None:
+                    domain_event_data[EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID] = message_id
 
                 if to_channel_entity_id:
                     domain_event_data[CONF_ENTITY_ID] = to_channel_entity_id
