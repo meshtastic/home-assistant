@@ -310,7 +310,7 @@ def _is_gateway_renumber(
 async def async_setup_meshtastic_chat(hass: HomeAssistant, entry: MeshtasticConfigEntry) -> bool:
     try:
         await async_setup_chat(hass, entry)
-        await frontend.async_register_chat_frontend(hass, require_admin=all_chats_require_admin(hass))
+        await frontend.async_register_chat_frontend(hass, require_admin=all_chats_require_admin)
     except:  # noqa: E722
         LOGGER.warning("Failed to setup chat", exc_info=True)
         return False
@@ -322,7 +322,7 @@ async def async_unload_meshtastic_chat(hass: HomeAssistant, entry: MeshtasticCon
     try:
         await async_unload_chat(hass, entry)
         if any_chat_loaded(hass):
-            await frontend.async_register_chat_frontend(hass, require_admin=all_chats_require_admin(hass))
+            await frontend.async_register_chat_frontend(hass, require_admin=all_chats_require_admin)
         else:
             await frontend.async_unregister_chat_frontend(hass)
     except:  # noqa: E722

@@ -34,8 +34,8 @@ async def slow_static_paths(hass: HomeAssistant):  # noqa: ANN201
 
 async def test_two_gateways_register_the_chat_panel_together(hass: HomeAssistant) -> None:
     await asyncio.gather(
-        frontend.async_register_chat_frontend(hass, require_admin=True),
-        frontend.async_register_chat_frontend(hass, require_admin=True),
+        frontend.async_register_chat_frontend(hass, require_admin=lambda _: True),
+        frontend.async_register_chat_frontend(hass, require_admin=lambda _: True),
     )
 
     assert frontend.CHAT_PANEL_URL_PATH in hass.data["frontend_panels"]
@@ -45,3 +45,28 @@ async def test_two_gateways_register_the_web_client_panel_together(hass: HomeAss
     await asyncio.gather(frontend.async_register_frontend(hass), frontend.async_register_frontend(hass))
 
     assert DOMAIN in hass.data["frontend_panels"]
+
+
+async def test_a_gateway_that_finishes_last_does_not_restore_an_older_setting(hass: HomeAssistant) -> None:
+    admin_only = True  # one gateway, limited to administrators
+    release = asyncio.Event()
+    calls = 0
+
+    async def register(*_: object) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await release.wait()
+
+    def policy(_: HomeAssistant) -> bool:
+        return admin_only
+
+    with patch.object(hass.http, "async_register_static_paths", register):
+        slow = asyncio.create_task(frontend.async_register_chat_frontend(hass, require_admin=policy))
+        await asyncio.sleep(0)
+        admin_only = False  # a second gateway, open to everyone, is set up meanwhile
+        await frontend.async_register_chat_frontend(hass, require_admin=policy)
+        release.set()
+        await slow
+
+    assert hass.data["frontend_panels"][frontend.CHAT_PANEL_URL_PATH].require_admin is False
