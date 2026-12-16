@@ -33,7 +33,7 @@ from .aiomeshtastic import (
     TcpConnection as AioTcpConnection,
 )
 from .aiomeshtastic.errors import MeshRoutingError, MeshtasticError
-from .aiomeshtastic.protobuf import apponly_pb2, channel_pb2, mesh_pb2, portnums_pb2
+from .aiomeshtastic.protobuf import apponly_pb2, channel_pb2, mesh_pb2, portnums_pb2, storeforward_pb2
 from .const import (
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
     CONF_CONNECTION_SERIAL_PORT,
@@ -73,6 +73,11 @@ EVENT_MESHTASTIC_API_WAYPOINT = EVENT_MESHTASTIC_API_BASE + "_waypoint"
 # How long to wait for the connected node to finish its config exchange
 # before treating the connection as unusable.
 NODE_READY_TIMEOUT = 30
+
+# How many replayed Store & Forward messages to remember for deduplication. A server
+# replays from its last-request index, but a repeated request can resend the same
+# history; the original packet id identifies a replayed message.
+STORE_FORWARD_DEDUPE_SIZE = 512
 
 ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID = "config_entry_id"
 ATTR_EVENT_MESHTASTIC_API_NODE = "node"
@@ -158,6 +163,7 @@ class MeshtasticApiClient:
         )
         self._packet_processor: asyncio.Task | None = None
         self._background_tasks: set[asyncio.Task] = set()
+        self._store_forward_seen: dict[tuple[int | None, int], None] = {}
 
         add_listener = self._interface.add_packet_app_listener
         add_listener(packet_type=portnums_pb2.PortNum.NODEINFO_APP, callback=self._on_node_info, as_dict=True)
@@ -171,6 +177,9 @@ class MeshtasticApiClient:
         add_listener(packet_type=portnums_pb2.PortNum.TELEMETRY_APP, callback=self._on_telemetry, as_dict=True)
         add_listener(packet_type=portnums_pb2.PortNum.WAYPOINT_APP, callback=self._on_waypoint, as_packet=True)
         add_listener(packet_type=portnums_pb2.PortNum.POSITION_APP, callback=self._on_position, as_dict=True)
+        add_listener(
+            packet_type=portnums_pb2.PortNum.STORE_FORWARD_APP, callback=self._on_store_forward, as_packet=True
+        )
 
     async def connect(self) -> None:
         try:
@@ -464,7 +473,79 @@ class MeshtasticApiClient:
         else:
             to_channel = None
             to_node = packet.to_id
+        self._fire_text_message(node, packet, packet.app_payload, to_node=to_node, to_channel=to_channel)
+        # a later Store & Forward replay of this message is not fired again
+        assert packet.mesh_packet is not None  # noqa: S101  (dereferenced next)
+        if packet.mesh_packet.id:
+            self._remember_text_message(packet.from_id, packet.mesh_packet.id)
 
+    async def _on_store_forward(self, node: MeshNode, packet: Packet) -> None:
+        """
+        Re-emit a Store & Forward replay as the text message it originally was.
+
+        The server wraps each replayed message in a STORE_FORWARD_APP packet instead of
+        resending it as TEXT_MESSAGE_APP, so without this the replay is dropped. The
+        mesh packet keeps the original sender, packet id, channel and rx_time, but is
+        addressed to the requesting gateway even for an original broadcast; the
+        RequestResponse value says which it was. Other values (heartbeat, history and
+        stats replies) carry no message and are ignored.
+        """
+        store_forward = packet.app_payload
+        if not isinstance(store_forward, storeforward_pb2.StoreAndForward):
+            return
+        rr = store_forward.rr
+        if rr not in (
+            storeforward_pb2.StoreAndForward.ROUTER_TEXT_DIRECT,
+            storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST,
+        ):
+            _LOGGER.debug("Ignoring Store & Forward packet with rr=%s", rr)
+            return
+        if store_forward.WhichOneof("variant") != "text":
+            return
+        try:
+            message = store_forward.text.decode()
+        except UnicodeDecodeError:
+            _LOGGER.debug("Store & Forward replay is not valid UTF-8 text")
+            return
+
+        assert packet.mesh_packet is not None  # noqa: S101  (dereferenced below)
+        original_id = store_forward.original_id or packet.mesh_packet.id
+        if original_id and (packet.from_id, original_id) in self._store_forward_seen:
+            _LOGGER.debug("Ignoring repeated Store & Forward replay of packet %s", original_id)
+            return
+
+        if rr == storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST:
+            to_node, to_channel = None, packet.channel_index
+        else:
+            to_node, to_channel = packet.to_id, None
+        self._fire_text_message(
+            node,
+            packet,
+            message,
+            to_node=to_node,
+            to_channel=to_channel,
+            store_forward=True,
+            original_id=original_id or None,
+        )
+        if original_id:
+            self._remember_text_message(packet.from_id, original_id)
+
+    def _remember_text_message(self, from_id: int | None, message_id: int) -> None:
+        self._store_forward_seen[(from_id, message_id)] = None
+        while len(self._store_forward_seen) > STORE_FORWARD_DEDUPE_SIZE:
+            del self._store_forward_seen[next(iter(self._store_forward_seen))]
+
+    def _fire_text_message(  # noqa: PLR0913
+        self,
+        node: MeshNode,
+        packet: Packet,
+        message: str,
+        *,
+        to_node: int | None,
+        to_channel: int | None,
+        store_forward: bool = False,
+        original_id: int | None = None,
+    ) -> None:
         assert packet.mesh_packet is not None  # noqa: S101  (dereferenced below)
         event_data = self._build_event_data(
             node.id,
@@ -473,7 +554,7 @@ class MeshtasticApiClient:
                 "from_id": f"!{packet.from_id:08x}" if packet.from_id is not None else None,
                 "to": {"node": to_node, "channel": to_channel},
                 "gateway": self.get_own_node()["num"],
-                "message": packet.app_payload,
+                "message": message,
                 # hop_start is 0 on packets from firmware too old to set it, so the hop count is unknown
                 "hops_away": (
                     packet.mesh_packet.hop_start - packet.mesh_packet.hop_limit
@@ -484,15 +565,23 @@ class MeshtasticApiClient:
                 "hop_limit": packet.mesh_packet.hop_limit,
                 "rx_snr": packet.mesh_packet.rx_snr,
                 "rx_rssi": packet.mesh_packet.rx_rssi,
+                "rx_time": packet.mesh_packet.rx_time or None,
                 "via_mqtt": packet.mesh_packet.via_mqtt,
                 "xeddsa_signed": packet.mesh_packet.xeddsa_signed,
                 # 0 means not a reply; emoji is a flag marking the text as a reaction to reply_id
                 "reply_id": packet.mesh_packet.decoded.reply_id or None,
                 "is_reaction": bool(packet.mesh_packet.decoded.emoji),
+                # a Store & Forward replay of a message the gateway missed; rx_time is
+                # when the server originally received it, original_id its packet id
+                "store_forward": store_forward,
+                "original_id": original_id,
             },
         )
 
-        event_data["message_id"] = packet.mesh_packet.id
+        # a replay's identity is the original message: current firmware sends it under a
+        # fresh header id with the original in original_id, older routers keep the
+        # original as the header id and leave original_id unset
+        event_data["message_id"] = original_id or packet.mesh_packet.id
         self._hass.bus.async_fire(EVENT_MESHTASTIC_API_TEXT_MESSAGE, event_data)
 
     async def _on_detection_sensor(self, node: MeshNode, packet: Packet) -> None:

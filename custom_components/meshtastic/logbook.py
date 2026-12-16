@@ -32,7 +32,10 @@ from .const import (
     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION,
     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE,
     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID,
+    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_ORIGINAL_ID,
     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID,
+    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_RX_TIME,
+    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_STORE_FORWARD,
     EVENT_MESHTASTIC_DOMAIN_MESSAGE_LOG,
     EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_FROM_NAME,
     EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_MESSAGE,
@@ -146,6 +149,9 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
             message_id = event_data.get("message_id")
             reply_id = data.get("reply_id")
             is_reaction = bool(data.get("is_reaction", False))
+            store_forward = bool(data.get("store_forward", False))
+            original_id = data.get("original_id")
+            rx_time = data.get("rx_time")
 
             if from_device:
                 domain_event_data: MeshtasticDomainEventData = {
@@ -154,6 +160,9 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE: message,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID: reply_id,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION: is_reaction,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_STORE_FORWARD: store_forward,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_ORIGINAL_ID: original_id,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_RX_TIME: rx_time,
                 }
                 if message_id is not None:
                     domain_event_data[EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID] = message_id
@@ -170,6 +179,9 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE: message,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID: reply_id,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION: is_reaction,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_STORE_FORWARD: store_forward,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_ORIGINAL_ID: original_id,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_RX_TIME: rx_time,
                 }
                 if message_id is not None:
                     domain_event_data[EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID] = message_id

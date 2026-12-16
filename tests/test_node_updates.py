@@ -33,6 +33,7 @@ def bare_client(hass: HomeAssistant | None = None) -> MeshtasticApiClient:
     client._hass = hass
     client._config_entry_id = "entry"
     client._interface = MagicMock()
+    client._store_forward_seen = {}
     return client
 
 
@@ -129,6 +130,7 @@ async def test_text_message_events_carry_the_sender_id_and_hop_count(
         hop_limit=5,
         rx_snr=6.25,
         rx_rssi=-90,
+        rx_time=0,
         via_mqtt=False,
         xeddsa_signed=False,
         decoded=SimpleNamespace(reply_id=0, emoji=0),

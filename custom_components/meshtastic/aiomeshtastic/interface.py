@@ -1028,7 +1028,10 @@ class MeshInterface:
         # rx_time is 0 on packets the radio could not timestamp; writing it would
         # clobber a good lastHeard with the epoch.
         if p.from_id and p.rx_time:
-            await self._node_database_update(p.from_id, lastHeard=p.rx_time, snr=p.rx_snr)
+            # a Store & Forward replay carries the original rx_time; never move lastHeard backwards
+            known = self._node_database.get(p.from_id, {}).get("lastHeard") or 0
+            if p.rx_time >= known:
+                await self._node_database_update(p.from_id, lastHeard=p.rx_time, snr=p.rx_snr)
 
     def _get_or_create_node(self, node_num: int) -> MutableMapping[str, Any]:
         if node_num == self.BROADCAST_NUM:
