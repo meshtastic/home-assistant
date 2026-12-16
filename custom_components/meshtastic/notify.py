@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import re
+from collections import Counter
 from copy import deepcopy
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
@@ -52,6 +54,9 @@ if TYPE_CHECKING:
 
 
 PARALLEL_UPDATES = 1
+
+# what the integration appends to a node name that more than one node carries
+NODE_ID_SUFFIX = re.compile(r" \(![0-9a-f]{8}\)$")
 
 
 def _create_node_entity_filter_factory(config_entry: MeshtasticConfigEntry) -> Callable[[int], bool]:
@@ -104,14 +109,52 @@ async def async_setup_entry(
             platform.domain, platform.platform_name, cast("str", entity.unique_id)
         )
         if registered_entity_id is None or registered_entity_id not in platform.domain_entities:
+            _async_name_node_entities(entity_registry, platform, [entity])
             async_add_entities([entity])
         else:
             existing_entity = cast("MeshtasticNodeNotify", platform.domain_entities[registered_entity_id])
-            if existing_entity.name != entity.name:
+            renamed = existing_entity.base_name != entity.base_name
+            if renamed:
                 existing_entity.update_from(entity)
-                entity_registry.async_update_entity(registered_entity_id, name=entity.name)
+            _async_name_node_entities(entity_registry, platform, [], renamed=existing_entity if renamed else None)
 
     config_entry.async_on_unload(hass.bus.async_listen(EVENT_MESHTASTIC_API_NODE_UPDATED, _api_node_updated))
+
+
+@callback
+def _async_name_node_entities(
+    entity_registry: EntityRegistry,
+    platform: EntityPlatform,
+    new_entities: list[MeshtasticNodeNotify],
+    renamed: MeshtasticNodeNotify | None = None,
+) -> None:
+    """
+    Name node entities so that no two share a name: nodes with the same long name carry their node id.
+
+    Long names on a public mesh are neither unique nor ours to change, and anything that picks a target by name
+    (an input_select filled from these entities, for one) cannot cope with two alike.
+    """
+    entities = {e.node_id: e for e in platform.domain_entities.values() if isinstance(e, MeshtasticNodeNotify)}
+    for entity in new_entities:
+        entities.setdefault(entity.node_id, entity)
+    shared = Counter(e.base_name for e in entities.values())
+
+    for entity in entities.values():
+        name = entity.base_name
+        if shared[name] > 1:
+            name = f"{name} (!{entity.node_id:08x})"
+        changed = name != entity.name
+        entity.set_display_name(name)
+
+        entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, cast("str", entity.unique_id))
+        if entity_id is None or (entry := entity_registry.async_get(entity_id)) is None:
+            continue
+        # a name stored by an earlier rename is brought in line; a name the user chose is left alone
+        ours = entity is renamed or (entry.name is not None and NODE_ID_SUFFIX.sub("", entry.name) == entity.base_name)
+        if ours and entry.name != name:
+            entity_registry.async_update_entity(entity_id, name=name)
+        elif changed and entity.hass is not None:
+            entity.async_write_ha_state()
 
 
 @callback
@@ -141,9 +184,10 @@ async def _add_node_entities(
             new_entities.append(e)
         else:
             existing_entity = cast("MeshtasticNodeNotify", platform.domain_entities[registered_entity_id])
-            if existing_entity.name != e.name:
+            if existing_entity.base_name != e.base_name:
                 existing_entity.update_from(e)
-                entity_registry.async_update_entity(registered_entity_id, name=e.name)
+                entity_registry.async_update_entity(registered_entity_id, name=e.base_name)
+    _async_name_node_entities(entity_registry, platform, new_entities)
     if new_entities:
         async_add_entities(new_entities)
 
@@ -281,7 +325,8 @@ class MeshtasticNodeNotify(NotifyEntity):
         self._attr_unique_id = f"meshtastic_node_{node_id}"
         self._attr_supported_features = supported_features if supported_features is not None else NotifyEntityFeature(0)
         self._attr_device_info = device_info
-        self._attr_name = f"Node {entity_name}"
+        self.base_name = f"Node {entity_name}"
+        self._attr_name = self.base_name
         self._attr_extra_state_attributes = {"node_id": node_id, "user_id": f"!{node_id:08x}"}
 
     async def async_send_message(self, message: str, title: str | None = None) -> None:  # noqa: ARG002
@@ -297,7 +342,14 @@ class MeshtasticNodeNotify(NotifyEntity):
         if entity._node_id != self._node_id:
             return
 
-        self._attr_name = entity._attr_name
+        self.base_name = entity.base_name
+
+    @property
+    def node_id(self) -> int:
+        return self._node_id
+
+    def set_display_name(self, name: str) -> None:
+        self._attr_name = name
 
     @property
     def suggested_object_id(self) -> str | None:
