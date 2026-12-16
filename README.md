@@ -618,6 +618,9 @@ node database, exactly like the Meshtastic apps do, so the gateway's own screen 
 too. Favourites have their own section in the list. Setting favourites changes the device, so it is limited to Home Assistant
 administrators; reading details and sending requests follow the gateway's "Only administrators" option like the chat.
 
+<p align="center"><img src="docs/mesh-chat/node-list.jpg" width="800" alt="The node list with a Favourites section and the Sort choices open"> </p>
+<p align="center"><img src="docs/mesh-chat/node-list-phone.jpg" width="240" alt="The node list on a phone, with a star on every node"></p>
+
 **Map and location** – when the node has a position the pane shows the distance and bearing from the gateway and
 a small map with the node and the gateway; *Open the map* opens the full map view centred on the node. No external
 map service is involved: the map is Home Assistant's own map engine.
