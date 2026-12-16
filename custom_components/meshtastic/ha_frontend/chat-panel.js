@@ -498,6 +498,16 @@ const saveState = (state) => {
   }
 };
 
+// orders of the node list; favourites stay on top in every one, and nodes that lack the value go last
+const lastHeard = (n) => n.last_heard || 0;
+const hopsAway = (n) => n.hops_away ?? Number.MAX_SAFE_INTEGER;
+const NODE_SORTS = {
+  activity: { label: "Latest message", compare: (a, b, lastTs) => lastTs(b) - lastTs(a) || lastHeard(b) - lastHeard(a) },
+  heard: { label: "Recently heard", compare: (a, b) => lastHeard(b) - lastHeard(a) },
+  hops: { label: "Fewest hops", compare: (a, b) => hopsAway(a) - hopsAway(b) || lastHeard(b) - lastHeard(a) },
+  name: { label: "Name", compare: (a, b) => String(a.long_name).localeCompare(String(b.long_name)) },
+};
+
 // avatars and map markers get one of 12 colours (hue-0 ... hue-11 in the style sheets), the same one for the same node
 const HUE_COUNT = 12;
 const avatarHue = (seed) => {
@@ -1728,6 +1738,12 @@ class MeshtasticChatPanel extends HTMLElement {
             <ha-icon icon="mdi:magnify"></ha-icon>
             <input type="search" placeholder="Search channels and nodes" aria-label="Search channels and nodes" />
           </div>
+          <label class="node-sort">
+            Sort nodes by
+            <select>${Object.entries(NODE_SORTS)
+              .map(([value, sort]) => `<option value="${value}">${sort.label}</option>`)
+              .join("")}</select>
+          </label>
           <nav class="conversations" aria-label="Conversations"></nav>
         </aside>
         <main class="thread">
@@ -1801,6 +1817,15 @@ class MeshtasticChatPanel extends HTMLElement {
 
     search.addEventListener("input", () => {
       this._filter = search.value.trim().toLowerCase();
+      this._renderList();
+    });
+
+    // outside the list, which is redrawn on every update and would close the open choices
+    const sort = root.querySelector(".node-sort select");
+    sort.value = this._nodeSort();
+    sort.addEventListener("change", () => {
+      this._persisted.nodeSort = sort.value;
+      saveState(this._persisted);
       this._renderList();
     });
 
@@ -2011,6 +2036,10 @@ class MeshtasticChatPanel extends HTMLElement {
       .join("");
   }
 
+  _nodeSort() {
+    return Object.hasOwn(NODE_SORTS, this._persisted.nodeSort) ? this._persisted.nodeSort : "activity";
+  }
+
   _renderList() {
     if (!this._listEl) return;
     this._hideTooltip();
@@ -2035,13 +2064,12 @@ class MeshtasticChatPanel extends HTMLElement {
       .join("");
 
     const lastTs = (n) => (gateway.conversations[n.conversation] || {}).ts || 0;
+    const { compare } = NODE_SORTS[this._nodeSort()];
     const nodes = gateway.nodes
       .filter((n) => matches(n.long_name, n.short_name, n.user_id))
       .sort(
         (a, b) =>
-          (b.favorite === true) - (a.favorite === true) ||
-          lastTs(b) - lastTs(a) ||
-          (b.last_heard || 0) - (a.last_heard || 0)
+          (b.favorite === true) - (a.favorite === true) || compare(a, b, lastTs)
       );
 
     // conversations with nodes that are no longer in the node database

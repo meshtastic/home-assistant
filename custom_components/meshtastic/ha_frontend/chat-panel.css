@@ -71,6 +71,24 @@ button { font: inherit; color: inherit; }
   background: var(--secondary-background-color);
   color: var(--secondary-text-color);
 }
+.node-sort {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -4px 16px 8px;
+  font-size: 12px;
+  color: var(--secondary-text-color);
+}
+.node-sort select {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 1px solid var(--divider-color);
+  border-radius: 6px;
+  background: var(--card-background-color);
+  color: var(--primary-text-color);
+  font: inherit;
+}
 .search input {
   flex: 1;
   min-width: 0;
