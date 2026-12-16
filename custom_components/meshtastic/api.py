@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 from copy import deepcopy
 from datetime import timedelta
 from enum import StrEnum
@@ -16,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 import google
 from google.protobuf.json_format import MessageToDict
 from homeassistant.exceptions import IntegrationError
+from homeassistant.helpers.storage import Store
 
 from .aiomeshtastic import (
     BluetoothConnection as AioBluetoothConnection,
@@ -79,7 +81,9 @@ NODE_READY_TIMEOUT = 30
 # How many replayed Store & Forward messages to remember for deduplication. A server
 # replays from its last-request index, but a repeated request can resend the same
 # history; the original packet id identifies a replayed message.
-STORE_FORWARD_DEDUPE_SIZE = 512
+STORE_FORWARD_DEDUPE_SIZE = 4096
+STORE_FORWARD_DEDUPE_STORAGE_VERSION = 1
+STORE_FORWARD_DEDUPE_SAVE_DELAY = 10
 
 ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID = "config_entry_id"
 ATTR_EVENT_MESHTASTIC_API_NODE = "node"
@@ -166,7 +170,15 @@ class MeshtasticApiClient:
         )
         self._packet_processor: asyncio.Task | None = None
         self._background_tasks: set[asyncio.Task] = set()
-        self._store_forward_seen: dict[tuple[int | None, int], None] = {}
+        # (sender, packet id, text): the text matters because the protocol only
+        # guarantees packet ids are unique for a few minutes, so a later distinct
+        # message reusing an id must not be discarded as a replay of the first
+        # value: True when first delivered as a replay (a later live copy is then
+        # suppressed; live-live repeats keep their existing behaviour)
+        self._store_forward_seen: dict[tuple[int | None, int, str], bool] = {}
+        self._store_forward_store: Store[list[list[Any]]] | None = None
+        self._store_forward_dirty = False
+        self._init_store_forward_store()
         # Nodes this gateway already knows, for the discovered event. Seeded from the
         # gateway's node DB once connect() finishes the config exchange, so the
         # initial DB dump (and a reconnect re-dump) never reports known nodes as new.
@@ -190,7 +202,48 @@ class MeshtasticApiClient:
             packet_type=portnums_pb2.PortNum.STORE_FORWARD_APP, callback=self._on_store_forward, as_packet=True
         )
 
+    @staticmethod
+    async def async_remove_store_forward_store(hass: HomeAssistant, entry_id: str) -> None:
+        await Store(
+            hass, STORE_FORWARD_DEDUPE_STORAGE_VERSION, f"{DOMAIN}.store_forward_seen.{entry_id}", private=True
+        ).async_remove()
+
+    def _init_store_forward_store(self) -> None:
+        if self._config_entry_id:
+            self._store_forward_store = Store(
+                self._hass,
+                STORE_FORWARD_DEDUPE_STORAGE_VERSION,
+                f"{DOMAIN}.store_forward_seen.{self._config_entry_id}",
+                private=True,
+            )
+
+    def _store_forward_seen_data(self) -> list[list[Any]]:
+        return [
+            [from_id, message_id, text, replay]
+            for (from_id, message_id, text), replay in self._store_forward_seen.items()
+        ]
+
+    async def _async_load_store_forward_seen(self) -> None:
+        """Restore replay suppression across client recreation / HA restarts."""
+        if self._store_forward_store is None:
+            return
+        try:
+            stored = await self._store_forward_store.async_load()
+        except Exception:
+            self._logger.warning("Could not load Store & Forward dedupe state; starting empty", exc_info=True)
+            return
+        for entry in stored or []:
+            if isinstance(entry, list) and len(entry) in (3, 4):
+                from_id, message_id, text = entry[:3]
+                replay = bool(entry[3]) if len(entry) == 4 else False  # noqa: PLR2004
+                if isinstance(message_id, int) and isinstance(text, str):
+                    key = (from_id if isinstance(from_id, int) else None, message_id, text)
+                    self._store_forward_seen[key] = replay
+        while len(self._store_forward_seen) > STORE_FORWARD_DEDUPE_SIZE:
+            del self._store_forward_seen[next(iter(self._store_forward_seen))]
+
     async def connect(self) -> None:
+        await self._async_load_store_forward_seen()
         try:
             await asyncio.wait_for(self._interface.start(), timeout=30)
         except Exception as e:
@@ -231,6 +284,14 @@ class MeshtasticApiClient:
             await self._interface.stop()
         except Exception as e:
             raise MeshtasticApiClientCommunicationError from e
+        finally:
+            # flush dedupe state now the interface is stopped: the delayed save
+            # alone loses entries on reload, and a stale pending save from this
+            # client could overwrite the next client's state
+            store = getattr(self, "_store_forward_store", None)
+            if store is not None and getattr(self, "_store_forward_dirty", False):
+                self._store_forward_dirty = False
+                await store.async_save(self._store_forward_seen_data())
 
     @property
     def connection_state(self) -> ConnectionState:
@@ -516,11 +577,18 @@ class MeshtasticApiClient:
         else:
             to_channel = None
             to_node = packet.to_id
+        assert packet.mesh_packet is not None  # noqa: S101  (dereferenced next)
+        # a live copy arriving after its Store & Forward replay was already
+        # delivered is the same message, not a new one
+        if packet.mesh_packet.id and self._already_delivered(
+            packet.from_id, packet.mesh_packet.id, packet.app_payload, replay_only=True
+        ):
+            _LOGGER.debug("Ignoring live copy of already delivered packet %s", packet.mesh_packet.id)
+            return
         self._fire_text_message(node, packet, packet.app_payload, to_node=to_node, to_channel=to_channel)
         # a later Store & Forward replay of this message is not fired again
-        assert packet.mesh_packet is not None  # noqa: S101  (dereferenced next)
         if packet.mesh_packet.id:
-            self._remember_text_message(packet.from_id, packet.mesh_packet.id)
+            self._remember_text_message(packet.from_id, packet.mesh_packet.id, packet.app_payload, replay=False)
 
     async def _on_store_forward(self, node: MeshNode, packet: Packet) -> None:
         """
@@ -553,7 +621,7 @@ class MeshtasticApiClient:
 
         assert packet.mesh_packet is not None  # noqa: S101  (dereferenced below)
         original_id = store_forward.original_id or packet.mesh_packet.id
-        if original_id and (packet.from_id, original_id) in self._store_forward_seen:
+        if original_id and self._already_delivered(packet.from_id, original_id, message):
             _LOGGER.debug("Ignoring repeated Store & Forward replay of packet %s", original_id)
             return
 
@@ -571,12 +639,29 @@ class MeshtasticApiClient:
             original_id=original_id or None,
         )
         if original_id:
-            self._remember_text_message(packet.from_id, original_id)
+            self._remember_text_message(packet.from_id, original_id, message, replay=True)
 
-    def _remember_text_message(self, from_id: int | None, message_id: int) -> None:
-        self._store_forward_seen[(from_id, message_id)] = None
+    def _already_delivered(
+        self, from_id: int | None, message_id: int, message: str, *, replay_only: bool = False
+    ) -> bool:
+        digest = hashlib.sha256(message.encode()).hexdigest()
+        delivered_as_replay = self._store_forward_seen.get((from_id, message_id, digest))
+        return delivered_as_replay is not None and (delivered_as_replay or not replay_only)
+
+    def _remember_text_message(self, from_id: int | None, message_id: int, message: str, *, replay: bool) -> None:
+        # only the digest is kept, so persisted dedupe state holds no message text
+        key = (from_id, message_id, hashlib.sha256(message.encode()).hexdigest())
+        # first delivery wins: a live repeat must not erase that a replay came first
+        if key not in self._store_forward_seen:
+            self._store_forward_seen[key] = replay
+        else:
+            self._store_forward_seen[key] = self._store_forward_seen.pop(key)
         while len(self._store_forward_seen) > STORE_FORWARD_DEDUPE_SIZE:
             del self._store_forward_seen[next(iter(self._store_forward_seen))]
+        self._store_forward_dirty = True
+        store = getattr(self, "_store_forward_store", None)
+        if store is not None:
+            store.async_delay_save(self._store_forward_seen_data, STORE_FORWARD_DEDUPE_SAVE_DELAY)
 
     def _fire_text_message(  # noqa: PLR0913
         self,
@@ -608,14 +693,17 @@ class MeshtasticApiClient:
                 "hop_limit": packet.mesh_packet.hop_limit,
                 "rx_snr": packet.mesh_packet.rx_snr,
                 "rx_rssi": packet.mesh_packet.rx_rssi,
-                "rx_time": packet.mesh_packet.rx_time or None,
+                # a replay's header rx_time is when the gateway received the replay,
+                # not the original message (the original time is not transmitted),
+                # so report it as unknown rather than as the original time
+                "rx_time": None if store_forward else packet.mesh_packet.rx_time or None,
                 "via_mqtt": packet.mesh_packet.via_mqtt,
                 "xeddsa_signed": packet.mesh_packet.xeddsa_signed,
                 # 0 means not a reply; emoji is a flag marking the text as a reaction to reply_id
                 "reply_id": packet.mesh_packet.decoded.reply_id or None,
                 "is_reaction": bool(packet.mesh_packet.decoded.emoji),
-                # a Store & Forward replay of a message the gateway missed; rx_time is
-                # when the server originally received it, original_id its packet id
+                # a Store & Forward replay of a message the gateway missed;
+                # original_id is its original packet id
                 "store_forward": store_forward,
                 "original_id": original_id,
             },

@@ -468,6 +468,7 @@ async def async_unload_entry(
 
 async def async_remove_entry(hass: HomeAssistant, entry: MeshtasticConfigEntry) -> None:
     await MeshtasticChat.async_remove_store(hass, entry.entry_id)
+    await MeshtasticApiClient.async_remove_store_forward_store(hass, entry.entry_id)
 
 
 async def async_reload_entry(

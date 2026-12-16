@@ -141,8 +141,9 @@ sent/received on a particular channel or as direct message.
 
 In the automation, `trigger.event.data` holds the message's `message`, `message_id`, `reply_id` (empty unless it
 is a reply) and `is_reaction`, so an action can reply or react to it. It also holds `store_forward`,
-`original_id` and `rx_time`: a message replayed by a Store & Forward server fires the received trigger
-with `store_forward` true, so an automation can ignore replays of messages it may have missed.
+`original_id` and `rx_time`. Device triggers are live-only: a message replayed by a Store &
+Forward server does not fire them, so existing automations never act on history they did not opt
+into. Replays still appear in Mesh Chat and the logbook, and on the text message event below.
 
 For anything the device triggers don't cover, use the [events](#events) below with a "Manual Events" trigger.
 
@@ -167,8 +168,10 @@ data: {...}               # event specific, see below
 
 Packet based events also carry `message_id`, the mesh packet id. A message replayed by a
 Store & Forward server fires the same text message event with `store_forward` true, `original_id`
-the original packet id and `rx_time` when the server originally received it; `message_id` is that
-original id, and a message already received live or replayed before is not fired again. On a live
+the original packet id; `rx_time` is null, because the original receive time is not transmitted
+with a replay. `message_id` is that original id, and a message already delivered live or as a
+replay (in either order, including after a restart) is not fired again. Event automations that
+should only act on live messages must exclude `store_forward` true. On a live
 message `store_forward` is false and `original_id` is null. Inside `data`, `to` is
 `{node: <number>, channel: null}` for a direct message and `{node: null, channel: <index>}` for a
 channel broadcast; the channel index is the gateway's own.

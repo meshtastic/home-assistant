@@ -119,7 +119,8 @@ class MeshtasticDeviceTracker(MeshtasticNodeEntity, TrackerEntity):
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        self._async_schedule_stale_timer()
+        # the stale deadline may have passed between construction and being added
+        self._async_update_attrs()
 
     async def async_will_remove_from_hass(self) -> None:
         self._cancel_stale_timer_callback()

@@ -14,6 +14,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import async_fire_time_changed
 
+from custom_components.meshtastic.api import EVENT_MESHTASTIC_API_TEXT_MESSAGE
 from custom_components.meshtastic.const import DOMAIN
 
 from .conftest import GATEWAY_NUM, PEER_NUM, make_node
@@ -127,4 +128,36 @@ async def test_tracker_recovers_when_the_node_is_heard_again(
     coordinator.async_set_updated_data(data)
     await hass.async_block_till_done()
 
+    assert _tracker_state(hass, entry, PEER_NUM) != STATE_UNAVAILABLE
+
+
+async def test_tracker_recovers_on_live_text_from_peer(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    """Ordinary text proves the peer was heard now, even without a node-DB refresh."""
+    fake_client.nodes[PEER_NUM] = make_node(
+        PEER_NUM,
+        "Peer",
+        position=POSITION,
+        lastHeard=int((dt_util.utcnow() - timedelta(hours=3)).timestamp()),
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _tracker_state(hass, entry, PEER_NUM) == STATE_UNAVAILABLE
+    hass.bus.async_fire(
+        EVENT_MESHTASTIC_API_TEXT_MESSAGE,
+        {
+            "config_entry_id": entry.entry_id,
+            "node": PEER_NUM,
+            "data": {
+                "from": PEER_NUM,
+                "store_forward": False,
+                "gateway": GATEWAY_NUM,
+                "to": {"node": None, "channel": 0},
+                "message": "hi",
+            },
+            "message_id": 1,
+        },
+    )
+    await hass.async_block_till_done()
     assert _tracker_state(hass, entry, PEER_NUM) != STATE_UNAVAILABLE

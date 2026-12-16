@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import time
 from copy import deepcopy
 from datetime import timedelta
 from functools import wraps
@@ -21,6 +22,7 @@ from .api import (
     EVENT_MESHTASTIC_API_NODE_UPDATED,
     EVENT_MESHTASTIC_API_POSITION,
     EVENT_MESHTASTIC_API_TELEMETRY,
+    EVENT_MESHTASTIC_API_TEXT_MESSAGE,
     EventMeshtasticApiTelemetryType,
     MeshtasticApiClientError,
 )
@@ -113,6 +115,9 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         )
         self._remove_event_listeners.append(hass.bus.async_listen(EVENT_MESHTASTIC_API_TELEMETRY, self._api_telemetry))
         self._remove_event_listeners.append(hass.bus.async_listen(EVENT_MESHTASTIC_API_POSITION, self._api_position))
+        self._remove_event_listeners.append(
+            hass.bus.async_listen(EVENT_MESHTASTIC_API_TEXT_MESSAGE, self._api_text_message)
+        )
 
     async def async_shutdown(self) -> None:
         await super().async_shutdown()
@@ -169,6 +174,34 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             return
         self.async_set_updated_data(data)
 
+    @staticmethod
+    def _touch_last_heard(data: NodeData, node_id: int) -> bool:
+        """
+        Record that the gateway just heard this node; True if that changed anything.
+
+        The radio-side node DB advances lastHeard on every packet, but the
+        coordinator snapshot only refreshes hourly or on node-info/telemetry/
+        position events. Without this, ordinary text leaves the snapshot stale
+        and the device tracker can expire a peer that is actively sending.
+        """
+        now = int(time.time())
+        if (data[node_id].get("lastHeard") or 0) >= now:
+            return False
+        data[node_id]["lastHeard"] = now
+        return True
+
+    @meshtastic_api_event_callback
+    async def _api_text_message(self, node_id: int, data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
+        # a Store & Forward replay is history, not evidence the sender is in range now
+        if data.get("store_forward"):
+            return
+        sender = data.get("from")
+        if not isinstance(sender, int) or sender not in self.data:
+            return
+        updated = deepcopy(self.data)
+        if self._touch_last_heard(updated, sender):
+            self.async_set_updated_data(updated)
+
     @meshtastic_api_event_callback
     async def _api_node_updated(self, node_id: int, node_data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
         if self.data[node_id] != node_data:
@@ -203,11 +236,12 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
 
         new_metrics = data
         existing_metrics = self.data[node_id].get(metric_type, None)
-        if existing_metrics == new_metrics:
+        updated = deepcopy(self.data)
+        touched = self._touch_last_heard(updated, node_id)
+        if existing_metrics == new_metrics and not touched:
             self._logger.debug("Received telemetry identical to existing metrics, ignoring event")
             return
 
-        updated = deepcopy(self.data)
         updated[node_id][metric_type] = new_metrics
         self.async_set_updated_data(updated)
 
@@ -220,11 +254,12 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
     ) -> None:
         new_position = data
         existing_position = self.data[node_id].get("position", {})
-        if existing_position == new_position:
+        updated = deepcopy(self.data)
+        touched = self._touch_last_heard(updated, node_id)
+        if existing_position == new_position and not touched:
             self._logger.debug("Received position identical to existing position, ignoring event")
             return
 
-        updated = deepcopy(self.data)
         updated[node_id]["position"] = new_position
         self.async_set_updated_data(updated)
 

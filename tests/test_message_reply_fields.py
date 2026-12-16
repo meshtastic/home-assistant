@@ -141,3 +141,16 @@ def test_reply_id_must_be_a_packet_id(schema: vol.Schema, base: dict[str, Any]) 
         schema({**base, "reply_id": 0})
     with pytest.raises(vol.Invalid):
         schema({**base, "reply_id": "0"})
+
+
+@pytest.mark.usefixtures("devices")
+async def test_replay_does_not_fire_device_trigger_domain_events(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    """Historical replays must not activate existing live-message device triggers."""
+    events = async_capture_events(hass, EVENT_MESHTASTIC_DOMAIN_EVENT)
+    cancel = await async_setup_message_logger(hass, entry)
+    data = _text_message(entry, reply_id=None, is_reaction=False)
+    data["data"]["store_forward"] = True
+    hass.bus.async_fire(EVENT_MESHTASTIC_API_TEXT_MESSAGE, data)
+    await hass.async_block_till_done()
+    cancel()
+    assert events == []

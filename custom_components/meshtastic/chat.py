@@ -382,7 +382,12 @@ class MeshtasticChat:
         packet_id = event.data.get("message_id") or None  # 0 is no id, as with reply_id
         if packet_id is not None:
             recent = self._conversations.get(conversation, [])[-CHAT_DEDUPLICATE_WINDOW:]
-            if any(m.get("packet_id") == packet_id and m.get("from") == from_id for m in recent):
+            if any(
+                m.get("packet_id") == packet_id
+                and m.get("from") == from_id
+                and m.get("text") == data.get("message", "")
+                for m in recent
+            ):
                 return
 
         long_name, short_name, user_id = self._node_names(from_id)
@@ -408,7 +413,8 @@ class MeshtasticChat:
         }
         if data.get("store_forward"):
             # replayed by a Store & Forward server after the gateway missed it;
-            # ts stays the arrival time so history order holds, rx_time is the original
+            # ts stays the arrival time so history order holds; rx_time is unknown
+            # for a replay (the original receive time is not transmitted)
             message["store_forward"] = True
             message["rx_time"] = data.get("rx_time")
         self._append(conversation, message)
