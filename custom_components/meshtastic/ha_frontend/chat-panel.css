@@ -244,6 +244,9 @@ button { font: inherit; color: inherit; }
 .star[role=button]:hover, .star[role=button]:focus-visible { opacity: 1; background: var(--secondary-background-color); outline: none; }
 .item:hover .star, .item:focus-within .star, .star.large { opacity: 1; }
 .star.large { font-size: 24px; padding: 6px 8px; }
+/* a touch screen has no hover to reveal the star, and needs more than the glyph to hit */
+@media (hover: none) { .star { opacity: 0.7; } .star.on { opacity: 1; } }
+@media (pointer: coarse) { .item .star[role=button] { font-size: 20px; padding: 8px 10px; margin: -8px -4px; } }
 
 .avatar {
   width: 40px;
