@@ -443,7 +443,8 @@ Note: When logbook is not enabled, messages are not recorded.
 
 For nodes selected as part of the configuration, their position is exposed as a device tracker.
 You can see the nodes on home assistant map accordingly and home assistant will report if 
-node is at home or away.
+node is at home or away. If a node has not been heard from for over an hour, its tracker
+becomes unavailable instead of continuing to report its last known position as current.
 
 ### Node numbers on firmware 2.8
 

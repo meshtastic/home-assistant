@@ -5,17 +5,23 @@
 from __future__ import annotations
 
 import typing
+from datetime import timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from homeassistant.components.device_tracker import DOMAIN as DEVICE_TRACKER_DOMAIN
 from homeassistant.components.device_tracker import TrackerEntity, TrackerEntityDescription
+from homeassistant.core import callback
+from homeassistant.helpers.event import async_call_later
+from homeassistant.util import dt as dt_util
 
 from . import MeshtasticData, helpers
 from .entity import MeshtasticNodeEntity
 
 if TYPE_CHECKING:
-    from homeassistant.core import HomeAssistant
+    from datetime import datetime
+
+    from homeassistant.core import CALLBACK_TYPE, HomeAssistant
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
     from .coordinator import MeshtasticDataUpdateCoordinator
@@ -23,6 +29,11 @@ if TYPE_CHECKING:
 
 
 PARALLEL_UPDATES = 0
+
+# A node broadcasts its position every 15 minutes by default (and telemetry every 30), so an hour
+# without hearing anything from it means several missed broadcasts: the stored position is history,
+# not where the node is. Reporting it as current keeps a node that is off, or out of range, "home".
+POSITION_STALE_AFTER = timedelta(hours=1)
 
 
 def _build_device_trackers(
@@ -38,6 +49,7 @@ def _build_device_trackers(
             entity_description=TrackerEntityDescription(key="node_position"),
             gateway=gateway,
             node_id=node_id,
+            is_gateway=node_id == runtime_data.gateway_node.get("num"),
         )
         for node_id, node_info in nodes_with_position.items()
     ]
@@ -92,17 +104,77 @@ class MeshtasticDeviceTracker(MeshtasticNodeEntity, TrackerEntity):
         entity_description: TrackerEntityDescription,
         gateway: typing.Mapping[str, typing.Any],
         node_id: int,
+        *,
+        is_gateway: bool = False,
     ) -> None:
         super().__init__(coordinator, gateway, node_id, DEVICE_TRACKER_DOMAIN, entity_description)
         self._attr_name = None
         self._attr_has_entity_name = True
+        # the gateway does not hear itself, so it has no meaningful lastHeard to judge staleness by;
+        # its availability already follows the gateway link through the coordinator
+        self._is_gateway = is_gateway
+        self._cancel_stale_timer: CALLBACK_TYPE | None = None
         # the position is known already; without this the tracker has none until the next coordinator update
         self._async_update_attrs()
 
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._async_schedule_stale_timer()
+
+    async def async_will_remove_from_hass(self) -> None:
+        self._cancel_stale_timer_callback()
+        await super().async_will_remove_from_hass()
+
+    def _cancel_stale_timer_callback(self) -> None:
+        if self._cancel_stale_timer is not None:
+            self._cancel_stale_timer()
+            self._cancel_stale_timer = None
+
+    def _stale_at(self) -> datetime | None:
+        """When the stored position stops being current, or None if that cannot be judged."""
+        if self._is_gateway or self.node_id not in self.coordinator.data:
+            return None
+        last_heard = self.coordinator.data[self.node_id].get("lastHeard")
+        if not last_heard:
+            return None
+        return dt_util.utc_from_timestamp(last_heard) + POSITION_STALE_AFTER
+
+    def _async_schedule_stale_timer(self) -> None:
+        self._cancel_stale_timer_callback()
+        if self.hass is None:
+            return
+        stale_at = self._stale_at()
+        if stale_at is None:
+            return
+        delay = (stale_at - dt_util.utcnow()).total_seconds()
+        if delay <= 0:
+            return
+        # nothing else wakes the tracker up when a node simply goes quiet: coordinator updates only
+        # arrive with mesh traffic, and the fallback poll is hourly
+        self._cancel_stale_timer = async_call_later(self.hass, delay, self._async_stale_timer_expired)
+
+    @property
+    def available(self) -> bool:
+        # the coordinator-based available only reports gateway health and node presence, so the
+        # position freshness recorded in _attr_available has to be folded in here (as sensor.py does)
+        return super().available and self._attr_available
+
+    @callback
+    def _async_stale_timer_expired(self, _now: datetime) -> None:
+        self._cancel_stale_timer = None
+        # the timer was set for the moment the position goes stale, and any newer packet from the
+        # node would have rescheduled it through a coordinator update
+        self._attr_available = False
+        self.async_write_ha_state()
+
     def _async_update_attrs(self) -> None:
-        self._attr_available = (
-            self.node_id in self.coordinator.data and "position" in self.coordinator.data[self.node_id]
-        )
+        node = self.coordinator.data.get(self.node_id, {})
+        stale_at = self._stale_at()
+        # a peer with no lastHeard has never been heard by the gateway, so its stored position
+        # cannot be shown as current either
+        heard_recently = self._is_gateway or (stale_at is not None and dt_util.utcnow() < stale_at)
+        self._attr_available = "position" in node and heard_recently
+        self._async_schedule_stale_timer()
         if not self._attr_available:
             return
 
