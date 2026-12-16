@@ -540,7 +540,7 @@ Home Assistant, so the history is the same on every device you open Home Assista
 
 - Channels and nodes are taken from the gateway, so new nodes appear as the gateway hears them.
 - One conversation per channel and per node, with unread markers and search.
-- The nodes can be sorted by latest message, when they were last heard, hops away or name; favourites have a section of their own.
+- The arrow beside Favourites and Direct messages sorts that section by latest message, when they were last heard, hops away or name.
 - Sent messages show their delivery state: heard by the mesh, acknowledged by the recipient (direct messages),
   no acknowledgement, or failed with the routing error.
 - Messages sent from the chat are also recorded in the logbook next to received ones.

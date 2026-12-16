@@ -539,6 +539,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._conversation = null;
     this._messages = new Map(); // `${entryId}|${conversation}` -> message[]
     this._filter = "";
+    this._sortMenu = null; // the section whose sort choices are open
     this._showThread = false;
     this._persisted = loadState();
     this._persisted.lastRead = this._persisted.lastRead || {};
@@ -1738,12 +1739,6 @@ class MeshtasticChatPanel extends HTMLElement {
             <ha-icon icon="mdi:magnify"></ha-icon>
             <input type="search" placeholder="Search channels and nodes" aria-label="Search channels and nodes" />
           </div>
-          <label class="node-sort">
-            Sort nodes by
-            <select>${Object.entries(NODE_SORTS)
-              .map(([value, sort]) => `<option value="${value}">${sort.label}</option>`)
-              .join("")}</select>
-          </label>
           <nav class="conversations" aria-label="Conversations"></nav>
         </aside>
         <main class="thread">
@@ -1820,13 +1815,12 @@ class MeshtasticChatPanel extends HTMLElement {
       this._renderList();
     });
 
-    // outside the list, which is redrawn on every update and would close the open choices
-    const sort = root.querySelector(".node-sort select");
-    sort.value = this._nodeSort();
-    sort.addEventListener("change", () => {
-      this._persisted.nodeSort = sort.value;
-      saveState(this._persisted);
-      this._renderList();
+    // a click anywhere else, or Escape, closes the sort choices
+    root.addEventListener("click", (ev) => {
+      if (this._sortMenu && !ev.target.closest(".sort-menu, [data-action=sort-menu]")) this._setSortMenu(null);
+    });
+    root.addEventListener("keydown", (ev) => {
+      if (this._sortMenu && ev.key === "Escape") this._setSortMenu(null, this._sortMenu);
     });
 
     root.querySelector(".toolbar-button").addEventListener("click", () => {
@@ -1865,6 +1859,23 @@ class MeshtasticChatPanel extends HTMLElement {
         ev.preventDefault();
         const gateway = this._gateway();
         if (gateway && gateway.gateway.num !== null && gateway.gateway.num !== undefined) this._openDetails("node", gateway.gateway.num);
+        return;
+      }
+      const sortButton = ev.target.closest("[data-action=sort-menu]");
+      if (sortButton) {
+        ev.preventDefault();
+        const { section } = sortButton.dataset;
+        this._setSortMenu(this._sortMenu === section ? null : section, section);
+        return;
+      }
+      const sortChoice = ev.target.closest("[data-action=sort]");
+      if (sortChoice) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const { section, sort } = sortChoice.dataset;
+        this._persisted.nodeSorts = { ...this._persisted.nodeSorts, [section]: sort };
+        saveState(this._persisted);
+        this._setSortMenu(null, section);
         return;
       }
       const star = ev.target.closest("[data-action=favorite]");
@@ -2036,8 +2047,31 @@ class MeshtasticChatPanel extends HTMLElement {
       .join("");
   }
 
-  _nodeSort() {
-    return Object.hasOwn(NODE_SORTS, this._persisted.nodeSort) ? this._persisted.nodeSort : "activity";
+  _nodeSort(section) {
+    const sort = (this._persisted.nodeSorts || {})[section];
+    return Object.hasOwn(NODE_SORTS, sort) ? sort : "activity";
+  }
+
+  _setSortMenu(section, focus = null) {
+    this._sortMenu = section;
+    this._renderList();
+    // the list was redrawn, so the focus goes back to the arrow that was used
+    if (focus) this._listEl.querySelector(`[data-action=sort-menu][data-section="${focus}"]`)?.focus();
+  }
+
+  // a section heading with the arrow that opens its sort choices
+  _sortHeading(section, title) {
+    const current = this._nodeSort(section);
+    const open = this._sortMenu === section;
+    const choices = Object.entries(NODE_SORTS)
+      .map(
+        ([value, sort]) =>
+          `<button role="menuitemradio" aria-checked="${value === current}" data-action="sort" data-section="${section}" data-sort="${value}">${sort.label}</button>`
+      )
+      .join("");
+    return `<h2 class="sortable">${title}<button class="sort-toggle" data-action="sort-menu" data-section="${section}" aria-haspopup="menu" aria-expanded="${open}" aria-label="Sort ${title}" title="Sorted by: ${NODE_SORTS[current].label}"><ha-icon icon="mdi:chevron-${open ? "up" : "down"}"></ha-icon></button>${
+      open ? `<div class="sort-menu" role="menu">${choices}</div>` : ""
+    }</h2>`;
   }
 
   _renderList() {
@@ -2064,10 +2098,8 @@ class MeshtasticChatPanel extends HTMLElement {
       .join("");
 
     const lastTs = (n) => (gateway.conversations[n.conversation] || {}).ts || 0;
-    const { compare } = NODE_SORTS[this._nodeSort()];
-    const nodes = gateway.nodes
-      .filter((n) => matches(n.long_name, n.short_name, n.user_id))
-      .sort((a, b) => compare(a, b, lastTs));
+    const nodes = gateway.nodes.filter((n) => matches(n.long_name, n.short_name, n.user_id));
+    const sorted = (section, list) => list.sort((a, b) => NODE_SORTS[this._nodeSort(section)].compare(a, b, lastTs));
 
     // conversations with nodes that are no longer in the node database
     const knownNodes = new Set(gateway.nodes.map((n) => n.conversation));
@@ -2084,8 +2116,8 @@ class MeshtasticChatPanel extends HTMLElement {
         meta: n.last_heard ? `heard ${this._formatAgo(n.last_heard)} ago` : "",
         node: n.stub ? null : n.num,
       });
-    const favourites = nodes.filter((n) => n.favorite);
-    const others = [...nodes.filter((n) => !n.favorite), ...orphaned];
+    const favourites = sorted("favourites", nodes.filter((n) => n.favorite));
+    const others = [...sorted("others", nodes.filter((n) => !n.favorite)), ...orphaned];
     const favouriteItems = favourites.map(nodeItem).join("");
     const nodeItems = others.map(nodeItem).join("");
 
@@ -2116,8 +2148,8 @@ class MeshtasticChatPanel extends HTMLElement {
           : ""
       }</h2>
       ${channelItems || `<p class="empty">No matching channels</p>`}
-      ${favouriteItems ? `<h2>Favourites</h2>${favouriteItems}` : ""}
-      ${nodeItems || !favouriteItems ? `<h2>Direct messages</h2>${nodeItems || `<p class="empty">No matching nodes</p>`}` : ""}
+      ${favouriteItems ? `${this._sortHeading("favourites", "Favourites")}${favouriteItems}` : ""}
+      ${nodeItems || !favouriteItems ? `${this._sortHeading("others", "Direct messages")}${nodeItems || `<p class="empty">No matching nodes</p>`}` : ""}
     `;
   }
 
