@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from collections import defaultdict
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -16,6 +18,8 @@ from homeassistant.const import STATE_UNKNOWN
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.meshtastic import api, helpers
+from custom_components.meshtastic.aiomeshtastic.interface import MeshInterface
+from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2, storeforward_pb2
 from custom_components.meshtastic.api import MeshtasticApiClient, MeshtasticApiClientError
 from custom_components.meshtastic.const import (
     CONF_CONNECTION_TCP_HOST,
@@ -24,6 +28,7 @@ from custom_components.meshtastic.const import (
     DOMAIN,
     ConnectionType,
 )
+from custom_components.meshtastic.coordinator import MeshtasticDataUpdateCoordinator
 
 from .conftest import GATEWAY_NUM, PEER_KEY, PEER_NUM, FakeClient, canonical, make_node
 
@@ -40,6 +45,9 @@ def bare_client(hass: HomeAssistant | None = None) -> MeshtasticApiClient:
     client._config_entry_id = "entry"
     client._interface = MagicMock()
     client._store_forward_seen = {}
+    client._text_consumers_ready = True
+    client._pending_text_events = []
+    client._pending_text_keys = {}
     client._seen_node_ids = set()
     client._seen_public_keys = set()
     client._node_discovery_seeded = False
@@ -253,3 +261,58 @@ async def test_connect_seeds_discovery_from_the_node_db(hass: HomeAssistant) -> 
             task.cancel()
 
     assert [e.data["node"] for e in discovered] == [0x33333333]
+
+
+async def test_coordinator_preserves_local_receipt_across_snapshots(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    """A node snapshot with an older lastHeard must not undo a just-heard live packet."""
+    coordinator = MeshtasticDataUpdateCoordinator(hass=hass, config_entry=entry)
+    now = int(time.time())
+    coordinator.data = {PEER_NUM: {"num": PEER_NUM, "lastHeard": now, "user": {"longName": "Peer"}}}
+    # node announcement republishing the radio DB's older lastHeard
+    hass.bus.async_fire(
+        api.EVENT_MESHTASTIC_API_NODE_UPDATED,
+        {
+            "config_entry_id": entry.entry_id,
+            "node": PEER_NUM,
+            "data": {"num": PEER_NUM, "lastHeard": now - 7200, "user": {"longName": "Peer2"}},
+            "is_new": False,
+        },
+    )
+    await hass.async_block_till_done()
+    assert coordinator.data[PEER_NUM]["lastHeard"] == now
+    assert coordinator.data[PEER_NUM]["user"]["longName"] == "Peer2"
+    await coordinator.async_shutdown()
+
+
+async def test_replay_packet_does_not_refresh_sender_last_heard() -> None:
+    """Receipt of history is not contact with the original sender."""
+    interface = object.__new__(MeshInterface)
+    old = 1_700_000_000
+    interface._node_database = {PEER_NUM: {"num": PEER_NUM, "lastHeard": old, "user": {"id": f"!{PEER_NUM:08x}"}}}
+    interface._app_listeners = defaultdict(list)
+    sf = storeforward_pb2.StoreAndForward(
+        rr=storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST, text=b"old", original_id=42
+    )
+    mesh_packet = mesh_pb2.MeshPacket(
+        id=9999,
+        to=GATEWAY_NUM,
+        rx_time=old + 100_000,
+        rx_snr=5.5,
+        decoded=mesh_pb2.Data(portnum=portnums_pb2.STORE_FORWARD_APP, payload=sf.SerializeToString()),
+    )
+    setattr(mesh_packet, "from", PEER_NUM)
+    await interface._process_node_info(mesh_pb2.FromRadio(packet=mesh_packet))
+    assert interface._node_database[PEER_NUM]["lastHeard"] == old
+    # a live packet still refreshes it
+    live = mesh_pb2.MeshPacket(
+        id=43,
+        to=GATEWAY_NUM,
+        rx_time=old + 100_000,
+        rx_snr=5.5,
+        decoded=mesh_pb2.Data(portnum=portnums_pb2.TEXT_MESSAGE_APP, payload=b"hi"),
+    )
+    setattr(live, "from", PEER_NUM)
+    await interface._process_node_info(mesh_pb2.FromRadio(packet=live))
+    assert interface._node_database[PEER_NUM]["lastHeard"] == old + 100_000

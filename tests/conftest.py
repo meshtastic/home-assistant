@@ -71,6 +71,9 @@ class FakeClient:
     def add_connection_state_listener(self, listener: Any) -> Any:  # noqa: ARG002
         return lambda: None
 
+    def mark_text_consumers_ready(self) -> None:
+        return None
+
     @property
     def node_count(self) -> int:
         return len(self.nodes)

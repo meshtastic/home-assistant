@@ -140,7 +140,7 @@ Gateway nodes offer more triggers than other nodes. You can further refine the t
 sent/received on a particular channel or as direct message.
 
 In the automation, `trigger.event.data` holds the message's `message`, `message_id`, `reply_id` (empty unless it
-is a reply) and `is_reaction`, so an action can reply or react to it. It also holds `store_forward`,
+is a reply) and `is_reaction`, so an action can reply or react to it. It also holds `store_forward`, `live_after_replay`,
 `original_id` and `rx_time`. Device triggers are live-only: a message replayed by a Store &
 Forward server does not fire them, so existing automations never act on history they did not opt
 into. Replays still appear in Mesh Chat and the logbook, and on the text message event below.
@@ -169,16 +169,20 @@ data: {...}               # event specific, see below
 Packet based events also carry `message_id`, the mesh packet id. A message replayed by a
 Store & Forward server fires the same text message event with `store_forward` true, `original_id`
 the original packet id; `rx_time` is null, because the original receive time is not transmitted
-with a replay. `message_id` is that original id, and a message already delivered live or as a
-replay (in either order, including after a restart) is not fired again. Event automations that
-should only act on live messages must exclude `store_forward` true. On a live
-message `store_forward` is false and `original_id` is null. Inside `data`, `to` is
+with a replay. `message_id` is that original id. A replay of a message already delivered live is
+not fired again, and neither is a repeated replay, including after a restart, for as long as the
+message is still in the deduplication cache (the last 4096 delivered messages per gateway; once
+evicted, a replay fires again). If the replay arrives first and the live copy follows, the live
+copy still fires with `store_forward` false and `live_after_replay` true, so live-only automations
+and device triggers see the live occurrence; it is not logged or added to Mesh Chat a second time.
+Event automations that should only act on live messages must exclude `store_forward` true. On an
+ordinary live message `store_forward` and `live_after_replay` are false and `original_id` is null. Inside `data`, `to` is
 `{node: <number>, channel: null}` for a direct message and `{node: null, channel: <index>}` for a
 channel broadcast; the channel index is the gateway's own.
 
 | Event | Fired when | `data` |
 | --- | --- | --- |
-| `meshtastic_api_text_message` | a text message is received | `from`, `from_id` (`!xxxxxxxx`), `to`, `gateway`, `message`, `hops_away` (null when unknown), `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi`, `via_mqtt`, `xeddsa_signed`, `reply_id`, `is_reaction`, `rx_time`, `store_forward`, `original_id` |
+| `meshtastic_api_text_message` | a text message is received | `from`, `from_id` (`!xxxxxxxx`), `to`, `gateway`, `message`, `hops_away` (null when unknown), `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi`, `via_mqtt`, `xeddsa_signed`, `reply_id`, `is_reaction`, `rx_time`, `store_forward`, `original_id`, `live_after_replay` |
 | `meshtastic_api_text_message_out` | the gateway sends a text message | `from` (the gateway), `to`, `gateway`, `message`, `reply_id`, `is_reaction` |
 | `meshtastic_api_detection_sensor` | a detection sensor packet is received | `from`, `to`, `gateway`, `message` (the sensor text) |
 | `meshtastic_api_mesh_beacon` | a Mesh Beacon is received | `from`, `to`, `gateway`, `beacon`, `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi` |

@@ -84,6 +84,9 @@ class FakeClient:
             settings["moduleSettings"] = module_settings
         return {"index": index, "role": role, "settings": settings}
 
+    def mark_text_consumers_ready(self) -> None:
+        return None
+
     def get_node_info(self, node_id: int) -> MeshNode | None:
         if node_id == ANNA:
             return MeshNode(id=ANNA, user_id="!a1b2c3d4", short_name="ANNA", long_name="Anna Hiking")
@@ -1299,3 +1302,13 @@ async def test_store_forward_replay_is_flagged_with_original_time(hass: HomeAssi
     message = chat.history("channel:1")[-1]
     assert message["store_forward"] is True
     assert message["rx_time"] == 1_760_000_000
+
+
+async def test_live_after_replay_is_not_added_to_chat_again(hass: HomeAssistant, chat_setup: ChatSetup) -> None:
+    entry, chat, _ = chat_setup
+    _fire_text(hass, entry, channel=1, message_id=21, text="replayed", signal={"store_forward": True})
+    await hass.async_block_till_done()
+    before = len(chat.history("channel:1"))
+    _fire_text(hass, entry, channel=1, message_id=21, text="replayed", signal={"live_after_replay": True})
+    await hass.async_block_till_done()
+    assert len(chat.history("channel:1")) == before

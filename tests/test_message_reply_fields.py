@@ -13,12 +13,18 @@ import probatio as vol
 import pytest
 from homeassistant.components.automation import DOMAIN as AUTOMATION_DOMAIN
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant.common import async_capture_events, async_mock_service
 
 from custom_components.meshtastic import services
 from custom_components.meshtastic.api import EVENT_MESHTASTIC_API_TEXT_MESSAGE
-from custom_components.meshtastic.const import DOMAIN, EVENT_MESHTASTIC_DOMAIN_EVENT
+from custom_components.meshtastic.const import (
+    DOMAIN,
+    EVENT_MESHTASTIC_DOMAIN_EVENT,
+    EVENT_MESHTASTIC_DOMAIN_MESSAGE_LOG,
+)
+from custom_components.meshtastic.entity import GatewayChannelEntity
 from custom_components.meshtastic.logbook import async_setup_message_logger
 
 from .conftest import GATEWAY_NUM, PEER_NUM
@@ -154,3 +160,24 @@ async def test_replay_does_not_fire_device_trigger_domain_events(hass: HomeAssis
     await hass.async_block_till_done()
     cancel()
     assert events == []
+
+
+@pytest.mark.usefixtures("devices")
+async def test_live_after_replay_fires_domain_event_but_no_log_entry(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    """The live occurrence reaches device triggers; history already logged it, so no second log entry."""
+    er.async_get(hass).async_get_or_create(
+        DOMAIN, DOMAIN, GatewayChannelEntity.build_unique_id(entry.entry_id, GATEWAY_NUM, 0)
+    )
+    events = async_capture_events(hass, EVENT_MESHTASTIC_DOMAIN_EVENT)
+    log_events = async_capture_events(hass, EVENT_MESHTASTIC_DOMAIN_MESSAGE_LOG)
+    cancel = await async_setup_message_logger(hass, entry)
+    data = _text_message(entry, reply_id=None, is_reaction=False)
+    data["data"]["store_forward"] = False
+    data["data"]["live_after_replay"] = True
+    hass.bus.async_fire(EVENT_MESHTASTIC_API_TEXT_MESSAGE, data)
+    await hass.async_block_till_done()
+    cancel()
+    assert {event.data["type"] for event in events} == {"message.sent", "message.received"}
+    assert log_events == []

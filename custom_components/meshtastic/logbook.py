@@ -30,6 +30,7 @@ from .const import (
     DOMAIN,
     EVENT_MESHTASTIC_DOMAIN_EVENT,
     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION,
+    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_LIVE_AFTER_REPLAY,
     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE,
     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID,
     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_ORIGINAL_ID,
@@ -153,6 +154,7 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
             reply_id = data.get("reply_id")
             is_reaction = bool(data.get("is_reaction", False))
             store_forward = bool(data.get("store_forward", False))
+            live_after_replay = bool(data.get("live_after_replay", False))
             original_id = data.get("original_id")
             rx_time = data.get("rx_time")
 
@@ -164,6 +166,7 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID: reply_id,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION: is_reaction,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_STORE_FORWARD: store_forward,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_LIVE_AFTER_REPLAY: live_after_replay,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_ORIGINAL_ID: original_id,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_RX_TIME: rx_time,
                 }
@@ -183,6 +186,7 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID: reply_id,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION: is_reaction,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_STORE_FORWARD: store_forward,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_LIVE_AFTER_REPLAY: live_after_replay,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_ORIGINAL_ID: original_id,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_RX_TIME: rx_time,
                 }
@@ -196,7 +200,9 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
 
                 hass.bus.async_fire(event_type=EVENT_MESHTASTIC_DOMAIN_EVENT, event_data=domain_event_data)
 
-        if produce_log_event and (to_dm_entity_id or to_channel_entity_id):
+        # a live copy after its replay already reached the logbook as history;
+        # the domain event above is its live occurrence, not a second log entry
+        if produce_log_event and not data.get("live_after_replay", False) and (to_dm_entity_id or to_channel_entity_id):
             _publish_message_log_event(
                 hass,
                 entry,

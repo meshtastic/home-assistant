@@ -32,6 +32,9 @@ def bare_client(hass: HomeAssistant) -> MeshtasticApiClient:
     client._config_entry_id = "entry"
     client._interface = MagicMock()
     client._store_forward_seen = {}
+    client._text_consumers_ready = True
+    client._pending_text_events = []
+    client._pending_text_keys = {}
     client.get_own_node = lambda: {"num": GATEWAY_NUM}  # type: ignore[method-assign]
     return client
 
@@ -44,6 +47,7 @@ def replay_packet(  # noqa: PLR0913
     original_id: int | None = None,
     channel: int = 1,
     payload: bytes | None = None,
+    to: int = GATEWAY_NUM,
 ) -> Packet:
     """
     Build a replay as firmware does: original from/channel/rx_time, addressed to the requester.
@@ -58,7 +62,7 @@ def replay_packet(  # noqa: PLR0913
         payload = sf.SerializeToString()
     mesh_packet = mesh_pb2.MeshPacket(
         id=packet_id,
-        to=GATEWAY_NUM,
+        to=to,
         channel=channel,
         rx_time=RX_TIME,
         rx_snr=5.5,
@@ -229,7 +233,8 @@ def live_packet(text: str = "missed you", packet_id: int = ORIGINAL_ID) -> Simpl
     )
 
 
-async def test_live_copy_after_replay_is_not_fired_again(hass: HomeAssistant) -> None:
+async def test_live_copy_after_replay_still_reaches_live_consumers(hass: HomeAssistant) -> None:
+    """History first must not swallow the live occurrence automations would have seen."""
     client = bare_client(hass)
     events = []
     hass.bus.async_listen(api.EVENT_MESHTASTIC_API_TEXT_MESSAGE, events.append)
@@ -239,8 +244,78 @@ async def test_live_copy_after_replay_is_not_fired_again(hass: HomeAssistant) ->
     )
     await client._on_text_message(SimpleNamespace(id=PEER_NUM), live_packet())
     await hass.async_block_till_done()
-    assert len(events) == 1
+    assert len(events) == 2
     assert events[0].data["data"]["store_forward"] is True
+    assert events[1].data["data"]["store_forward"] is False
+    assert events[1].data["data"]["live_after_replay"] is True
+
+
+async def test_off_target_direct_replay_is_dropped_and_not_remembered(hass: HomeAssistant) -> None:
+    client = bare_client(hass)
+    events = []
+    hass.bus.async_listen(api.EVENT_MESHTASTIC_API_TEXT_MESSAGE, events.append)
+    await client._on_store_forward(
+        SimpleNamespace(id=PEER_NUM),
+        replay_packet(storeforward_pb2.StoreAndForward.ROUTER_TEXT_DIRECT, to=0x33333333),
+    )
+    await hass.async_block_till_done()
+    assert events == []
+    # not recorded as delivered: a correctly addressed copy still gets through
+    await client._on_store_forward(
+        SimpleNamespace(id=PEER_NUM),
+        replay_packet(storeforward_pb2.StoreAndForward.ROUTER_TEXT_DIRECT),
+    )
+    await hass.async_block_till_done()
+    assert len(events) == 1
+
+
+async def test_startup_text_is_buffered_until_consumers_ready(hass: HomeAssistant) -> None:
+    client = bare_client(hass)
+    client._text_consumers_ready = False
+    events = []
+    hass.bus.async_listen(api.EVENT_MESHTASTIC_API_TEXT_MESSAGE, events.append)
+    await client._on_store_forward(
+        SimpleNamespace(id=PEER_NUM),
+        replay_packet(storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST, packet_id=9999),
+    )
+    # a repeat while buffered is still one message
+    await client._on_store_forward(
+        SimpleNamespace(id=PEER_NUM),
+        replay_packet(storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST, packet_id=8888),
+    )
+    await hass.async_block_till_done()
+    assert events == []
+    client.mark_text_consumers_ready()
+    await hass.async_block_till_done()
+    assert len(events) == 1
+    # and only now is it recorded: a later resend is suppressed
+    await client._on_store_forward(
+        SimpleNamespace(id=PEER_NUM),
+        replay_packet(storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST, packet_id=7777),
+    )
+    await hass.async_block_till_done()
+    assert len(events) == 1
+
+
+async def test_buffered_replay_from_failed_setup_does_not_suppress_resend(hass: HomeAssistant) -> None:
+    client = bare_client(hass)
+    client._init_store_forward_store()
+    client._text_consumers_ready = False
+    await client._on_store_forward(
+        SimpleNamespace(id=PEER_NUM),
+        replay_packet(storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST, packet_id=9999),
+    )
+    client._packet_processor = MagicMock()
+    client._background_tasks = set()
+    client._interface.stop = AsyncMock()
+    await client.disconnect()
+    recreated = bare_client(hass)
+    recreated._init_store_forward_store()
+    await recreated._async_load_store_forward_seen()
+    events = await fire(
+        recreated, hass, replay_packet(storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST, packet_id=8888)
+    )
+    assert len(events) == 1
 
 
 async def test_reused_packet_id_with_different_text_is_not_discarded(hass: HomeAssistant) -> None:

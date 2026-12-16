@@ -367,7 +367,9 @@ class MeshtasticChat:
 
         from_id = data.get("from")
         to = data.get("to") or {}
-        if from_id is None:
+        # a live copy after its replay is already in history as the replay;
+        # it is the live occurrence for automations, not a second chat message
+        if from_id is None or data.get("live_after_replay"):
             return
 
         if to.get("node") is None and to.get("channel") is not None:
