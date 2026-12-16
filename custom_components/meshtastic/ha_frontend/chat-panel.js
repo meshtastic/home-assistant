@@ -498,7 +498,7 @@ const saveState = (state) => {
   }
 };
 
-// orders of the node list; favourites stay on top in every one, and nodes that lack the value go last
+// orders of the node list, used in the favourites and in the other nodes; nodes that lack the value go last
 const lastHeard = (n) => n.last_heard || 0;
 const hopsAway = (n) => n.hops_away ?? Number.MAX_SAFE_INTEGER;
 const NODE_SORTS = {
@@ -2067,10 +2067,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const { compare } = NODE_SORTS[this._nodeSort()];
     const nodes = gateway.nodes
       .filter((n) => matches(n.long_name, n.short_name, n.user_id))
-      .sort(
-        (a, b) =>
-          (b.favorite === true) - (a.favorite === true) || compare(a, b, lastTs)
-      );
+      .sort((a, b) => compare(a, b, lastTs));
 
     // conversations with nodes that are no longer in the node database
     const knownNodes = new Set(gateway.nodes.map((n) => n.conversation));
@@ -2079,15 +2076,18 @@ class MeshtasticChatPanel extends HTMLElement {
       .map((c) => this._conversationInfo(gateway, c))
       .filter((n) => matches(n.long_name, n.user_id));
 
-    const nodeItems = [...nodes, ...orphaned]
-      .map((n) => this._listItem(gateway, n.conversation, {
+    const nodeItem = (n) =>
+      this._listItem(gateway, n.conversation, {
         avatar: this._avatar(n.num, n.short_name),
         title: n.long_name,
         trailing: n.stub ? "" : this._star(n, { canFavorite: gateway.can_favorite }),
         meta: n.last_heard ? `heard ${this._formatAgo(n.last_heard)} ago` : "",
         node: n.stub ? null : n.num,
-      }))
-      .join("");
+      });
+    const favourites = nodes.filter((n) => n.favorite);
+    const others = [...nodes.filter((n) => !n.favorite), ...orphaned];
+    const favouriteItems = favourites.map(nodeItem).join("");
+    const nodeItems = others.map(nodeItem).join("");
 
     const unavailable = gateway.available
       ? ""
@@ -2116,8 +2116,8 @@ class MeshtasticChatPanel extends HTMLElement {
           : ""
       }</h2>
       ${channelItems || `<p class="empty">No matching channels</p>`}
-      <h2>Direct messages</h2>
-      ${nodeItems || `<p class="empty">No matching nodes</p>`}
+      ${favouriteItems ? `<h2>Favourites</h2>${favouriteItems}` : ""}
+      ${nodeItems || !favouriteItems ? `<h2>Direct messages</h2>${nodeItems || `<p class="empty">No matching nodes</p>`}` : ""}
     `;
   }
 
