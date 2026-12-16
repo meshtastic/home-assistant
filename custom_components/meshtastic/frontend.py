@@ -51,10 +51,13 @@ def _panel_digest() -> str:
 
 
 async def async_register_frontend(hass: HomeAssistant) -> None:
+    # everything that has to be awaited comes first: gateways set up at the same time, and checking for the panel
+    # and adding it must not be interrupted, or the second one is refused for overwriting it
+    await _async_register_static_path(hass)
+    digest = str(time.time()) if _DEBUG else await hass.async_add_executor_job(_panel_digest)
+
     # Add to sidepanel if needed
     if DOMAIN not in hass.data.get("frontend_panels", {}):
-        await _async_register_static_path(hass)
-
         async_register_built_in_panel(
             hass,
             component_name="custom",
@@ -66,8 +69,7 @@ async def async_register_frontend(hass: HomeAssistant) -> None:
                     "name": "meshtastic-frontend",
                     "embed_iframe": False,
                     "trust_external": False,
-                    "module_url": f"{URL_BASE}/frontend/panel.js?"
-                    + (str(time.time()) if _DEBUG else await hass.async_add_executor_job(_panel_digest)),
+                    "module_url": f"{URL_BASE}/frontend/panel.js?{digest}",
                 }
             },
             require_admin=True,
@@ -83,13 +85,14 @@ async def async_unregister_frontend(hass: HomeAssistant) -> None:
 
 
 async def async_register_chat_frontend(hass: HomeAssistant, *, require_admin: bool) -> None:
+    # awaited before the check, for the same reason as in async_register_frontend
+    await _async_register_static_path(hass)
     panels = hass.data.get("frontend_panels", {})
     if (existing := panels.get(CHAT_PANEL_URL_PATH)) is not None:
         if existing.require_admin == require_admin:
             return
         async_remove_panel(hass, frontend_url_path=CHAT_PANEL_URL_PATH)
 
-    await _async_register_static_path(hass)
     async_register_built_in_panel(
         hass,
         component_name="custom",
