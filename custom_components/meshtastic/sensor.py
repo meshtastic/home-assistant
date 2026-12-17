@@ -99,6 +99,9 @@ class MeshtasticSensor(MeshtasticNodeEntity, SensorEntity):
         node_id: int,
     ) -> None:
         super().__init__(coordinator, gateway, node_id, SENSOR_DOMAIN, entity_description)
+        if entity_description.attributes_fn is not None:
+            # known already; without this the attributes wait for the next coordinator update
+            self._attr_extra_state_attributes = entity_description.attributes_fn(self)
 
     @callback
     def _async_update_attrs(self) -> None:
@@ -127,6 +130,11 @@ def _build_node_sensors(
         if not last_heard_int:
             return None
         return dt.datetime.fromtimestamp(last_heard_int, tz=dt.UTC)
+
+    def position_attributes(device: MeshtasticNodeEntity) -> dict[str, Any]:
+        # latitude/longitude attributes are what the map card plots; absent until a position is known
+        position = device.coordinator.data.get(device.node_id, {}).get("position", {})
+        return {key: position[key] for key in ("latitude", "longitude", "altitude") if position.get(key) is not None}
 
     entities += [
         MeshtasticSensor(
@@ -217,6 +225,7 @@ def _build_node_sensors(
                 key="node_long_name",
                 entity_category=EntityCategory.DIAGNOSTIC,
                 value_fn=lambda device: device.coordinator.data[device.node_id].get("user", {}).get("longName", None),
+                attributes_fn=position_attributes,
             ),
             gateway=gateway,
             node_id=node_id,
