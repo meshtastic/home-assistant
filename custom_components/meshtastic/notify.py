@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 from copy import deepcopy
@@ -39,9 +40,16 @@ from .const import (
     SERVICE_SEND_TEXT,
     ConfigOptionNotifyPlatformNodes,
 )
+from .renumber import (
+    async_load_notify_node_keys,
+    async_save_notify_node_keys,
+    canonical_node_num,
+    node_public_key,
+    stale_renumbered_nums,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Awaitable, Callable, Mapping
 
     from homeassistant.core import Event, HomeAssistant
     from homeassistant.helpers.device_registry import DeviceInfo
@@ -79,7 +87,20 @@ async def async_setup_entry(
 ) -> None:
     entity_registry = er.async_get(hass)
     platform = entity_platform.async_get_current_platform()
-    await _add_node_entities(hass, config_entry, platform, entity_registry, async_add_entities)
+
+    # keep each notify node's public key, so a firmware 2.8 renumber can be followed at the next
+    # setup even for nodes this entry does not select
+    notify_node_keys = await async_load_notify_node_keys(hass, config_entry.entry_id)
+    notify_node_keys_lock = asyncio.Lock()
+
+    async def record_notify_node_keys(new_keys: Mapping[int, str]) -> None:
+        async with notify_node_keys_lock:
+            changed = {num: key for num, key in new_keys.items() if notify_node_keys.get(num) != key}
+            if changed:
+                notify_node_keys.update(changed)
+                await async_save_notify_node_keys(hass, config_entry.entry_id, notify_node_keys)
+
+    await _add_node_entities(hass, config_entry, platform, entity_registry, async_add_entities, record_notify_node_keys)
     await _add_channel_entities(hass, config_entry, platform, entity_registry, async_add_entities)
 
     should_create_node = _create_node_entity_filter_factory(config_entry)
@@ -99,6 +120,26 @@ async def async_setup_entry(
         if "user" not in node_info or "longName" not in node_info["user"]:
             return
 
+        # a stale pre-renumber DB entry must not recreate the old entity once the canonical
+        # number has one; it targets a number the node no longer answers on
+        key = node_public_key(node_info)
+        canonical = canonical_node_num(key)
+        if (
+            canonical is not None
+            and canonical != node_id
+            and (
+                entity_registry.async_get_entity_id(
+                    platform.domain, platform.platform_name, f"meshtastic_node_{canonical}"
+                )
+            )
+        ):
+            return
+
+        if key and notify_node_keys.get(node_id) != key:
+            config_entry.async_create_background_task(
+                hass, record_notify_node_keys({node_id: key}), name="meshtastic notify node key"
+            )
+
         entity = MeshtasticNodeNotify(node_id=node_id, entity_name=f"{node_info['user']['longName']}")
         registered_entity_id = entity_registry.async_get_entity_id(
             platform.domain, platform.platform_name, cast("str", entity.unique_id)
@@ -115,20 +156,31 @@ async def async_setup_entry(
 
 
 @callback
-async def _add_node_entities(
+async def _add_node_entities(  # noqa: PLR0913
     hass: HomeAssistant,
     config_entry: MeshtasticConfigEntry,
     platform: EntityPlatform,
     entity_registry: EntityRegistry,
     async_add_entities: AddEntitiesCallback,
+    record_notify_node_keys: Callable[[Mapping[int, str]], Awaitable[None]],
 ) -> None:
     """Add selected node notification entities using node numbers for missing names."""
     should_create_node = _create_node_entity_filter_factory(config_entry)
     nodes = await config_entry.runtime_data.client.async_get_all_nodes()
+    # a stale pre-renumber DB entry next to its canonical twin gets no entity of its own:
+    # the renumber follow already moved the old entity onto the canonical number
+    stale_nums = stale_renumbered_nums(nodes)
+    await record_notify_node_keys(
+        {
+            node_id: key
+            for node_id, node_info in nodes.items()
+            if node_id not in stale_nums and should_create_node(node_id) and (key := node_public_key(node_info))
+        }
+    )
     entities = [
         MeshtasticNodeNotify(node_id=node_id, entity_name=node_info.get("user", {}).get("longName") or str(node_id))
         for node_id, node_info in nodes.items()
-        if should_create_node(node_id)
+        if node_id not in stale_nums and should_create_node(node_id)
     ]
     platform = entity_platform.async_get_current_platform()
     entity_registry = er.async_get(hass)
