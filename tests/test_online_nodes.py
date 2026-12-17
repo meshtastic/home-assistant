@@ -105,3 +105,30 @@ async def test_online_node_drops_off_when_window_runs_out(
     state = hass.states.get(entity_id)
     assert state is not None
     assert state.attributes["online_node_names"] == ["Unselected"]
+
+
+async def test_unselected_node_appears_on_recheck_when_list_empty(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    """An unselected node becoming fresh shows up on the periodic recheck, no coordinator update needed."""
+    fake_client.nodes[GATEWAY_NUM] = make_node(
+        GATEWAY_NUM, "Gateway", localStats={"numOnlineNodes": 0, "numTotalNodes": 1}
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, f"{entry.entry_id}_sensor_{GATEWAY_NUM}_stats_nodes_online"
+    )
+    assert entity_id is not None
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.attributes["online_node_names"] == []
+
+    # The gateway cache learns of a fresh unselected peer; the coordinator discards it.
+    fake_client.nodes[UNSELECTED_NUM] = make_node(UNSELECTED_NUM, "Unselected", lastHeard=_epoch(dt.timedelta(0)))
+    async_fire_time_changed(hass, dt_util.utcnow() + dt.timedelta(minutes=6))
+    await hass.async_block_till_done()
+
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.attributes["online_node_names"] == ["Unselected"]

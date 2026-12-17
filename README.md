@@ -112,7 +112,10 @@ The gateway's **Online Nodes** sensor carries the list behind its count as attri
 `online_node_names`, and `online_nodes` with each node's id, short and long name and last-heard time.
 A node counts as online for two hours after it was last heard, matching the firmware's own count, and
 the list covers every node in the gateway's node database, selected or not. Nodes drop off the list
-as their two hours run out, even if nothing new is heard.
+as their two hours run out, even if nothing new is heard. Anyone who can read this sensor in Home
+Assistant can see those node ids, names and last-heard times, including for nodes you did not select;
+disable the sensor if you only want the count kept private, or exclude it from the recorder if you do
+not want the list stored in history.
 
 The gateway entity carries the radio's config as attributes, and each channel entity its settings. Fields
 the Meshtastic protobufs mark sensitive (passwords, PINs, private and channel keys) are left out, since

@@ -64,6 +64,10 @@ PARALLEL_UPDATES = 0
 # Firmware counts a node online for two hours after it was last heard
 # (NUM_ONLINE_SECS in NodeDB.cpp); the list behind the count uses the same window.
 ONLINE_NODE_WINDOW = dt.timedelta(hours=2)
+# The list covers every node in the gateway cache, but coordinator updates only
+# cover selected nodes, so recheck periodically for unselected nodes becoming
+# fresh (or expiring) without a coordinator update.
+ONLINE_NODE_RECHECK = dt.timedelta(minutes=5)
 
 
 def _online_node_attributes(nodes: Mapping[int, Mapping[str, Any]], now: dt.datetime) -> dict[str, Any]:
@@ -159,11 +163,11 @@ class MeshtasticSensor(MeshtasticNodeEntity, SensorEntity):
         if getattr(self, "hass", None) is None:
             return
         online = self._attr_extra_state_attributes.get("online_nodes", [])
-        if not online:
-            return
         now = self.online_attributes_now or dt_util.utcnow()
-        next_expiry = min(dt.datetime.fromisoformat(node["last_heard"]) + ONLINE_NODE_WINDOW for node in online)
-        delay = max((next_expiry - now).total_seconds(), 0) + 1
+        delay = ONLINE_NODE_RECHECK.total_seconds()
+        if online:
+            next_expiry = min(dt.datetime.fromisoformat(node["last_heard"]) + ONLINE_NODE_WINDOW for node in online)
+            delay = min(delay, max((next_expiry - now).total_seconds(), 0) + 1)
         self._cancel_online_expiry = async_call_later(self.hass, delay, self._online_node_expired)
 
     @callback
