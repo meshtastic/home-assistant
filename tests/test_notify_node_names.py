@@ -119,3 +119,32 @@ async def test_a_name_the_user_chose_is_not_touched(hass: HomeAssistant, fake_cl
     await _setup(hass, entry)
 
     assert _friendly(hass, THEIRS) == "Andi's node"
+
+
+async def test_a_long_name_that_reads_like_a_name_with_an_id_is_told_apart(
+    hass: HomeAssistant, fake_client: FakeClient
+) -> None:
+    imitator = 3
+    fake_client.nodes[OURS] = make_node(OURS, NAME)
+    fake_client.nodes[THEIRS] = make_node(THEIRS, NAME)
+    fake_client.nodes[imitator] = make_node(imitator, f"{NAME} (!121207d5)")
+    entry = _entry()
+    entry.add_to_hass(hass)
+    await _setup(hass, entry)
+
+    assert _friendly(hass, OURS) == f"Node {NAME} (!121207d5)"
+    assert _friendly(hass, imitator) == f"Node {NAME} (!121207d5) (!00000003)"
+
+
+async def test_a_chosen_name_ending_in_another_node_id_is_not_touched(
+    hass: HomeAssistant, fake_client: FakeClient
+) -> None:
+    fake_client.nodes[OURS] = make_node(OURS, NAME)
+    entry = _entry()
+    entry.add_to_hass(hass)
+    registry = er.async_get(hass)
+    stored = registry.async_get_or_create("notify", DOMAIN, f"meshtastic_node_{OURS}", config_entry=entry)
+    registry.async_update_entity(stored.entity_id, name=f"Node {NAME} (!deadbeef)")
+    await _setup(hass, entry)
+
+    assert _friendly(hass, OURS) == f"Node {NAME} (!deadbeef)"

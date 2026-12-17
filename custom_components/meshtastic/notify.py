@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import re
 from collections import Counter
 from copy import deepcopy
 from types import MappingProxyType
@@ -56,7 +55,6 @@ if TYPE_CHECKING:
 PARALLEL_UPDATES = 1
 
 # what the integration appends to a node name that more than one node carries
-NODE_ID_SUFFIX = re.compile(r" \(![0-9a-f]{8}\)$")
 
 
 def _create_node_entity_filter_factory(config_entry: MeshtasticConfigEntry) -> Callable[[int], bool]:
@@ -137,12 +135,18 @@ def _async_name_node_entities(
     entities = {e.node_id: e for e in platform.domain_entities.values() if isinstance(e, MeshtasticNodeNotify)}
     for entity in new_entities:
         entities.setdefault(entity.node_id, entity)
-    shared = Counter(e.base_name for e in entities.values())
+    with_id = {e.node_id: f"{e.base_name} (!{e.node_id:08x})" for e in entities.values()}
+    names = {e.node_id: e.base_name for e in entities.values()}
+    # repeated because a long name can itself read like another node's name with its id
+    while True:
+        counts = Counter(names.values())
+        alike = [n for n, name in names.items() if counts[name] > 1 and name != with_id[n]]
+        if not alike:
+            break
+        names.update({n: with_id[n] for n in alike})
 
     for entity in entities.values():
-        name = entity.base_name
-        if shared[name] > 1:
-            name = f"{name} (!{entity.node_id:08x})"
+        name = names[entity.node_id]
         changed = name != entity.name
         entity.set_display_name(name)
 
@@ -150,7 +154,7 @@ def _async_name_node_entities(
         if entity_id is None or (entry := entity_registry.async_get(entity_id)) is None:
             continue
         # a name stored by an earlier rename is brought in line; a name the user chose is left alone
-        ours = entity is renamed or (entry.name is not None and NODE_ID_SUFFIX.sub("", entry.name) == entity.base_name)
+        ours = entity is renamed or entry.name in (entity.base_name, with_id[entity.node_id])
         if ours and entry.name != name:
             entity_registry.async_update_entity(entity_id, name=name)
         elif changed and entity.hass is not None:
