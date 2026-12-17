@@ -1181,8 +1181,12 @@ class MeshInterface:
     async def _restart_after_reboot(self) -> None:
         """Bring the interface back after the radio reported a reboot, retrying until it answers or stop() is called."""
         self._set_connection_state(ConnectionState.RECONNECTING)
-        # subscribers of the packet streams outlive the restart, they do not resubscribe
-        await self._stop(close_packet_streams=False)
+        # subscribers of the packet streams outlive the restart, they do not resubscribe; a transport
+        # that vanished with the reboot can refuse the disconnect, which must not end the restart
+        try:
+            await self._stop(close_packet_streams=False)
+        except Exception:
+            self._logger.debug("Stopping the rebooted radio's transport failed", exc_info=True)
         delay = _REBOOT_RESTART_RETRY_S
         while not self._stop_requested:
             try:
@@ -1195,7 +1199,10 @@ class MeshInterface:
                 )
                 self._set_connection_state(ConnectionState.FAILED)
                 # drop a half-started attempt, the next start() opens the transport again
-                await self._stop(close_packet_streams=False)
+                try:
+                    await self._stop(close_packet_streams=False)
+                except Exception:
+                    self._logger.debug("Stopping a half-started restart failed", exc_info=True)
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, _REBOOT_RESTART_RETRY_MAX_S)
             else:

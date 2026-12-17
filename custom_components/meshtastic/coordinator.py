@@ -105,6 +105,7 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         self._logger = LOGGER.getChild(self.__class__.__name__)
         self._link_down = False
         self._gateway_unavailable = False
+        self._link_generation = 0
         self._cancel_link_grace: CALLBACK_TYPE | None = None
         self._logged_preinit_event_drop = False
         self._remove_event_listeners = []
@@ -127,10 +128,17 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
     @callback
     def async_connection_state_changed(self, state: ConnectionState) -> None:
         if state == ConnectionState.CONNECTED:
+            was_down = self._link_down
             self._link_down = False
             self._cancel_link_grace_timer()
-            if self._gateway_unavailable:
-                self.hass.async_create_background_task(self._async_recover_gateway(), name="meshtastic gateway recover")
+            if was_down:
+                # a restart after a radio reboot clears and rebuilds the node DB even when it answers
+                # inside the grace period, so the pre-drop data is stale either way; refresh it in one
+                # go instead of waiting for the hourly poll (events for nodes it does not hold are dropped)
+                self._link_generation += 1
+                self.hass.async_create_background_task(
+                    self._async_recover_gateway(self._link_generation), name="meshtastic gateway recover"
+                )
             return
 
         self._link_down = True
@@ -157,14 +165,14 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         self.last_update_success = False
         self.async_update_listeners()
 
-    async def _async_recover_gateway(self) -> None:
+    async def _async_recover_gateway(self, generation: int) -> None:
         try:
             data = await self._async_update_data()
         except Exception:
             self._logger.warning("Gateway reconnected but refreshing node data failed", exc_info=True)
             return
 
-        if self._link_down:
+        if self._link_down or generation != self._link_generation:
             # dropped again while refreshing; the grace timer or the next recovery decides
             return
         self.async_set_updated_data(data)

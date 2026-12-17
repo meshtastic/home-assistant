@@ -21,6 +21,7 @@ class FakeRadio(ClientApiConnection):
         super().__init__()
         self.connects = 0
         self.ignore_config_requests = 0
+        self.fail_next_disconnect = False
         self.stall_next_disconnect = False
         self.disconnect_started = asyncio.Event()
         self.reconnected = asyncio.Event()
@@ -34,6 +35,9 @@ class FakeRadio(ClientApiConnection):
             self.reconnected.set()
 
     async def _disconnect(self) -> None:
+        if self.fail_next_disconnect:
+            self.fail_next_disconnect = False
+            raise OSError
         if self.stall_next_disconnect:
             self.stall_next_disconnect = False
             self.disconnect_started.set()
@@ -73,6 +77,24 @@ async def test_reconnects_after_radio_reboot() -> None:
         await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
         assert interface.is_running
         assert radio.connects == 2
+    finally:
+        await interface.stop()
+
+
+async def test_a_restart_survives_the_old_transport_failing_to_disconnect() -> None:
+    # a serial port that vanished with the reboot can refuse the disconnect; the restart must go on
+    radio = FakeRadio()
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    await interface.start()
+    try:
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        radio.fail_next_disconnect = True
+        radio.receive(mesh_pb2.FromRadio(rebooted=True))
+
+        await asyncio.wait_for(radio.reconnected.wait(), timeout=5)
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        assert interface.is_running
+        assert interface.connection_state == ConnectionState.CONNECTED
     finally:
         await interface.stop()
 
