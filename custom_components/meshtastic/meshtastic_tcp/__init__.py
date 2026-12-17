@@ -56,6 +56,13 @@ def _gateway_identity(entry: MeshtasticConfigEntry) -> tuple[str, dict[str, str]
 
 async def _async_advertise_proxy(hass: HomeAssistant, entry: MeshtasticConfigEntry, port: int) -> None:
     """Advertise a running proxy over zeroconf; failure only loses discovery."""
+    if entry.entry_id in _advertisements:
+        # a previous record could not be withdrawn; retry before publishing
+        # a new one, or its handle would be lost under the new record
+        await _async_withdraw_proxy(hass, entry)
+        if entry.entry_id in _advertisements:
+            _LOGGER.warning("Not advertising tcp proxy: previous zeroconf record could not be withdrawn")
+            return
     try:
         label, properties = _gateway_identity(entry)
         addresses = await network.async_get_announce_addresses(hass)
@@ -65,9 +72,16 @@ async def _async_advertise_proxy(hass: HomeAssistant, entry: MeshtasticConfigEnt
             port=port,
             parsed_addresses=addresses or None,
             properties=properties,
+            # distinct SRV target per entry: allow_name_change renames the
+            # instance on collision but not the target, so two Home
+            # Assistant instances proxying one gateway would otherwise
+            # publish conflicting address records for the same target
+            server=f"meshtastic-proxy-{entry.entry_id[:8]}.local.",
         )
         aiozc = await zeroconf.async_get_async_instance(hass)
-        await aiozc.async_register_service(info, allow_name_change=True)
+        # registration returns the announcement task; await it so an
+        # immediate unload cannot goodbye before the broadcasts land
+        await (await aiozc.async_register_service(info, allow_name_change=True))
     except Exception as e:  # noqa: BLE001 - discovery must never break the proxy
         _LOGGER.warning("Failed to advertise tcp proxy over zeroconf: %s", e)
         return
@@ -76,14 +90,20 @@ async def _async_advertise_proxy(hass: HomeAssistant, entry: MeshtasticConfigEnt
 
 
 async def _async_withdraw_proxy(hass: HomeAssistant, entry: MeshtasticConfigEntry) -> None:
-    info = _advertisements.pop(entry.entry_id, None)
+    info = _advertisements.get(entry.entry_id)
     if info is None:
         return
     try:
         aiozc = await zeroconf.async_get_async_instance(hass)
-        await aiozc.async_unregister_service(info)
+        # unregistration returns the goodbye task; await it so withdrawal
+        # is acknowledged before the handle is dropped
+        await (await aiozc.async_unregister_service(info))
     except Exception as e:  # noqa: BLE001 - unloading must not fail on discovery
+        # keep the handle so a later unload or setup can retry removal
         _LOGGER.warning("Failed to withdraw tcp proxy zeroconf advertisement: %s", e)
+        return
+    if _advertisements.get(entry.entry_id) is info:
+        del _advertisements[entry.entry_id]
 
 
 async def async_setup_tcp_proxy(
@@ -95,7 +115,14 @@ async def async_setup_tcp_proxy(
         return False
 
     tcp_proxy_port = tcp_proxy_config.get(CONF_OPTION_TCP_PROXY_PORT, CONF_OPTION_TCP_PROXY_PORT_DEFAULT)
-    server = MeshtasticTcpProxy(entry.runtime_data.client._interface, port=tcp_proxy_port)  # noqa: SLF001
+
+    def _on_proxy_failure() -> None:
+        # terminal forwarding failure closed the listener; withdraw the
+        # discovery record instead of directing clients at a dead endpoint
+        hass.async_create_task(_async_withdraw_proxy(hass, entry))
+
+    interface = entry.runtime_data.client._interface  # noqa: SLF001
+    server = MeshtasticTcpProxy(interface, port=tcp_proxy_port, on_failure=_on_proxy_failure)
     try:
         await server.start()
     except Exception as e:  # noqa: BLE001

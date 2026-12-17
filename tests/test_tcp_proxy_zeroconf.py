@@ -12,6 +12,7 @@ import pytest
 
 from custom_components.meshtastic import meshtastic_tcp
 from custom_components.meshtastic.config_flow import ConfigFlow
+from custom_components.meshtastic.meshtastic_tcp.server import MeshtasticTcpProxy
 
 
 class FakeEntry:
@@ -33,8 +34,13 @@ def fake_proxy(monkeypatch: pytest.MonkeyPatch) -> tuple[AsyncMock, AsyncMock]:
     monkeypatch.setattr(meshtastic_tcp, "MeshtasticTcpProxy", MagicMock(return_value=server))
 
     aiozc = MagicMock()
-    aiozc.async_register_service = AsyncMock()
-    aiozc.async_unregister_service = AsyncMock()
+
+    async def _announced() -> None:
+        return None
+
+    # zeroconf 0.154 register/unregister return the announcement task
+    aiozc.async_register_service = AsyncMock(side_effect=lambda *_a, **_k: _announced())
+    aiozc.async_unregister_service = AsyncMock(side_effect=lambda *_a, **_k: _announced())
     monkeypatch.setattr(meshtastic_tcp.zeroconf, "async_get_async_instance", AsyncMock(return_value=aiozc))
     monkeypatch.setattr(
         meshtastic_tcp.network,
@@ -63,6 +69,7 @@ async def test_proxy_advertised_on_setup_and_withdrawn_on_unload(fake_proxy: tup
     assert info.port == 4404
     assert info.parsed_addresses() == ["192.168.1.10"]
     assert info.properties == {b"ha_proxy": b"1", b"id": b"!a2e9e984", b"shortname": b"DUBM"}
+    assert info.server == "meshtastic-proxy-entry1.local."
 
     assert await meshtastic_tcp.async_unload_tcp_proxy(MagicMock(), entry) is True  # type: ignore[arg-type]
     aiozc.async_unregister_service.assert_awaited_once_with(info)
@@ -112,3 +119,69 @@ async def test_own_proxy_discovery_is_not_a_new_gateway() -> None:
 
     assert result["type"] == "abort"
     assert result["reason"] == "not_meshtastic_device"
+
+
+async def test_listener_failure_withdraws_advertisement(fake_proxy: tuple[AsyncMock, AsyncMock]) -> None:
+    _server, aiozc = fake_proxy
+    entry = FakeEntry("entry1", _node(1, "AAAA"))
+    hass = MagicMock()
+    scheduled: list[Any] = []
+    hass.async_create_task = MagicMock(side_effect=scheduled.append)
+
+    assert await meshtastic_tcp.async_setup_tcp_proxy(hass, entry) is True  # type: ignore[arg-type]
+    info = aiozc.async_register_service.await_args.args[0]
+
+    on_failure = meshtastic_tcp.MeshtasticTcpProxy.call_args.kwargs["on_failure"]  # type: ignore[attr-defined]
+    on_failure()
+    assert len(scheduled) == 1
+    await scheduled[0]
+
+    aiozc.async_unregister_service.assert_awaited_once_with(info)
+    assert "entry1" not in meshtastic_tcp._advertisements
+
+
+async def test_failed_withdrawal_keeps_handle_for_retry(fake_proxy: tuple[AsyncMock, AsyncMock]) -> None:
+    _server, aiozc = fake_proxy
+    entry = FakeEntry("entry1", _node(1, "AAAA"))
+    await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry)  # type: ignore[arg-type]
+    info = aiozc.async_register_service.await_args.args[0]
+
+    aiozc.async_unregister_service.side_effect = RuntimeError("goodbye failed")
+    # unload stays nonfatal and the server still stops
+    assert await meshtastic_tcp.async_unload_tcp_proxy(MagicMock(), entry) is True  # type: ignore[arg-type]
+    assert meshtastic_tcp._advertisements["entry1"] is info
+
+    async def _announced() -> None:
+        return None
+
+    aiozc.async_unregister_service.side_effect = lambda *_a, **_k: _announced()
+    await meshtastic_tcp._async_withdraw_proxy(MagicMock(), entry)  # type: ignore[arg-type]
+    assert "entry1" not in meshtastic_tcp._advertisements
+
+
+async def test_setup_retries_leftover_record_before_advertising(fake_proxy: tuple[AsyncMock, AsyncMock]) -> None:
+    _server, aiozc = fake_proxy
+    entry = FakeEntry("entry1", _node(1, "AAAA"))
+    await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry)  # type: ignore[arg-type]
+    first_info = aiozc.async_register_service.await_args.args[0]
+
+    aiozc.async_unregister_service.side_effect = RuntimeError("goodbye failed")
+    await meshtastic_tcp.async_unload_tcp_proxy(MagicMock(), entry)  # type: ignore[arg-type]
+
+    # reload while withdrawal still fails: no new record over the old handle
+    assert await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry) is True  # type: ignore[arg-type]
+    assert aiozc.async_register_service.await_count == 1
+    assert meshtastic_tcp._advertisements["entry1"] is first_info
+
+
+async def test_forwarding_failure_invokes_on_failure() -> None:
+    class FailingInterface:
+        async def from_radio_stream(self) -> Any:
+            msg = "radio gone"
+            raise RuntimeError(msg)
+            yield  # pragma: no cover
+
+    failures: list[bool] = []
+    proxy = MeshtasticTcpProxy(FailingInterface(), on_failure=lambda: failures.append(True))  # type: ignore[arg-type]
+    await proxy._forward_from_radio()
+    assert failures == [True]
