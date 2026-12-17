@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import hashlib
 from copy import deepcopy
 from datetime import timedelta
 from enum import StrEnum
@@ -16,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Self, cast
 import google
 from google.protobuf.json_format import MessageToDict
 from homeassistant.exceptions import IntegrationError
+from homeassistant.helpers.storage import Store
 
 from .aiomeshtastic import (
     BluetoothConnection as AioBluetoothConnection,
@@ -33,7 +35,7 @@ from .aiomeshtastic import (
     TcpConnection as AioTcpConnection,
 )
 from .aiomeshtastic.errors import MeshRoutingError, MeshtasticError
-from .aiomeshtastic.protobuf import apponly_pb2, channel_pb2, mesh_pb2, portnums_pb2
+from .aiomeshtastic.protobuf import apponly_pb2, channel_pb2, mesh_pb2, portnums_pb2, storeforward_pb2
 from .const import (
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
     CONF_CONNECTION_SERIAL_PORT,
@@ -73,6 +75,17 @@ EVENT_MESHTASTIC_API_WAYPOINT = EVENT_MESHTASTIC_API_BASE + "_waypoint"
 # How long to wait for the connected node to finish its config exchange
 # before treating the connection as unusable.
 NODE_READY_TIMEOUT = 30
+
+# How many replayed Store & Forward messages to remember for deduplication. A server
+# replays from its last-request index, but a repeated request can resend the same
+# history; the original packet id identifies a replayed message.
+STORE_FORWARD_DEDUPE_SIZE = 4096
+# Text events held while an entry is still setting up its logbook/chat listeners.
+# Bounded so a setup that never finishes cannot grow without limit; the oldest
+# are dropped unrecorded, so a later replay can still deliver them.
+TEXT_EVENT_BUFFER_SIZE = 1024
+STORE_FORWARD_DEDUPE_STORAGE_VERSION = 1
+STORE_FORWARD_DEDUPE_SAVE_DELAY = 10
 
 ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID = "config_entry_id"
 ATTR_EVENT_MESHTASTIC_API_NODE = "node"
@@ -158,6 +171,24 @@ class MeshtasticApiClient:
         )
         self._packet_processor: asyncio.Task | None = None
         self._background_tasks: set[asyncio.Task] = set()
+        # (sender, packet id, text): the text matters because the protocol only
+        # guarantees packet ids are unique for a few minutes, so a later distinct
+        # message reusing an id must not be discarded as a replay of the first
+        # value: True when first delivered as a replay (a later live copy then
+        # fires flagged live_after_replay; live-live repeats keep existing behaviour)
+        self._store_forward_seen: dict[tuple[int | None, int, str], bool] = {}
+        # The gateway connects before the entry attaches its logbook and Mesh Chat
+        # listeners, and the bus only reaches current listeners. Text events are
+        # buffered until the entry says those consumers are ready, and only then
+        # recorded as delivered: a replay published into the gap (or lost to a
+        # failed setup) must not suppress a later resend. Clients without a
+        # config entry (config flow probes) have no such consumers to wait for.
+        self._text_consumers_ready = config_entry_id is None
+        self._pending_text_events: list[tuple[MutableMapping[str, Any], tuple[int | None, int, str, bool] | None]] = []
+        self._pending_text_keys: dict[tuple[int | None, int, str], bool] = {}
+        self._store_forward_store: Store[list[list[Any]]] | None = None
+        self._store_forward_dirty = False
+        self._init_store_forward_store()
 
         add_listener = self._interface.add_packet_app_listener
         add_listener(packet_type=portnums_pb2.PortNum.NODEINFO_APP, callback=self._on_node_info, as_dict=True)
@@ -171,8 +202,52 @@ class MeshtasticApiClient:
         add_listener(packet_type=portnums_pb2.PortNum.TELEMETRY_APP, callback=self._on_telemetry, as_dict=True)
         add_listener(packet_type=portnums_pb2.PortNum.WAYPOINT_APP, callback=self._on_waypoint, as_packet=True)
         add_listener(packet_type=portnums_pb2.PortNum.POSITION_APP, callback=self._on_position, as_dict=True)
+        add_listener(
+            packet_type=portnums_pb2.PortNum.STORE_FORWARD_APP, callback=self._on_store_forward, as_packet=True
+        )
+
+    @staticmethod
+    async def async_remove_store_forward_store(hass: HomeAssistant, entry_id: str) -> None:
+        await Store(
+            hass, STORE_FORWARD_DEDUPE_STORAGE_VERSION, f"{DOMAIN}.store_forward_seen.{entry_id}", private=True
+        ).async_remove()
+
+    def _init_store_forward_store(self) -> None:
+        if self._config_entry_id:
+            self._store_forward_store = Store(
+                self._hass,
+                STORE_FORWARD_DEDUPE_STORAGE_VERSION,
+                f"{DOMAIN}.store_forward_seen.{self._config_entry_id}",
+                private=True,
+            )
+
+    def _store_forward_seen_data(self) -> list[list[Any]]:
+        return [
+            [from_id, message_id, text, replay]
+            for (from_id, message_id, text), replay in self._store_forward_seen.items()
+        ]
+
+    async def _async_load_store_forward_seen(self) -> None:
+        """Restore replay suppression across client recreation / HA restarts."""
+        if self._store_forward_store is None:
+            return
+        try:
+            stored = await self._store_forward_store.async_load()
+        except Exception:
+            self._logger.warning("Could not load Store & Forward dedupe state; starting empty", exc_info=True)
+            return
+        for entry in stored or []:
+            if isinstance(entry, list) and len(entry) in (3, 4):
+                from_id, message_id, text = entry[:3]
+                replay = bool(entry[3]) if len(entry) == 4 else False  # noqa: PLR2004
+                if isinstance(message_id, int) and isinstance(text, str):
+                    key = (from_id if isinstance(from_id, int) else None, message_id, text)
+                    self._store_forward_seen[key] = replay
+        while len(self._store_forward_seen) > STORE_FORWARD_DEDUPE_SIZE:
+            del self._store_forward_seen[next(iter(self._store_forward_seen))]
 
     async def connect(self) -> None:
+        await self._async_load_store_forward_seen()
         try:
             await asyncio.wait_for(self._interface.start(), timeout=30)
         except Exception as e:
@@ -205,6 +280,10 @@ class MeshtasticApiClient:
         self._add_background_task(send_time())
 
     async def disconnect(self) -> None:
+        # buffered text was never dispatched, so it was never recorded either;
+        # dropping it lets a later client still receive a resend
+        self._pending_text_events = []
+        self._pending_text_keys = {}
         try:
             cast("asyncio.Task[Any]", self._packet_processor).cancel()
             for task in self._background_tasks:
@@ -212,6 +291,14 @@ class MeshtasticApiClient:
             await self._interface.stop()
         except Exception as e:
             raise MeshtasticApiClientCommunicationError from e
+        finally:
+            # flush dedupe state now the interface is stopped: the delayed save
+            # alone loses entries on reload, and a stale pending save from this
+            # client could overwrite the next client's state
+            store = getattr(self, "_store_forward_store", None)
+            if store is not None and getattr(self, "_store_forward_dirty", False):
+                self._store_forward_dirty = False
+                await store.async_save(self._store_forward_seen_data())
 
     @property
     def connection_state(self) -> ConnectionState:
@@ -464,7 +551,152 @@ class MeshtasticApiClient:
         else:
             to_channel = None
             to_node = packet.to_id
+        assert packet.mesh_packet is not None  # noqa: S101  (dereferenced next)
+        # A live copy arriving after its Store & Forward replay is the same
+        # message for history consumers, but it is still the live occurrence:
+        # device triggers and live-only automations rejected the replay, so
+        # swallowing this copy would take away the one event they act on.
+        # Fire it flagged live_after_replay; logbook skips its log entry and
+        # Mesh Chat deduplicates it against the replay already in history.
+        live_after_replay = bool(
+            packet.mesh_packet.id
+            and self._already_delivered(packet.from_id, packet.mesh_packet.id, packet.app_payload, replay_only=True)
+        )
+        self._fire_text_message(
+            node,
+            packet,
+            packet.app_payload,
+            to_node=to_node,
+            to_channel=to_channel,
+            live_after_replay=live_after_replay,
+            remember=(
+                (packet.from_id, packet.mesh_packet.id, packet.app_payload, False) if packet.mesh_packet.id else None
+            ),
+        )
 
+    async def _on_store_forward(self, node: MeshNode, packet: Packet) -> None:
+        """
+        Re-emit a Store & Forward replay as the text message it originally was.
+
+        The server wraps each replayed message in a STORE_FORWARD_APP packet instead of
+        resending it as TEXT_MESSAGE_APP, so without this the replay is dropped. The
+        mesh packet keeps the original sender, packet id, channel and rx_time, but is
+        addressed to the requesting gateway even for an original broadcast; the
+        RequestResponse value says which it was. Other values (heartbeat, history and
+        stats replies) carry no message and are ignored.
+        """
+        store_forward = packet.app_payload
+        if not isinstance(store_forward, storeforward_pb2.StoreAndForward):
+            return
+        rr = store_forward.rr
+        if rr not in (
+            storeforward_pb2.StoreAndForward.ROUTER_TEXT_DIRECT,
+            storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST,
+        ):
+            _LOGGER.debug("Ignoring Store & Forward packet with rr=%s", rr)
+            return
+        if store_forward.WhichOneof("variant") != "text":
+            return
+        try:
+            message = store_forward.text.decode()
+        except UnicodeDecodeError:
+            _LOGGER.debug("Store & Forward replay is not valid UTF-8 text")
+            return
+
+        assert packet.mesh_packet is not None  # noqa: S101  (dereferenced below)
+        # A replay envelope is addressed to the requesting gateway, even for an
+        # original broadcast. A direct replay addressed elsewhere is not this
+        # gateway's history: promoting it would publish its text here and log
+        # it against this gateway's direct-message entity. (A broadcast replay
+        # may also arrive under the broadcast address.) Off-target replays are
+        # dropped unrecorded, so a correctly addressed copy can still deliver.
+        gateway_id = self.get_own_node().get("num")
+        if packet.to_id != gateway_id and not (
+            rr == storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST and packet.to_id == MeshInterface.BROADCAST_NUM
+        ):
+            _LOGGER.debug("Ignoring Store & Forward replay addressed to %s, not this gateway", packet.to_id)
+            return
+        original_id = store_forward.original_id or packet.mesh_packet.id
+        if original_id and self._already_delivered(packet.from_id, original_id, message):
+            _LOGGER.debug("Ignoring repeated Store & Forward replay of packet %s", original_id)
+            return
+
+        if rr == storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST:
+            to_node, to_channel = None, packet.channel_index
+        else:
+            to_node, to_channel = packet.to_id, None
+        self._fire_text_message(
+            node,
+            packet,
+            message,
+            to_node=to_node,
+            to_channel=to_channel,
+            store_forward=True,
+            original_id=original_id or None,
+            remember=(packet.from_id, original_id, message, True) if original_id else None,
+        )
+
+    def _already_delivered(
+        self, from_id: int | None, message_id: int, message: str, *, replay_only: bool = False
+    ) -> bool:
+        digest = hashlib.sha256(message.encode()).hexdigest()
+        key = (from_id, message_id, digest)
+        delivered_as_replay = self._store_forward_seen.get(key)
+        if delivered_as_replay is None:
+            # still buffered for startup consumers: delivered in effect, so a
+            # repeat in the gap is the same message, not a second one
+            delivered_as_replay = getattr(self, "_pending_text_keys", {}).get(key)
+        return delivered_as_replay is not None and (delivered_as_replay or not replay_only)
+
+    def mark_text_consumers_ready(self) -> None:
+        """Dispatch text buffered during entry setup, recording delivery only now."""
+        self._text_consumers_ready = True
+        pending = getattr(self, "_pending_text_events", [])
+        self._pending_text_events = []
+        for event_data, remember in pending:
+            self._dispatch_text_message(event_data, remember)
+
+    def _dispatch_text_message(
+        self,
+        event_data: MutableMapping[str, Any],
+        remember: tuple[int | None, int, str, bool] | None,
+    ) -> None:
+        if remember is not None:
+            from_id, message_id, message, _replay = remember
+            digest = hashlib.sha256(message.encode()).hexdigest()
+            getattr(self, "_pending_text_keys", {}).pop((from_id, message_id, digest), None)
+        self._hass.bus.async_fire(EVENT_MESHTASTIC_API_TEXT_MESSAGE, event_data)
+        if remember is not None:
+            self._remember_text_message(*remember[:3], replay=remember[3])
+
+    def _remember_text_message(self, from_id: int | None, message_id: int, message: str, *, replay: bool) -> None:
+        # only the digest is kept, so persisted dedupe state holds no message text
+        key = (from_id, message_id, hashlib.sha256(message.encode()).hexdigest())
+        # first delivery wins: a live repeat must not erase that a replay came first
+        if key not in self._store_forward_seen:
+            self._store_forward_seen[key] = replay
+        else:
+            self._store_forward_seen[key] = self._store_forward_seen.pop(key)
+        while len(self._store_forward_seen) > STORE_FORWARD_DEDUPE_SIZE:
+            del self._store_forward_seen[next(iter(self._store_forward_seen))]
+        self._store_forward_dirty = True
+        store = getattr(self, "_store_forward_store", None)
+        if store is not None:
+            store.async_delay_save(self._store_forward_seen_data, STORE_FORWARD_DEDUPE_SAVE_DELAY)
+
+    def _fire_text_message(  # noqa: PLR0913
+        self,
+        node: MeshNode,
+        packet: Packet,
+        message: str,
+        *,
+        to_node: int | None,
+        to_channel: int | None,
+        store_forward: bool = False,
+        original_id: int | None = None,
+        live_after_replay: bool = False,
+        remember: tuple[int | None, int, str, bool] | None = None,
+    ) -> None:
         assert packet.mesh_packet is not None  # noqa: S101  (dereferenced below)
         event_data = self._build_event_data(
             node.id,
@@ -473,7 +705,7 @@ class MeshtasticApiClient:
                 "from_id": f"!{packet.from_id:08x}" if packet.from_id is not None else None,
                 "to": {"node": to_node, "channel": to_channel},
                 "gateway": self.get_own_node()["num"],
-                "message": packet.app_payload,
+                "message": message,
                 # hop_start is 0 on packets from firmware too old to set it, so the hop count is unknown
                 "hops_away": (
                     packet.mesh_packet.hop_start - packet.mesh_packet.hop_limit
@@ -484,16 +716,56 @@ class MeshtasticApiClient:
                 "hop_limit": packet.mesh_packet.hop_limit,
                 "rx_snr": packet.mesh_packet.rx_snr,
                 "rx_rssi": packet.mesh_packet.rx_rssi,
+                # a replay's header rx_time is when the gateway received the replay,
+                # not the original message (the original time is not transmitted),
+                # so report it as unknown rather than as the original time
+                "rx_time": None if store_forward else packet.mesh_packet.rx_time or None,
                 "via_mqtt": packet.mesh_packet.via_mqtt,
                 "xeddsa_signed": packet.mesh_packet.xeddsa_signed,
                 # 0 means not a reply; emoji is a flag marking the text as a reaction to reply_id
                 "reply_id": packet.mesh_packet.decoded.reply_id or None,
                 "is_reaction": bool(packet.mesh_packet.decoded.emoji),
+                # a Store & Forward replay of a message the gateway missed;
+                # original_id is its original packet id
+                "store_forward": store_forward,
+                "original_id": original_id,
+                # the live copy of a message already delivered as a replay:
+                # live for automations, already in history for chat/logbook
+                "live_after_replay": live_after_replay,
             },
         )
 
-        event_data["message_id"] = packet.mesh_packet.id
-        self._hass.bus.async_fire(EVENT_MESHTASTIC_API_TEXT_MESSAGE, event_data)
+        # a replay's identity is the original message: current firmware sends it under a
+        # fresh header id with the original in original_id, older routers keep the
+        # original as the header id and leave original_id unset
+        event_data["message_id"] = original_id or packet.mesh_packet.id
+        if not getattr(self, "_text_consumers_ready", True):
+            if not hasattr(self, "_pending_text_events"):
+                self._pending_text_events = []
+                self._pending_text_keys = {}
+            if remember is not None:
+                from_id, message_id, message, replay = remember
+                digest = hashlib.sha256(message.encode()).hexdigest()
+                self._pending_text_keys.setdefault((from_id, message_id, digest), replay)
+            self._pending_text_events.append((event_data, remember))
+            while len(self._pending_text_events) > TEXT_EVENT_BUFFER_SIZE:
+                _dropped, dropped_remember = self._pending_text_events.pop(0)
+                if dropped_remember is not None:
+                    from_id, message_id, message, _replay = dropped_remember
+                    digest = hashlib.sha256(message.encode()).hexdigest()
+                    key = (from_id, message_id, digest)
+                    # a replay and its live copy share a key; only forget it
+                    # once no buffered copy remains, or a third copy in the
+                    # gap would be delivered as a new message
+                    if not any(
+                        pending_remember is not None
+                        and pending_remember[:2] == (from_id, message_id)
+                        and hashlib.sha256(pending_remember[2].encode()).hexdigest() == digest
+                        for _event, pending_remember in self._pending_text_events
+                    ):
+                        self._pending_text_keys.pop(key, None)
+            return
+        self._dispatch_text_message(event_data, remember)
 
     async def _on_detection_sensor(self, node: MeshNode, packet: Packet) -> None:
         if packet.to_id == MeshInterface.BROADCAST_NUM:

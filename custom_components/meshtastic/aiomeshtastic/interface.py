@@ -1027,8 +1027,15 @@ class MeshInterface:
 
         # rx_time is 0 on packets the radio could not timestamp; writing it would
         # clobber a good lastHeard with the epoch.
-        if p.from_id and p.rx_time:
-            await self._node_database_update(p.from_id, lastHeard=p.rx_time, snr=p.rx_snr)
+        if p.from_id and p.rx_time and p.port_num != portnums_pb2.PortNum.STORE_FORWARD_APP:
+            # Receipt of a Store & Forward replay is not contact with the
+            # original sender: its header time describes the replay reaching
+            # this gateway, so it must not refresh the sender's lastHeard (the
+            # tracker judges location freshness from it). Never move it
+            # backwards either.
+            known = self._node_database.get(p.from_id, {}).get("lastHeard") or 0
+            if p.rx_time >= known:
+                await self._node_database_update(p.from_id, lastHeard=p.rx_time, snr=p.rx_snr)
 
     def _get_or_create_node(self, node_num: int) -> MutableMapping[str, Any]:
         if node_num == self.BROADCAST_NUM:

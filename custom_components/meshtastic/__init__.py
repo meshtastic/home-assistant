@@ -30,7 +30,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceConnectionCollisionError
 from homeassistant.helpers.entity_component import EntityComponent
-from homeassistant.helpers.typing import UNDEFINED, ConfigType
+from homeassistant.helpers.typing import ConfigType, Undefined
 from homeassistant.loader import async_get_loaded_integration
 
 from . import frontend, meshtastic_web, services
@@ -215,6 +215,10 @@ async def _async_setup_connected_entry(
     if chat_enabled(entry):
         await async_setup_meshtastic_chat(hass, entry)
 
+    # logbook and Mesh Chat listeners are attached now; text that arrived while
+    # setting up was buffered by the client rather than published into the gap
+    client.mark_text_consumers_ready()
+
 
 async def _async_follow_renumbered_nodes(
     hass: HomeAssistant,
@@ -310,7 +314,7 @@ def _is_gateway_renumber(
 async def async_setup_meshtastic_chat(hass: HomeAssistant, entry: MeshtasticConfigEntry) -> bool:
     try:
         await async_setup_chat(hass, entry)
-        await frontend.async_register_chat_frontend(hass, require_admin=all_chats_require_admin(hass))
+        await frontend.async_register_chat_frontend(hass, require_admin=all_chats_require_admin)
     except:  # noqa: E722
         LOGGER.warning("Failed to setup chat", exc_info=True)
         return False
@@ -322,7 +326,7 @@ async def async_unload_meshtastic_chat(hass: HomeAssistant, entry: MeshtasticCon
     try:
         await async_unload_chat(hass, entry)
         if any_chat_loaded(hass):
-            await frontend.async_register_chat_frontend(hass, require_admin=all_chats_require_admin(hass))
+            await frontend.async_register_chat_frontend(hass, require_admin=all_chats_require_admin)
         else:
             await frontend.async_unregister_chat_frontend(hass)
     except:  # noqa: E722
@@ -379,11 +383,11 @@ async def _setup_meshtastic_device(  # noqa: PLR0913
     hops_away = node.get("hopsAway", 99)
     snr = node.get("snr", 0)
     existing_device = device_registry.async_get_device_by_identifier((DOMAIN, str(node_id)), entry.entry_id)
-    # None clears the via device (the gateway has none); UNDEFINED keeps it while the gateway device is unregistered
+    # None clears the via device (the gateway has none); Undefined keeps it while the gateway device is unregistered
     via_device_id = None
     if gateway_node_id != node_id:
         gateway_device = device_registry.async_get_device_by_identifier((DOMAIN, str(gateway_node_id)), entry.entry_id)
-        via_device_id = gateway_device.id if gateway_device is not None else UNDEFINED
+        via_device_id = gateway_device.id if gateway_device is not None else Undefined
 
     if existing_device:
         connections.update(existing_device.connections)
@@ -404,8 +408,8 @@ async def _setup_meshtastic_device(  # noqa: PLR0913
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, str(node_id))},
         name=user.get("longName") or str(node_id),
-        model=device_hardware_names.get(hw_model) if known else UNDEFINED,
-        model_id=str(hw_model) if known else UNDEFINED,
+        model=device_hardware_names.get(hw_model) if known else Undefined,
+        model_id=str(hw_model) if known else Undefined,
         serial_number=user.get("id") or f"!{node_id:08x}",
         via_device_id=via_device_id,
         sw_version=client.metadata.get("firmwareVersion")
@@ -468,6 +472,7 @@ async def async_unload_entry(
 
 async def async_remove_entry(hass: HomeAssistant, entry: MeshtasticConfigEntry) -> None:
     await MeshtasticChat.async_remove_store(hass, entry.entry_id)
+    await MeshtasticApiClient.async_remove_store_forward_store(hass, entry.entry_id)
 
 
 async def async_reload_entry(

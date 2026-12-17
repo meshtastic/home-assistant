@@ -7,11 +7,14 @@ from functools import cached_property
 from typing import Any, TypeVar, cast
 
 from google.protobuf import json_format
+from google.protobuf.message import DecodeError
 
 from .const import LOGGER
-from .protobuf import admin_pb2, mesh_beacon_pb2, mesh_pb2, portnums_pb2, telemetry_pb2
+from .protobuf import admin_pb2, mesh_beacon_pb2, mesh_pb2, portnums_pb2, storeforward_pb2, telemetry_pb2
 
-T = TypeVar("T", None, mesh_pb2.Routing, telemetry_pb2.Telemetry, admin_pb2.AdminMessage, str)
+T = TypeVar(
+    "T", None, mesh_pb2.Routing, telemetry_pb2.Telemetry, admin_pb2.AdminMessage, storeforward_pb2.StoreAndForward, str
+)
 
 
 class Packet[T]:
@@ -64,7 +67,7 @@ class Packet[T]:
         return self.mesh_packet.hop_limit if self.mesh_packet is not None else None
 
     @cached_property
-    def app_payload(self) -> Any:  # noqa: PLR0911
+    def app_payload(self) -> Any:  # noqa: PLR0911, PLR0912
         data = self.data
         if data is None or data.portnum is None:
             return None
@@ -105,6 +108,14 @@ class Packet[T]:
             node_info.user.ParseFromString(payload)
             node_info.num = cast("int", self.from_id)
             return node_info
+        if port_num == portnums_pb2.PortNum.STORE_FORWARD_APP:
+            store_forward = storeforward_pb2.StoreAndForward()
+            try:
+                store_forward.ParseFromString(payload)
+            except DecodeError:
+                self._logger.debug("Malformed Store & Forward payload")
+                return None
+            return store_forward
         if port_num == portnums_pb2.PortNum.TRACEROUTE_APP:
             route_discovery = mesh_pb2.RouteDiscovery()
             route_discovery.ParseFromString(payload)

@@ -121,6 +121,8 @@ Using notification platform and the generated `notify.mesh_*` entities is the re
 
 Depending on your needs, all nodes from the gateway's node database as well as the channels can be made available as notification targets.
 
+Each node is its own `notify.mesh_node_*` entity, named after the node. Long names are not unique on a mesh, so nodes that share one carry their node id, e.g. `Node Base (!49b5b850)`; every entity also has `node_id` and `user_id` attributes.
+
 Each channel is its own `notify.mesh_channel_*` entity, identified by its key and name together as Meshtastic does, so channels that share a key stay separate.
 The same channel on several gateways is one entity, which tries each of those gateways when sending.
 After a reload or restart, a renamed channel gets a new entity. The old one becomes unavailable once no loaded gateway still has that channel, and can then be deleted; automations using it need to point at the new one.
@@ -140,7 +142,10 @@ Gateway nodes offer more triggers than other nodes. You can further refine the t
 sent/received on a particular channel or as direct message.
 
 In the automation, `trigger.event.data` holds the message's `message`, `message_id`, `reply_id` (empty unless it
-is a reply) and `is_reaction`, so an action can reply or react to it.
+is a reply) and `is_reaction`, so an action can reply or react to it. It also holds `store_forward`, `live_after_replay`,
+`original_id` and `rx_time`. Device triggers are live-only: a message replayed by a Store &
+Forward server does not fire them, so existing automations never act on history they did not opt
+into. Replays still appear in Mesh Chat and the logbook, and on the text message event below.
 
 For anything the device triggers don't cover, use the [events](#events) below with a "Manual Events" trigger.
 
@@ -163,13 +168,23 @@ node: 1127918844          # node number the event is about (the sender for packe
 data: {...}               # event specific, see below
 ```
 
-Packet based events also carry `message_id`, the mesh packet id. Inside `data`, `to` is
+Packet based events also carry `message_id`, the mesh packet id. A message replayed by a
+Store & Forward server fires the same text message event with `store_forward` true, `original_id`
+the original packet id; `rx_time` is null, because the original receive time is not transmitted
+with a replay. `message_id` is that original id. A replay of a message already delivered live is
+not fired again, and neither is a repeated replay, including after a restart, for as long as the
+message is still in the deduplication cache (the last 4096 delivered messages per gateway; once
+evicted, a replay fires again). If the replay arrives first and the live copy follows, the live
+copy still fires with `store_forward` false and `live_after_replay` true, so live-only automations
+and device triggers see the live occurrence; it is not logged or added to Mesh Chat a second time.
+Event automations that should only act on live messages must exclude `store_forward` true. On an
+ordinary live message `store_forward` and `live_after_replay` are false and `original_id` is null. Inside `data`, `to` is
 `{node: <number>, channel: null}` for a direct message and `{node: null, channel: <index>}` for a
 channel broadcast; the channel index is the gateway's own.
 
 | Event | Fired when | `data` |
 | --- | --- | --- |
-| `meshtastic_api_text_message` | a text message is received | `from`, `from_id` (`!xxxxxxxx`), `to`, `gateway`, `message`, `hops_away` (null when unknown), `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi`, `via_mqtt`, `xeddsa_signed`, `reply_id`, `is_reaction` |
+| `meshtastic_api_text_message` | a text message is received | `from`, `from_id` (`!xxxxxxxx`), `to`, `gateway`, `message`, `hops_away` (null when unknown), `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi`, `via_mqtt`, `xeddsa_signed`, `reply_id`, `is_reaction`, `rx_time`, `store_forward`, `original_id`, `live_after_replay` |
 | `meshtastic_api_text_message_out` | the gateway sends a text message | `from` (the gateway), `to`, `gateway`, `message`, `reply_id`, `is_reaction` |
 | `meshtastic_api_detection_sensor` | a detection sensor packet is received | `from`, `to`, `gateway`, `message` (the sensor text) |
 | `meshtastic_api_mesh_beacon` | a Mesh Beacon is received | `from`, `to`, `gateway`, `beacon`, `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi` |
@@ -540,6 +555,7 @@ Home Assistant, so the history is the same on every device you open Home Assista
 
 - Channels and nodes are taken from the gateway, so new nodes appear as the gateway hears them.
 - One conversation per channel and per node, with unread markers and search.
+- Favourites and Direct messages each have **Show** (all, heard in the last hour or 24 hours, no hops, with messages) and **Sort** (latest message, recently heard, fewest hops, name).
 - Sent messages show their delivery state: heard by the mesh, acknowledged by the recipient (direct messages),
   no acknowledgement, or failed with the routing error.
 - Messages sent from the chat are also recorded in the logbook next to received ones.
@@ -560,7 +576,7 @@ and to every user once a gateway allows non-administrators (see the options belo
 | Element | Meaning |
 |---|---|
 | Lock / globe on a channel | encrypted channel / public channel (default key, anyone in range can read it) |
-| Star on a node | favourite on the gateway; favourites are listed first, then by last message or last heard |
+| Star on a node | favourite on the gateway; favourites have their own section above the other nodes |
 | Blue dot | unread messages in that conversation |
 | Number next to the time | how many messages of that conversation are stored in Home Assistant |
 | `✓` on a sent message | heard by the mesh (a neighbour relayed it) |
@@ -614,8 +630,11 @@ node is probably out of range, offline or asleep), *No response received within 
 
 **Favourites** – the star next to a node (in the list and in the details pane) stores the favourite in the gateway's
 node database, exactly like the Meshtastic apps do, so the gateway's own screen and every client connected to it see it
-too. Favourites are listed first. Setting favourites changes the device, so it is limited to Home Assistant
+too. Favourites have their own section in the list. Setting favourites changes the device, so it is limited to Home Assistant
 administrators; reading details and sending requests follow the gateway's "Only administrators" option like the chat.
+
+<p align="center"><img src="docs/mesh-chat/node-list.jpg" width="800" alt="The node list with a Favourites section and the Sort choices open"> </p>
+<p align="center"><img src="docs/mesh-chat/node-list-phone.jpg" width="240" alt="The node list on a phone, with a star on every node"></p>
 
 **Map and location** – when the node has a position the pane shows the distance and bearing from the gateway and
 a small map with the node and the gateway; *Open the map* opens the full map view centred on the node. No external

@@ -140,6 +140,10 @@ EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE: Final = "message"
 EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID: Final = "message_id"
 EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID: Final = "reply_id"
 EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION: Final = "is_reaction"
+EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_STORE_FORWARD: Final = "store_forward"
+EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_LIVE_AFTER_REPLAY: Final = "live_after_replay"
+EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_ORIGINAL_ID: Final = "original_id"
+EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_RX_TIME: Final = "rx_time"
 
 
 class MeshtasticDomainEventData(TypedDict):
@@ -152,6 +156,13 @@ class MeshtasticDomainEventData(TypedDict):
     message_id: NotRequired[int]
     reply_id: NotRequired[int | None]
     is_reaction: NotRequired[bool]
+    # a Store & Forward replay of a missed message, its original packet id and when the
+    # server originally received it, so automations can tell it from a live message
+    store_forward: NotRequired[bool]
+    # the live copy of a message already delivered as a replay
+    live_after_replay: NotRequired[bool]
+    original_id: NotRequired[int | None]
+    rx_time: NotRequired[int | None]
 
 
 # Primary user facing event
