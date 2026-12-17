@@ -4,9 +4,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import hashlib
+from collections import Counter
 from copy import deepcopy
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
@@ -44,12 +44,14 @@ from .renumber import (
     async_load_notify_node_keys,
     async_save_notify_node_keys,
     canonical_node_num,
+    delay_save_notify_node_keys,
     node_public_key,
+    notify_node_key_store,
     stale_renumbered_nums,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Callable, Mapping
 
     from homeassistant.core import Event, HomeAssistant
     from homeassistant.helpers.device_registry import DeviceInfo
@@ -80,7 +82,7 @@ def _create_node_entity_filter_factory(config_entry: MeshtasticConfigEntry) -> C
     raise ValueError
 
 
-async def async_setup_entry(
+async def async_setup_entry(  # noqa: C901, PLR0915
     hass: HomeAssistant,
     config_entry: MeshtasticConfigEntry,
     async_add_entities: AddEntitiesCallback,
@@ -89,22 +91,88 @@ async def async_setup_entry(
     platform = entity_platform.async_get_current_platform()
 
     # keep each notify node's public key, so a firmware 2.8 renumber can be followed at the next
-    # setup even for nodes this entry does not select
+    # setup even for nodes this entry does not select. With notify on all, every new node on the
+    # mesh records one, so the writes batch behind a delayed save instead of rewriting the whole
+    # store per node; unloading flushes what is still pending, and Home Assistant's final write
+    # covers a stop inside the delay
     notify_node_keys = await async_load_notify_node_keys(hass, config_entry.entry_id)
-    notify_node_keys_lock = asyncio.Lock()
+    notify_node_key_store_instance = notify_node_key_store(hass, config_entry.entry_id)
+    notify_node_keys_dirty = False
 
-    async def record_notify_node_keys(new_keys: Mapping[int, str]) -> None:
-        async with notify_node_keys_lock:
-            changed = {num: key for num, key in new_keys.items() if notify_node_keys.get(num) != key}
-            if changed:
-                notify_node_keys.update(changed)
-                await async_save_notify_node_keys(hass, config_entry.entry_id, notify_node_keys)
+    @callback
+    def record_notify_node_keys(new_keys: Mapping[int, str]) -> None:
+        nonlocal notify_node_keys_dirty
+        changed = {num: key for num, key in new_keys.items() if notify_node_keys.get(num) != key}
+        if changed:
+            notify_node_keys.update(changed)
+            notify_node_keys_dirty = True
+            delay_save_notify_node_keys(notify_node_key_store_instance, notify_node_keys)
+
+    async def _flush_notify_node_keys() -> None:
+        nonlocal notify_node_keys_dirty
+        if notify_node_keys_dirty:
+            notify_node_keys_dirty = False
+            await async_save_notify_node_keys(
+                hass, config_entry.entry_id, notify_node_keys, store=notify_node_key_store_instance
+            )
+
+    config_entry.async_on_unload(_flush_notify_node_keys)
 
     await _add_node_entities(hass, config_entry, platform, entity_registry, async_add_entities, record_notify_node_keys)
     await _add_channel_entities(hass, config_entry, platform, entity_registry, async_add_entities)
 
     should_create_node = _create_node_entity_filter_factory(config_entry)
     refused_renumbers = config_entry.runtime_data.refused_renumbers if config_entry.runtime_data else {}
+
+    @callback
+    def _add_or_update_node_entity(node_id: int, long_name: str) -> None:
+        entity = MeshtasticNodeNotify(node_id=node_id, entity_name=long_name)
+        registered_entity_id = entity_registry.async_get_entity_id(
+            platform.domain, platform.platform_name, cast("str", entity.unique_id)
+        )
+        if registered_entity_id is None or registered_entity_id not in platform.domain_entities:
+            _async_name_node_entities(entity_registry, platform, [entity], {})
+            async_add_entities([entity])
+        else:
+            existing_entity = cast("MeshtasticNodeNotify", platform.domain_entities[registered_entity_id])
+            if existing_entity.base_name != entity.base_name:
+                previous = existing_entity.base_name
+                existing_entity.update_from(entity)
+                _async_name_node_entities(entity_registry, platform, [], {node_id: previous})
+
+    @callback
+    def _move_notify_entity(old_num: int, node_id: int, long_name: str) -> bool:
+        """Move the notify entity at a renumbered peer's old number onto its new one, in place."""
+        entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{old_num}")
+        if entity_id is None or entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{node_id}"):
+            return False
+        entity_registry.async_update_entity(entity_id, new_unique_id=f"meshtastic_node_{node_id}")
+        # the kept key follows the move, so the next setup does not try to move it again
+        if key := notify_node_keys.pop(old_num, None):
+            notify_node_keys.pop(node_id, None)
+            record_notify_node_keys({node_id: key})
+        live_entity = platform.domain_entities.get(entity_id)
+        if isinstance(live_entity, MeshtasticNodeNotify):
+            previous = live_entity.base_name
+            live_entity.retarget_node(node_id)
+            live_entity.update_from(MeshtasticNodeNotify(node_id=node_id, entity_name=long_name))
+            _async_name_node_entities(
+                entity_registry, platform, [], {node_id: previous} if previous != live_entity.base_name else {}
+            )
+        return True
+
+    async def _async_move_shared_notify_entity(old_num: int, node_id: int, long_name: str, key: str) -> None:
+        # another gateway's entity moves only when its own entry recorded the same key for the
+        # old number: that is the shared peer, not a different peer at the same number
+        entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{old_num}")
+        registry_entry = entity_registry.async_get(entity_id) if entity_id else None
+        owner_id = registry_entry.config_entry_id if registry_entry else None
+        owner_keys = await async_load_notify_node_keys(hass, owner_id) if owner_id else {}
+        if owner_keys.get(old_num) == key and _move_notify_entity(old_num, node_id, long_name):
+            if should_create_node(node_id):
+                _add_or_update_node_entity(node_id, long_name)
+        elif should_create_node(node_id):
+            _add_or_update_node_entity(node_id, long_name)
 
     @callback
     def _api_node_updated(event: Event) -> None:
@@ -115,16 +183,39 @@ async def async_setup_entry(
         node_id = cast("int", event_data.get(ATTR_EVENT_MESHTASTIC_API_NODE, None))
         node_info = cast("dict[str, Any]", event_data.get(ATTR_EVENT_MESHTASTIC_API_DATA, None))
 
-        if not should_create_node(node_id):
-            return
-
         if "user" not in node_info or "longName" not in node_info["user"]:
+            return
+        long_name = f"{node_info['user']['longName']}"
+        key = node_public_key(node_info)
+
+        # a peer that renumbered while HA is running arrives at its new number with the key kept
+        # for the old one: move that entity instead of adding a second at the new number, which
+        # would orphan the old entity and block the move at the next setup. A refused renumber
+        # never moved, so its old target stays where it is
+        if key and not entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{node_id}"):
+            for old_num, stored_key in list(notify_node_keys.items()):
+                if stored_key != key or old_num == node_id or refused_renumbers.get(old_num) == node_id:
+                    continue
+                if not entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{old_num}"):
+                    continue
+                if _notify_owned_by_other(hass, config_entry, entity_registry, old_num):
+                    config_entry.async_create_background_task(
+                        hass,
+                        _async_move_shared_notify_entity(old_num, node_id, long_name, key),
+                        name="meshtastic notify renumber move",
+                    )
+                    return
+                if _move_notify_entity(old_num, node_id, long_name):
+                    if should_create_node(node_id):
+                        _add_or_update_node_entity(node_id, long_name)
+                    return
+
+        if not should_create_node(node_id):
             return
 
         # a stale pre-renumber DB entry must not recreate the old entity once the canonical
         # number has one; it targets a number the node no longer answers on. A refused renumber
         # is the exception: the move never happened, so the old selected target stays the live one
-        key = node_public_key(node_info)
         canonical = canonical_node_num(key)
         refused = refused_renumbers.get(node_id)
         if (
@@ -144,21 +235,9 @@ async def async_setup_entry(
             and notify_node_keys.get(node_id) != key
             and not _notify_owned_by_other(hass, config_entry, entity_registry, node_id)
         ):
-            config_entry.async_create_background_task(
-                hass, record_notify_node_keys({node_id: key}), name="meshtastic notify node key"
-            )
+            record_notify_node_keys({node_id: key})
 
-        entity = MeshtasticNodeNotify(node_id=node_id, entity_name=f"{node_info['user']['longName']}")
-        registered_entity_id = entity_registry.async_get_entity_id(
-            platform.domain, platform.platform_name, cast("str", entity.unique_id)
-        )
-        if registered_entity_id is None or registered_entity_id not in platform.domain_entities:
-            async_add_entities([entity])
-        else:
-            existing_entity = cast("MeshtasticNodeNotify", platform.domain_entities[registered_entity_id])
-            if existing_entity.name != entity.name:
-                existing_entity.update_from(entity)
-                entity_registry.async_update_entity(registered_entity_id, name=entity.name)
+        _add_or_update_node_entity(node_id, long_name)
 
     config_entry.async_on_unload(hass.bus.async_listen(EVENT_MESHTASTIC_API_NODE_UPDATED, _api_node_updated))
 
@@ -179,13 +258,65 @@ def _notify_owned_by_other(
 
 
 @callback
+def _async_name_node_entities(
+    entity_registry: EntityRegistry,
+    platform: EntityPlatform,
+    new_entities: list[MeshtasticNodeNotify],
+    renamed: dict[int, str],
+) -> None:
+    """
+    Name node entities so that no two share a name: nodes with the same long name carry their node id.
+
+    Long names on a public mesh are neither unique nor ours to change, and anything that picks a target by name
+    (an input_select filled from these entities, for one) cannot cope with two alike.
+
+    The names set here are the entities' own. The registry's `name` belongs to the user and is never written;
+    earlier versions did store node names there, so those are cleared. `renamed` holds the previous base name of
+    each node whose long name just changed.
+    """
+    entities = {e.node_id: e for e in platform.domain_entities.values() if isinstance(e, MeshtasticNodeNotify)}
+    for entity in new_entities:
+        entities.setdefault(entity.node_id, entity)
+    with_id = {e.node_id: f"{e.base_name} (!{e.node_id:08x})" for e in entities.values()}
+    names = {e.node_id: e.base_name for e in entities.values()}
+    # repeated because a long name can itself read like another node's name with its id
+    while True:
+        counts = Counter(names.values())
+        alike = [n for n, name in names.items() if counts[name] > 1 and name != with_id[n]]
+        if not alike:
+            break
+        names.update({n: with_id[n] for n in alike})
+
+    for entity in entities.values():
+        name = names[entity.node_id]
+        changed = name != entity.name
+        entity.set_display_name(name)
+
+        entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, cast("str", entity.unique_id))
+        if entity_id is None or (entry := entity_registry.async_get(entity_id)) is None:
+            continue
+        stored_by_us = [entity.base_name, with_id[entity.node_id]]
+        if (previous := renamed.get(entity.node_id)) is not None:
+            stored_by_us += [previous, f"{previous} (!{entity.node_id:08x})"]
+        changes: dict[str, Any] = {}
+        if entry.name in stored_by_us:
+            changes["name"] = None
+        # settings pages show the registry's copy, which is otherwise only refreshed when the entity is added
+        if entity.hass is not None and entry.original_name != name:
+            changes["original_name"] = name
+        if changes:
+            entity_registry.async_update_entity(entity_id, **changes)
+        if changed and entity.hass is not None:
+            entity.async_write_ha_state()
+
+
 async def _add_node_entities(  # noqa: PLR0913
     hass: HomeAssistant,
     config_entry: MeshtasticConfigEntry,
     platform: EntityPlatform,
     entity_registry: EntityRegistry,
     async_add_entities: AddEntitiesCallback,
-    record_notify_node_keys: Callable[[Mapping[int, str]], Awaitable[None]],
+    record_notify_node_keys: Callable[[Mapping[int, str]], None],
 ) -> None:
     """Add selected node notification entities using node numbers for missing names."""
     should_create_node = _create_node_entity_filter_factory(config_entry)
@@ -200,7 +331,7 @@ async def _add_node_entities(  # noqa: PLR0913
         for num in stale_renumbered_nums(nodes)
         if not (num in refused_renumbers and should_create_node(num) and not should_create_node(refused_renumbers[num]))
     }
-    await record_notify_node_keys(
+    record_notify_node_keys(
         {
             node_id: key
             for node_id, node_info in nodes.items()
@@ -216,6 +347,7 @@ async def _add_node_entities(  # noqa: PLR0913
         if node_id not in stale_nums and should_create_node(node_id)
     ]
     new_entities = []
+    renamed = {}
     for e in entities:
         registered_entity_id = entity_registry.async_get_entity_id(
             platform.domain, platform.platform_name, cast("str", e.unique_id)
@@ -224,9 +356,10 @@ async def _add_node_entities(  # noqa: PLR0913
             new_entities.append(e)
         else:
             existing_entity = cast("MeshtasticNodeNotify", platform.domain_entities[registered_entity_id])
-            if existing_entity.name != e.name:
+            if existing_entity.base_name != e.base_name:
+                renamed[e.node_id] = existing_entity.base_name
                 existing_entity.update_from(e)
-                entity_registry.async_update_entity(registered_entity_id, name=e.name)
+    _async_name_node_entities(entity_registry, platform, new_entities, renamed)
     if new_entities:
         async_add_entities(new_entities)
 
@@ -364,7 +497,8 @@ class MeshtasticNodeNotify(NotifyEntity):
         self._attr_unique_id = f"meshtastic_node_{node_id}"
         self._attr_supported_features = supported_features if supported_features is not None else NotifyEntityFeature(0)
         self._attr_device_info = device_info
-        self._attr_name = f"Node {entity_name}"
+        self.base_name = f"Node {entity_name}"
+        self._attr_name = self.base_name
         self._attr_extra_state_attributes = {"node_id": node_id, "user_id": f"!{node_id:08x}"}
 
     async def async_send_message(self, message: str, title: str | None = None) -> None:  # noqa: ARG002
@@ -380,7 +514,14 @@ class MeshtasticNodeNotify(NotifyEntity):
         if entity._node_id != self._node_id:
             return
 
-        self._attr_name = entity._attr_name
+        self.base_name = entity.base_name
+
+    @property
+    def node_id(self) -> int:
+        return self._node_id
+
+    def set_display_name(self, name: str) -> None:
+        self._attr_name = name
 
     def retarget_node(self, node_id: int) -> None:
         """Follow a renumber in place: the registry entry already moved to the new number."""
@@ -394,7 +535,8 @@ class MeshtasticNodeNotify(NotifyEntity):
 
     @property
     def suggested_object_id(self) -> str | None:
-        return f"mesh {self._attr_name}"
+        # without the node id: that only tells display names apart, and entity ids are already made unique
+        return f"mesh {self.base_name}"
 
 
 class MeshtasticChannelNotify(NotifyEntity):

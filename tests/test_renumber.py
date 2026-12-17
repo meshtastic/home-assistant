@@ -15,8 +15,15 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.storage import Store
 from pytest_homeassistant.common import MockConfigEntry
 
+from custom_components.meshtastic.api import (
+    ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID,
+    ATTR_EVENT_MESHTASTIC_API_DATA,
+    ATTR_EVENT_MESHTASTIC_API_NODE,
+    EVENT_MESHTASTIC_API_NODE_UPDATED,
+)
 from custom_components.meshtastic.const import (
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
@@ -29,6 +36,7 @@ from custom_components.meshtastic.const import (
     ConnectionType,
 )
 from custom_components.meshtastic.renumber import (
+    async_load_notify_node_keys,
     canonical_node_num,
     find_renumbered_nodes,
     is_same_gateway,
@@ -597,3 +605,116 @@ async def test_a_shared_peers_live_notify_entity_is_retargeted_when_another_gate
     state = hass.states.get(entity_id)
     assert state is not None
     assert state.attributes["node_id"] == NEW_PEER
+
+
+@pytest.mark.usefixtures("fake_client")
+async def test_live_renumber_moves_the_notify_entity_instead_of_adding_a_second(hass: HomeAssistant) -> None:
+    # the peer renumbers while HA is running: the live update at the new number carries the key
+    # kept for the old number, so the existing entity moves instead of a second one being added
+    # (which would orphan the old entity and block the move at the next setup)
+    entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": GATEWAY_NUM, "name": "Gateway"}]})
+    entry.add_to_hass(hass)
+    entity_registry = er.async_get(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}")
+    assert entity_id is not None
+
+    hass.bus.async_fire(
+        EVENT_MESHTASTIC_API_NODE_UPDATED,
+        {
+            ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID: entry.entry_id,
+            ATTR_EVENT_MESHTASTIC_API_NODE: NEW_PEER,
+            ATTR_EVENT_MESHTASTIC_API_DATA: make_node(NEW_PEER, "Peer", PEER_KEY),
+        },
+    )
+    await hass.async_block_till_done()
+
+    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}") is None
+    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{NEW_PEER}") == entity_id
+    live = [
+        entity
+        for platform in entity_platform.async_get_platforms(hass, DOMAIN)
+        if platform.domain == "notify"
+        for entity in platform.domain_entities.values()
+        if entity.entity_id == entity_id
+    ]
+    assert len({id(entity) for entity in live}) == 1
+    assert live[0]._node_id == NEW_PEER
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.attributes["node_id"] == NEW_PEER
+
+    # the kept key follows the move, so a later setup does not try to move it again
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    keys = await async_load_notify_node_keys(hass, entry.entry_id)
+    assert keys.get(NEW_PEER) == PEER_KEY
+    assert PEER_NUM not in keys
+
+
+@pytest.mark.usefixtures("fake_client")
+async def test_notify_node_keys_are_saved_with_a_delay_not_per_new_node(hass: HomeAssistant) -> None:
+    # with notify on all, every new node on the mesh records a key; rewriting the whole store
+    # for each one is wasteful, so the writes batch behind Store.async_delay_save and the
+    # unload flush keeps them from being lost
+    entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": GATEWAY_NUM, "name": "Gateway"}]})
+    entry.add_to_hass(hass)
+
+    delay_saves: list = []
+    immediate_saves: list = []
+    real_delay_save = Store.async_delay_save
+    real_save = Store.async_save
+
+    def record_delay_save(store, data_func, delay=0):  # noqa: ANN001, ANN202
+        if store.key.startswith(f"{DOMAIN}.notify_node_keys."):
+            delay_saves.append((data_func, delay))
+        return real_delay_save(store, data_func, delay)
+
+    async def record_save(store, data):  # noqa: ANN001, ANN202
+        if store.key.startswith(f"{DOMAIN}.notify_node_keys."):
+            immediate_saves.append(data)
+        return await real_save(store, data)
+
+    new_keys = {}
+    with (
+        patch.object(Store, "async_delay_save", record_delay_save),
+        patch.object(Store, "async_save", record_save),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        # setup itself may write the kept keys once; what must not happen is a rewrite per node
+        immediate_saves.clear()
+        delay_saves.clear()
+        for index in range(3):
+            num = 0x33333330 + index
+            key = base64.b64encode(bytes(range(150 + index, 182 + index))).decode()
+            new_keys[num] = key
+            hass.bus.async_fire(
+                EVENT_MESHTASTIC_API_NODE_UPDATED,
+                {
+                    ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID: entry.entry_id,
+                    ATTR_EVENT_MESHTASTIC_API_NODE: num,
+                    ATTR_EVENT_MESHTASTIC_API_DATA: make_node(num, f"Node {index}", key),
+                },
+            )
+            await hass.async_block_till_done()
+
+        # no immediate whole-store rewrite per new node; delayed saves are scheduled instead,
+        # and the data callback returns every key recorded so far, merged
+        assert immediate_saves == []
+        assert delay_saves
+        assert all(delay > 0 for _, delay in delay_saves)
+        saved = {node["id"]: node["public_key"] for node in delay_saves[-1][0]()["nodes"]}
+        assert saved[PEER_NUM] == PEER_KEY
+        for num, key in new_keys.items():
+            assert saved[num] == key
+
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+    # unloading flushed the pending keys instead of losing them
+    keys = await async_load_notify_node_keys(hass, entry.entry_id)
+    assert keys[PEER_NUM] == PEER_KEY
+    for num, key in new_keys.items():
+        assert keys[num] == key

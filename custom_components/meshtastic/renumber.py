@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.helpers.storage import Store
 
-from .const import DOMAIN, NOTIFY_NODE_KEYS_STORAGE_VERSION
+from .const import DOMAIN, NOTIFY_NODE_KEYS_SAVE_DELAY, NOTIFY_NODE_KEYS_STORAGE_VERSION
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -109,12 +109,23 @@ def notify_node_num(unique_id: str) -> int | None:
     return int(suffix) if suffix.isdigit() else None
 
 
-def _notify_node_key_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, Any]]:
+def notify_node_key_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, Any]]:
+    """
+    Return the store keeping one entry's notify node keys.
+
+    Callers that record keys over time keep the instance: a delayed save pending on it is
+    flushed by an immediate save on the same instance, and by Home Assistant's final write
+    when it stops.
+    """
     return Store(hass, NOTIFY_NODE_KEYS_STORAGE_VERSION, f"{DOMAIN}.notify_node_keys.{entry_id}", private=True)
 
 
+def _notify_node_keys_data(keys: Mapping[int, str]) -> dict[str, Any]:
+    return {"nodes": [{"id": num, "public_key": keys[num]} for num in sorted(keys)]}
+
+
 async def async_load_notify_node_keys(hass: HomeAssistant, entry_id: str) -> dict[int, str]:
-    data = await _notify_node_key_store(hass, entry_id).async_load() or {}
+    data = await notify_node_key_store(hass, entry_id).async_load() or {}
     keys: dict[int, str] = {}
     for node in data.get("nodes", []):
         if isinstance(node, dict) and isinstance(node.get("id"), int) and isinstance(node.get("public_key"), str):
@@ -122,11 +133,19 @@ async def async_load_notify_node_keys(hass: HomeAssistant, entry_id: str) -> dic
     return keys
 
 
-async def async_save_notify_node_keys(hass: HomeAssistant, entry_id: str, keys: Mapping[int, str]) -> None:
-    await _notify_node_key_store(hass, entry_id).async_save(
-        {"nodes": [{"id": num, "public_key": keys[num]} for num in sorted(keys)]}
-    )
+async def async_save_notify_node_keys(
+    hass: HomeAssistant,
+    entry_id: str,
+    keys: Mapping[int, str],
+    store: Store[dict[str, Any]] | None = None,
+) -> None:
+    await (store or notify_node_key_store(hass, entry_id)).async_save(_notify_node_keys_data(keys))
+
+
+def delay_save_notify_node_keys(store: Store[dict[str, Any]], keys: Mapping[int, str]) -> None:
+    """Schedule a batched write of the keys; the callback reads them when the write happens."""
+    store.async_delay_save(lambda: _notify_node_keys_data(keys), NOTIFY_NODE_KEYS_SAVE_DELAY)
 
 
 async def async_remove_notify_node_keys(hass: HomeAssistant, entry_id: str) -> None:
-    await _notify_node_key_store(hass, entry_id).async_remove()
+    await notify_node_key_store(hass, entry_id).async_remove()
