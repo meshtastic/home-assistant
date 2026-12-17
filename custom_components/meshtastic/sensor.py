@@ -41,6 +41,8 @@ from homeassistant.const import (
     UnitOfTime,
     UnitOfVolumetricFlux,
 )
+from homeassistant.helpers.event import async_call_later
+from homeassistant.util import dt as dt_util
 
 from . import LOGGER, helpers
 from .entity import MeshtasticNodeEntity
@@ -49,7 +51,7 @@ from .field_metadata import device_role_attributes
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
-    from homeassistant.core import HomeAssistant
+    from homeassistant.core import CALLBACK_TYPE, HomeAssistant
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
     from homeassistant.helpers.typing import StateType
 
@@ -58,6 +60,37 @@ if TYPE_CHECKING:
 
 
 PARALLEL_UPDATES = 0
+
+# Firmware counts a node online for two hours after it was last heard
+# (NUM_ONLINE_SECS in NodeDB.cpp); the list behind the count uses the same window.
+ONLINE_NODE_WINDOW = dt.timedelta(hours=2)
+
+
+def _online_node_attributes(nodes: Mapping[int, Mapping[str, Any]], now: dt.datetime) -> dict[str, Any]:
+    """List the nodes heard within the online window, most recently heard first."""
+    online = []
+    for node_id, node_info in nodes.items():
+        last_heard = node_info.get("lastHeard")
+        if not isinstance(last_heard, int | float) or not last_heard:
+            continue
+        heard_at = dt.datetime.fromtimestamp(last_heard, tz=dt.UTC)
+        if now - heard_at >= ONLINE_NODE_WINDOW:
+            continue
+        user = node_info.get("user", {})
+        online.append(
+            {
+                "node_id": f"!{node_id:08x}",
+                "num": node_id,
+                "short_name": user.get("shortName"),
+                "long_name": user.get("longName"),
+                "last_heard": heard_at.isoformat(),
+            }
+        )
+    online.sort(key=lambda node: node["last_heard"], reverse=True)
+    return {
+        "online_nodes": online,
+        "online_node_names": [node["long_name"] or node["short_name"] or node["node_id"] for node in online],
+    }
 
 
 def _build_sensors(nodes: Mapping[int, Mapping[str, Any]], runtime_data: MeshtasticData) -> Iterable[MeshtasticSensor]:
@@ -99,6 +132,13 @@ class MeshtasticSensor(MeshtasticNodeEntity, SensorEntity):
         node_id: int,
     ) -> None:
         super().__init__(coordinator, gateway, node_id, SENSOR_DOMAIN, entity_description)
+        self._cancel_online_expiry: CALLBACK_TYPE | None = None
+        self.online_attributes_now: dt.datetime | None = None
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        # The coordinator already holds the data; don't show unknown until the next update.
+        self._async_update_attrs()
 
     @callback
     def _async_update_attrs(self) -> None:
@@ -107,6 +147,42 @@ class MeshtasticSensor(MeshtasticNodeEntity, SensorEntity):
         self._attr_available = self._attr_native_value is not None
         if self.entity_description.attributes_fn is not None:
             self._attr_extra_state_attributes = self.entity_description.attributes_fn(self)
+        if self.entity_description.key == "stats_nodes_online":
+            self._schedule_online_expiry()
+
+    @callback
+    def _schedule_online_expiry(self) -> None:
+        """Refresh when the next listed node leaves the online window, even if nothing is heard."""
+        if self._cancel_online_expiry is not None:
+            self._cancel_online_expiry()
+            self._cancel_online_expiry = None
+        if getattr(self, "hass", None) is None:
+            return
+        online = self._attr_extra_state_attributes.get("online_nodes", [])
+        if not online:
+            return
+        now = self.online_attributes_now or dt_util.utcnow()
+        next_expiry = min(dt.datetime.fromisoformat(node["last_heard"]) + ONLINE_NODE_WINDOW for node in online)
+        delay = max((next_expiry - now).total_seconds(), 0) + 1
+        self._cancel_online_expiry = async_call_later(self.hass, delay, self._online_node_expired)
+
+    @callback
+    def _online_node_expired(self, now: dt.datetime) -> None:
+        self._cancel_online_expiry = None
+        # Recompute as of the expiry moment the timer was armed for.
+        self.online_attributes_now = now
+        try:
+            self._async_update_attrs()
+        finally:
+            self.online_attributes_now = None
+        if self.platform is not None:
+            self.async_write_ha_state()
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self._cancel_online_expiry is not None:
+            self._cancel_online_expiry()
+            self._cancel_online_expiry = None
+        await super().async_will_remove_from_hass()
 
     @property
     def available(self) -> bool:
@@ -459,6 +535,12 @@ def _build_local_stats_sensors(
                     state_class=SensorStateClass.TOTAL,
                     value_fn=lambda device: (
                         device.coordinator.data[device.node_id].get("localStats", {}).get("numOnlineNodes", None)
+                    ),
+                    # The count is firmware's, over the whole node DB, so the list is too:
+                    # every known node heard within the window, selected or not.
+                    attributes_fn=lambda device: _online_node_attributes(
+                        runtime_data.client.get_all_nodes(),
+                        device.online_attributes_now or dt_util.utcnow(),
                     ),
                 ),
                 gateway=gateway,

@@ -108,6 +108,12 @@ USB auto-discovery matches nRF52 based radios. ESP32, RP2040 and CH340 boards sh
 ### Sensor / Binary Sensor
 For nodes selected as part of the configuration, metrics are exposed as corresponding sensors.
 
+The gateway's **Online Nodes** sensor carries the list behind its count as attributes:
+`online_node_names`, and `online_nodes` with each node's id, short and long name and last-heard time.
+A node counts as online for two hours after it was last heard, matching the firmware's own count, and
+the list covers every node in the gateway's node database, selected or not. Nodes drop off the list
+as their two hours run out, even if nothing new is heard.
+
 The gateway entity carries the radio's config as attributes, and each channel entity its settings. Fields
 the Meshtastic protobufs mark sensitive (passwords, PINs, private and channel keys) are left out, since
 attributes reach the recorder, backups and every API client.
@@ -120,6 +126,8 @@ Using notification platform and the generated `notify.mesh_*` entities is the re
 (which gateway to use, acknowledgements, etc.)
 
 Depending on your needs, all nodes from the gateway's node database as well as the channels can be made available as notification targets.
+
+Each node is its own `notify.mesh_node_*` entity, named after the node. Long names are not unique on a mesh, so nodes that share one carry their node id, e.g. `Node Base (!49b5b850)`; every entity also has `node_id` and `user_id` attributes.
 
 Each channel is its own `notify.mesh_channel_*` entity, identified by its key and name together as Meshtastic does, so channels that share a key stay separate.
 The same channel on several gateways is one entity, which tries each of those gateways when sending.
@@ -540,6 +548,7 @@ Home Assistant, so the history is the same on every device you open Home Assista
 
 - Channels and nodes are taken from the gateway, so new nodes appear as the gateway hears them.
 - One conversation per channel and per node, with unread markers and search.
+- Favourites and Direct messages each have **Show** (all, heard in the last hour or 24 hours, no hops, with messages) and **Sort** (latest message, recently heard, fewest hops, name).
 - Sent messages show their delivery state: heard by the mesh, acknowledged by the recipient (direct messages),
   no acknowledgement, or failed with the routing error.
 - Messages sent from the chat are also recorded in the logbook next to received ones.
@@ -560,7 +569,7 @@ and to every user once a gateway allows non-administrators (see the options belo
 | Element | Meaning |
 |---|---|
 | Lock / globe on a channel | encrypted channel / public channel (default key, anyone in range can read it) |
-| Star on a node | favourite on the gateway; favourites are listed first, then by last message or last heard |
+| Star on a node | favourite on the gateway; favourites have their own section above the other nodes |
 | Blue dot | unread messages in that conversation |
 | Number next to the time | how many messages of that conversation are stored in Home Assistant |
 | `✓` on a sent message | heard by the mesh (a neighbour relayed it) |
@@ -614,8 +623,11 @@ node is probably out of range, offline or asleep), *No response received within 
 
 **Favourites** – the star next to a node (in the list and in the details pane) stores the favourite in the gateway's
 node database, exactly like the Meshtastic apps do, so the gateway's own screen and every client connected to it see it
-too. Favourites are listed first. Setting favourites changes the device, so it is limited to Home Assistant
+too. Favourites have their own section in the list. Setting favourites changes the device, so it is limited to Home Assistant
 administrators; reading details and sending requests follow the gateway's "Only administrators" option like the chat.
+
+<p align="center"><img src="docs/mesh-chat/node-list.jpg" width="800" alt="The node list with a Favourites section and the Sort choices open"> </p>
+<p align="center"><img src="docs/mesh-chat/node-list-phone.jpg" width="240" alt="The node list on a phone, with a star on every node"></p>
 
 **Map and location** – when the node has a position the pane shows the distance and bearing from the gateway and
 a small map with the node and the gateway; *Open the map* opens the full map view centred on the node. No external

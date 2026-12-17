@@ -268,9 +268,13 @@ class MeshtasticApiClient:
     def get_node_info(self, node_id: int) -> MeshNode | None:
         return self._interface.find_node(node_id=node_id)
 
+    def get_all_nodes(self) -> Mapping[int, Mapping[str, Any]]:
+        """Snapshot of every node in the gateway's node DB, selected or not."""
+        return {node_id: self._transform_node_info(node_info) for node_id, node_info in self._interface.nodes().items()}
+
     async def async_get_all_nodes(self) -> Mapping[int, Mapping[str, Any]]:
         await self._async_wait_node_ready()
-        return {node_id: self._transform_node_info(node_info) for node_id, node_info in self._interface.nodes().items()}
+        return self.get_all_nodes()
 
     def _transform_node_info(self, node_info: Mapping[str, Any]) -> Mapping[str, Any]:
         transformed = deepcopy(node_info)
