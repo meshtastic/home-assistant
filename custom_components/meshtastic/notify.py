@@ -357,7 +357,8 @@ class MeshtasticNodeNotify(NotifyEntity):
 
     @property
     def suggested_object_id(self) -> str | None:
-        return f"mesh {self._attr_name}"
+        # without the node id: that only tells display names apart, and entity ids are already made unique
+        return f"mesh {self.base_name}"
 
 
 class MeshtasticChannelNotify(NotifyEntity):

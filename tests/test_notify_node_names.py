@@ -148,3 +148,15 @@ async def test_a_chosen_name_ending_in_another_node_id_is_not_touched(
     await _setup(hass, entry)
 
     assert _friendly(hass, OURS) == f"Node {NAME} (!deadbeef)"
+
+
+async def test_new_entity_ids_do_not_carry_the_node_id(hass: HomeAssistant, fake_client: FakeClient) -> None:
+    fake_client.nodes[OURS] = make_node(OURS, NAME)
+    fake_client.nodes[THEIRS] = make_node(THEIRS, NAME)
+    entry = _entry()
+    entry.add_to_hass(hass)
+    await _setup(hass, entry)
+
+    registry = er.async_get(hass)
+    entity_ids = {registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{n}") for n in (OURS, THEIRS)}
+    assert entity_ids == {"notify.mesh_node_juppidu145_base", "notify.mesh_node_juppidu145_base_2"}
