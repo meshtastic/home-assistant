@@ -121,6 +121,8 @@ Using notification platform and the generated `notify.mesh_*` entities is the re
 
 Depending on your needs, all nodes from the gateway's node database as well as the channels can be made available as notification targets.
 
+Each node is its own `notify.mesh_node_*` entity, named after the node. Long names are not unique on a mesh, so nodes that share one carry their node id, e.g. `Node Base (!49b5b850)`; every entity also has `node_id` and `user_id` attributes.
+
 Each channel is its own `notify.mesh_channel_*` entity, identified by its key and name together as Meshtastic does, so channels that share a key stay separate.
 The same channel on several gateways is one entity, which tries each of those gateways when sending.
 After a reload or restart, a renamed channel gets a new entity. The old one becomes unavailable once no loaded gateway still has that channel, and can then be deleted; automations using it need to point at the new one.
