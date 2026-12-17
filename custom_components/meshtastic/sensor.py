@@ -195,6 +195,19 @@ class MeshtasticSensor(MeshtasticNodeEntity, SensorEntity):
         )
 
 
+class MeshtasticOnlineNodesSensor(MeshtasticSensor):
+    """
+    The Online Nodes count, with the peer list behind it kept out of Recorder.
+
+    The list names identifiable peers; Recorder stores the count only, while the
+    live attributes still reach the UI and automations. This must be a subclass:
+    Home Assistant combines _unrecorded_attributes when the class is created, so
+    setting it per instance would have no effect.
+    """
+
+    _unrecorded_attributes = frozenset({"online_nodes", "online_node_names"})
+
+
 def _build_node_sensors(
     nodes: Mapping[int, Mapping[str, Any]], runtime_data: MeshtasticData
 ) -> Iterable[MeshtasticSensor]:
@@ -531,7 +544,7 @@ def _build_local_stats_sensors(
         ]
 
         entities += [
-            MeshtasticSensor(
+            MeshtasticOnlineNodesSensor(
                 coordinator=coordinator,
                 entity_description=MeshtasticSensorEntityDescription(
                     key="stats_nodes_online",

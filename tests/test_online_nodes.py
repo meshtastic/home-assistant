@@ -14,7 +14,11 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import async_fire_time_changed
 
 from custom_components.meshtastic.const import DOMAIN
-from custom_components.meshtastic.sensor import _online_node_attributes
+from custom_components.meshtastic.sensor import (
+    MeshtasticOnlineNodesSensor,
+    MeshtasticSensor,
+    _online_node_attributes,
+)
 
 from .conftest import GATEWAY_NUM, PEER_NUM, make_node
 
@@ -84,6 +88,10 @@ async def test_online_nodes_sensor_lists_names(
     # Most recently heard first; the gateway itself has no lastHeard, so it is not listed.
     assert state.attributes["online_node_names"] == ["Unselected", "Peer"]
     assert [node["num"] for node in state.attributes["online_nodes"]] == [UNSELECTED_NUM, PEER_NUM]
+    # The live list is published, but Recorder stores the count only: the peer
+    # list attributes are unrecorded on this sensor and no other.
+    assert MeshtasticOnlineNodesSensor._unrecorded_attributes == frozenset({"online_nodes", "online_node_names"})
+    assert MeshtasticSensor._unrecorded_attributes == frozenset()
 
 
 async def test_online_node_drops_off_when_window_runs_out(
