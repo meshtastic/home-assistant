@@ -447,7 +447,10 @@ For nodes selected as part of the configuration, their position is exposed as a 
 You can see the nodes on home assistant map accordingly and home assistant will report if 
 node is at home or away. The node's long name sensor also carries `latitude`, `longitude` and
 `altitude` attributes once a position is known, so the map card and automations can use them
-directly.
+directly. Note the sensor publishes those coordinates independently of the device tracker:
+disabling the tracker, or excluding only the tracker from Recorder, does not stop the sensor
+from showing or recording them — disable or exclude the long name sensor as well if you do not
+want a node's position kept.
 
 ### Node numbers on firmware 2.8
 
