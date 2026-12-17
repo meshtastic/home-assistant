@@ -20,6 +20,7 @@ from .api import (
     ATTR_EVENT_MESHTASTIC_API_DATA,
     ATTR_EVENT_MESHTASTIC_API_NODE,
     EVENT_MESHTASTIC_API_NODE_UPDATED,
+    EVENT_MESHTASTIC_API_PACKET,
     EVENT_MESHTASTIC_API_POSITION,
     EVENT_MESHTASTIC_API_TELEMETRY,
     EVENT_MESHTASTIC_API_TEXT_MESSAGE,
@@ -118,6 +119,7 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         self._remove_event_listeners.append(
             hass.bus.async_listen(EVENT_MESHTASTIC_API_TEXT_MESSAGE, self._api_text_message)
         )
+        self._remove_event_listeners.append(hass.bus.async_listen(EVENT_MESHTASTIC_API_PACKET, self._api_packet))
 
     async def async_shutdown(self) -> None:
         await super().async_shutdown()
@@ -216,6 +218,30 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             return
         updated = deepcopy(self.data)
         if self._touch_last_heard(updated, sender):
+            self.async_set_updated_data(updated)
+
+    @meshtastic_api_event_callback
+    async def _api_packet(self, node_id: int, data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
+        """
+        Record receipt of any live packet, whatever its type.
+
+        The typed handlers above cover text/telemetry/position, but a peer can
+        stay active on other traffic (detection sensor, waypoint, beacon, ...)
+        whose packets may carry rx_time=0, so the radio DB never advances
+        lastHeard for them. The generic packet event is the receipt evidence
+        that keeps the device tracker from expiring such a peer. A Store &
+        Forward replay is history, not evidence its sender is in range now.
+        """
+        decoded = data.get("decoded") or {}
+        if decoded.get("portnum") in ("STORE_FORWARD_APP", 65):
+            return
+        # a busy mesh delivers packets constantly; freshness only needs
+        # minute-level resolution against an hour deadline, and every touch
+        # republishes coordinator data to all entities
+        if (self.data[node_id].get("lastHeard") or 0) >= int(time.time()) - 60:
+            return
+        updated = deepcopy(self.data)
+        if self._touch_last_heard(updated, node_id):
             self.async_set_updated_data(updated)
 
     @meshtastic_api_event_callback

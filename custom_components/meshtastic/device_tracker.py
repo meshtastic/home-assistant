@@ -140,15 +140,18 @@ class MeshtasticDeviceTracker(MeshtasticNodeEntity, TrackerEntity):
             return None
         return dt_util.utc_from_timestamp(last_heard) + POSITION_STALE_AFTER
 
-    def _async_schedule_stale_timer(self) -> None:
+    def _async_schedule_stale_timer(self, now: datetime) -> None:
         self._cancel_stale_timer_callback()
         if self.hass is None:
             return
         stale_at = self._stale_at()
         if stale_at is None:
             return
-        delay = (stale_at - dt_util.utcnow()).total_seconds()
+        delay = (stale_at - now).total_seconds()
         if delay <= 0:
+            # the deadline has passed; leaving _attr_available set with no timer
+            # armed would report the stale position until the next update
+            self._attr_available = False
             return
         # nothing else wakes the tracker up when a node simply goes quiet: coordinator updates only
         # arrive with mesh traffic, and the fallback poll is hourly
@@ -173,9 +176,13 @@ class MeshtasticDeviceTracker(MeshtasticNodeEntity, TrackerEntity):
         stale_at = self._stale_at()
         # a peer with no lastHeard has never been heard by the gateway, so its stored position
         # cannot be shown as current either
-        heard_recently = self._is_gateway or (stale_at is not None and dt_util.utcnow() < stale_at)
+        # one time observation for both availability and scheduling: reading the
+        # clock twice lets the deadline pass in between, leaving the tracker
+        # available with its expiry timer cancelled
+        now = dt_util.utcnow()
+        heard_recently = self._is_gateway or (stale_at is not None and now < stale_at)
         self._attr_available = "position" in node and heard_recently
-        self._async_schedule_stale_timer()
+        self._async_schedule_stale_timer(now)
         if not self._attr_available:
             return
 

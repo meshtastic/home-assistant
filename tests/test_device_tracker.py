@@ -14,12 +14,14 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import async_fire_time_changed
 
-from custom_components.meshtastic.api import EVENT_MESHTASTIC_API_TEXT_MESSAGE
+from custom_components.meshtastic import device_tracker
+from custom_components.meshtastic.api import EVENT_MESHTASTIC_API_PACKET, EVENT_MESHTASTIC_API_TEXT_MESSAGE
 from custom_components.meshtastic.const import DOMAIN
 
 from .conftest import GATEWAY_NUM, PEER_NUM, make_node
 
 if TYPE_CHECKING:
+    import pytest
     from homeassistant.core import HomeAssistant
     from pytest_homeassistant.common import MockConfigEntry
 
@@ -161,3 +163,66 @@ async def test_tracker_recovers_on_live_text_from_peer(
     )
     await hass.async_block_till_done()
     assert _tracker_state(hass, entry, PEER_NUM) != STATE_UNAVAILABLE
+
+
+async def test_tracker_recovers_on_live_detection_sensor_packet(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    """
+    Any live packet proves the peer was heard now, not only text/telemetry/position.
+
+    A detection-sensor packet can carry rx_time=0, so the radio DB never advances
+    lastHeard for it; the generic packet event is the receipt evidence. A Store &
+    Forward replay is history and must not count.
+    """
+    fake_client.nodes[PEER_NUM] = make_node(
+        PEER_NUM,
+        "Peer",
+        position=POSITION,
+        lastHeard=int((dt_util.utcnow() - timedelta(hours=3)).timestamp()),
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _tracker_state(hass, entry, PEER_NUM) == STATE_UNAVAILABLE
+
+    for portnum, expected_available in (("STORE_FORWARD_APP", False), ("DETECTION_SENSOR_APP", True)):
+        hass.bus.async_fire(
+            EVENT_MESHTASTIC_API_PACKET,
+            {
+                "config_entry_id": entry.entry_id,
+                "node": PEER_NUM,
+                "data": {"from": PEER_NUM, "decoded": {"portnum": portnum}},
+            },
+        )
+        await hass.async_block_till_done()
+        assert (_tracker_state(hass, entry, PEER_NUM) != STATE_UNAVAILABLE) is expected_available
+
+
+async def test_tracker_deadline_passing_during_recomputation_still_expires(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Availability and the expiry timer must come from one time observation.
+
+    Reading the clock twice let the deadline pass between the reads: the tracker
+    stayed available and the timer was cancelled, so the stale position was
+    reported until another coordinator update happened to arrive.
+    """
+    heard_at = dt_util.utcnow() - timedelta(minutes=59, seconds=30)
+    fake_client.nodes[PEER_NUM] = make_node(PEER_NUM, "Peer", position=POSITION, lastHeard=int(heard_at.timestamp()))
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _tracker_state(hass, entry, PEER_NUM) != STATE_UNAVAILABLE
+
+    stale_at = heard_at + timedelta(hours=1)
+    observations = iter([stale_at - timedelta(seconds=1), stale_at + timedelta(seconds=1)])
+    monkeypatch.setattr(device_tracker.dt_util, "utcnow", lambda: next(observations, stale_at + timedelta(seconds=1)))
+    coordinator = entry.runtime_data.coordinator
+    coordinator.async_set_updated_data(coordinator.data)
+    await hass.async_block_till_done()
+    monkeypatch.undo()
+
+    # either already unavailable, or a timer is armed that expires it moments later
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5))
+    await hass.async_block_till_done()
+    assert _tracker_state(hass, entry, PEER_NUM) == STATE_UNAVAILABLE
