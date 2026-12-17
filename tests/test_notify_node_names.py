@@ -160,3 +160,18 @@ async def test_new_entity_ids_do_not_carry_the_node_id(hass: HomeAssistant, fake
     registry = er.async_get(hass)
     entity_ids = {registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{n}") for n in (OURS, THEIRS)}
     assert entity_ids == {"notify.mesh_node_juppidu145_base", "notify.mesh_node_juppidu145_base_2"}
+
+
+async def test_a_name_the_user_chose_survives_a_node_rename(hass: HomeAssistant, fake_client: FakeClient) -> None:
+    fake_client.nodes[OURS] = make_node(OURS, NAME)
+    entry = _entry()
+    entry.add_to_hass(hass)
+    await _setup(hass, entry)
+    registry = er.async_get(hass)
+    entity_id = registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{OURS}")
+    registry.async_update_entity(entity_id, name="Andi's node")
+    await hass.async_block_till_done()
+
+    await _rename(hass, entry, OURS, "andis test")
+
+    assert _friendly(hass, OURS) == "Andi's node"

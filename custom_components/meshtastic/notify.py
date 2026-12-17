@@ -107,14 +107,15 @@ async def async_setup_entry(
             platform.domain, platform.platform_name, cast("str", entity.unique_id)
         )
         if registered_entity_id is None or registered_entity_id not in platform.domain_entities:
-            _async_name_node_entities(entity_registry, platform, [entity])
+            _async_name_node_entities(entity_registry, platform, [entity], {})
             async_add_entities([entity])
         else:
             existing_entity = cast("MeshtasticNodeNotify", platform.domain_entities[registered_entity_id])
-            renamed = existing_entity.base_name != entity.base_name
-            if renamed:
+            renamed = {}
+            if existing_entity.base_name != entity.base_name:
+                renamed[node_id] = existing_entity.base_name
                 existing_entity.update_from(entity)
-            _async_name_node_entities(entity_registry, platform, [], renamed=existing_entity if renamed else None)
+            _async_name_node_entities(entity_registry, platform, [], renamed)
 
     config_entry.async_on_unload(hass.bus.async_listen(EVENT_MESHTASTIC_API_NODE_UPDATED, _api_node_updated))
 
@@ -124,13 +125,14 @@ def _async_name_node_entities(
     entity_registry: EntityRegistry,
     platform: EntityPlatform,
     new_entities: list[MeshtasticNodeNotify],
-    renamed: MeshtasticNodeNotify | None = None,
+    renamed: dict[int, str],
 ) -> None:
     """
     Name node entities so that no two share a name: nodes with the same long name carry their node id.
 
     Long names on a public mesh are neither unique nor ours to change, and anything that picks a target by name
     (an input_select filled from these entities, for one) cannot cope with two alike.
+    `renamed` holds the previous base name of each node whose long name just changed.
     """
     entities = {e.node_id: e for e in platform.domain_entities.values() if isinstance(e, MeshtasticNodeNotify)}
     for entity in new_entities:
@@ -154,7 +156,9 @@ def _async_name_node_entities(
         if entity_id is None or (entry := entity_registry.async_get(entity_id)) is None:
             continue
         # a name stored by an earlier rename is brought in line; a name the user chose is left alone
-        ours = entity is renamed or entry.name in (entity.base_name, with_id[entity.node_id])
+        ours = entry.name in (entity.base_name, with_id[entity.node_id])
+        if (previous := renamed.get(entity.node_id)) is not None:
+            ours = ours or entry.name in (None, previous, f"{previous} (!{entity.node_id:08x})")
         if ours and entry.name != name:
             entity_registry.async_update_entity(entity_id, name=name)
         elif changed and entity.hass is not None:
@@ -180,6 +184,7 @@ async def _add_node_entities(
     platform = entity_platform.async_get_current_platform()
     entity_registry = er.async_get(hass)
     new_entities = []
+    renamed = {}
     for e in entities:
         registered_entity_id = entity_registry.async_get_entity_id(
             platform.domain, platform.platform_name, cast("str", e.unique_id)
@@ -189,9 +194,9 @@ async def _add_node_entities(
         else:
             existing_entity = cast("MeshtasticNodeNotify", platform.domain_entities[registered_entity_id])
             if existing_entity.base_name != e.base_name:
+                renamed[e.node_id] = existing_entity.base_name
                 existing_entity.update_from(e)
-                entity_registry.async_update_entity(registered_entity_id, name=e.base_name)
-    _async_name_node_entities(entity_registry, platform, new_entities)
+    _async_name_node_entities(entity_registry, platform, new_entities, renamed)
     if new_entities:
         async_add_entities(new_entities)
 
