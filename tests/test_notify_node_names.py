@@ -175,3 +175,44 @@ async def test_a_name_the_user_chose_survives_a_node_rename(hass: HomeAssistant,
     await _rename(hass, entry, OURS, "andis test")
 
     assert _friendly(hass, OURS) == "Andi's node"
+
+
+def _registry_names(hass: HomeAssistant, node: int) -> tuple[str | None, str | None]:
+    """Return the user's name and the integration's own name, as the registry holds them."""
+    registry = er.async_get(hass)
+    entity_id = registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{node}")
+    assert entity_id is not None
+    entry = registry.async_get(entity_id)
+    return entry.name, entry.original_name
+
+
+async def test_renames_leave_the_users_name_field_empty(hass: HomeAssistant, fake_client: FakeClient) -> None:
+    fake_client.nodes[OURS] = make_node(OURS, NAME)
+    fake_client.nodes[THEIRS] = make_node(THEIRS, "andis test")
+    entry = _entry()
+    entry.add_to_hass(hass)
+    await _setup(hass, entry)
+
+    await _rename(hass, entry, THEIRS, NAME)
+    assert _registry_names(hass, OURS) == (None, f"Node {NAME} (!121207d5)")
+    assert _registry_names(hass, THEIRS) == (None, f"Node {NAME} (!49b5b850)")
+
+    await _rename(hass, entry, THEIRS, "andis test")
+    assert _registry_names(hass, THEIRS) == (None, "Node andis test")
+    assert _friendly(hass, THEIRS) == "Node andis test"
+
+
+async def test_a_rename_while_unloaded_shows_the_new_name(hass: HomeAssistant, fake_client: FakeClient) -> None:
+    fake_client.nodes[OURS] = make_node(OURS, NAME)
+    fake_client.nodes[THEIRS] = make_node(THEIRS, "andis test")
+    entry = _entry()
+    entry.add_to_hass(hass)
+    await _setup(hass, entry)
+    await _rename(hass, entry, THEIRS, NAME)
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+    fake_client.nodes[THEIRS] = make_node(THEIRS, "moved on")
+    await _setup(hass, entry)
+
+    assert _friendly(hass, THEIRS) == "Node moved on"
+    assert _friendly(hass, OURS) == f"Node {NAME}"

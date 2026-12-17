@@ -132,7 +132,10 @@ def _async_name_node_entities(
 
     Long names on a public mesh are neither unique nor ours to change, and anything that picks a target by name
     (an input_select filled from these entities, for one) cannot cope with two alike.
-    `renamed` holds the previous base name of each node whose long name just changed.
+
+    The names set here are the entities' own. The registry's `name` belongs to the user and is never written;
+    earlier versions did store node names there, so those are cleared. `renamed` holds the previous base name of
+    each node whose long name just changed.
     """
     entities = {e.node_id: e for e in platform.domain_entities.values() if isinstance(e, MeshtasticNodeNotify)}
     for entity in new_entities:
@@ -155,13 +158,18 @@ def _async_name_node_entities(
         entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, cast("str", entity.unique_id))
         if entity_id is None or (entry := entity_registry.async_get(entity_id)) is None:
             continue
-        # a name stored by an earlier rename is brought in line; a name the user chose is left alone
-        ours = entry.name in (entity.base_name, with_id[entity.node_id])
+        stored_by_us = [entity.base_name, with_id[entity.node_id]]
         if (previous := renamed.get(entity.node_id)) is not None:
-            ours = ours or entry.name in (None, previous, f"{previous} (!{entity.node_id:08x})")
-        if ours and entry.name != name:
-            entity_registry.async_update_entity(entity_id, name=name)
-        elif changed and entity.hass is not None:
+            stored_by_us += [previous, f"{previous} (!{entity.node_id:08x})"]
+        changes: dict[str, Any] = {}
+        if entry.name in stored_by_us:
+            changes["name"] = None
+        # settings pages show the registry's copy, which is otherwise only refreshed when the entity is added
+        if entity.hass is not None and entry.original_name != name:
+            changes["original_name"] = name
+        if changes:
+            entity_registry.async_update_entity(entity_id, **changes)
+        if changed and entity.hass is not None:
             entity.async_write_ha_state()
 
 
