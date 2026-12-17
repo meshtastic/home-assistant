@@ -30,7 +30,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceConnectionCollisionError
 from homeassistant.helpers.entity_component import EntityComponent
-from homeassistant.helpers.typing import UNDEFINED, ConfigType
+from homeassistant.helpers.typing import ConfigType, Undefined
 from homeassistant.loader import async_get_loaded_integration
 
 from . import frontend, meshtastic_web, services
@@ -379,11 +379,11 @@ async def _setup_meshtastic_device(  # noqa: PLR0913
     hops_away = node.get("hopsAway", 99)
     snr = node.get("snr", 0)
     existing_device = device_registry.async_get_device_by_identifier((DOMAIN, str(node_id)), entry.entry_id)
-    # None clears the via device (the gateway has none); UNDEFINED keeps it while the gateway device is unregistered
+    # None clears the via device (the gateway has none); Undefined keeps it while the gateway device is unregistered
     via_device_id = None
     if gateway_node_id != node_id:
         gateway_device = device_registry.async_get_device_by_identifier((DOMAIN, str(gateway_node_id)), entry.entry_id)
-        via_device_id = gateway_device.id if gateway_device is not None else UNDEFINED
+        via_device_id = gateway_device.id if gateway_device is not None else Undefined
 
     if existing_device:
         connections.update(existing_device.connections)
@@ -404,8 +404,8 @@ async def _setup_meshtastic_device(  # noqa: PLR0913
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, str(node_id))},
         name=user.get("longName") or str(node_id),
-        model=device_hardware_names.get(hw_model) if known else UNDEFINED,
-        model_id=str(hw_model) if known else UNDEFINED,
+        model=device_hardware_names.get(hw_model) if known else Undefined,
+        model_id=str(hw_model) if known else Undefined,
         serial_number=user.get("id") or f"!{node_id:08x}",
         via_device_id=via_device_id,
         sw_version=client.metadata.get("firmwareVersion")

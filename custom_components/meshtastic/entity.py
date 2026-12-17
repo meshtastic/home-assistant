@@ -19,7 +19,7 @@ from .coordinator import MeshtasticDataUpdateCoordinator
 
 if typing.TYPE_CHECKING:
     from homeassistant.helpers.entity import EntityDescription
-    from homeassistant.helpers.typing import UndefinedType
+    from homeassistant.helpers.typing import Undefined
 
 
 class MeshtasticDeviceClass(StrEnum):
@@ -207,12 +207,12 @@ class GatewayDirectMessageEntity(MeshtasticEntity):
         return f"{self._gateway_suggested_id} DM"
 
     @property
-    def name(self) -> str | UndefinedType | None:
+    def name(self) -> str | Undefined | None:
         return super().name
 
     def _name_internal(
         self, device_class_name: str | None, platform_translations: dict[str, str]
-    ) -> str | UndefinedType | None:
+    ) -> str | Undefined | None:
         return super()._name_internal(device_class_name, platform_translations)
 
 
@@ -234,12 +234,12 @@ class MeshtasticCoordinatorEntity(CoordinatorEntity[MeshtasticDataUpdateCoordina
         pass
 
     @property
-    def name(self) -> str | UndefinedType | None:
+    def name(self) -> str | Undefined | None:
         return super().name
 
     def _name_internal(
         self, device_class_name: str | None, platform_translations: dict[str, str]
-    ) -> str | UndefinedType | None:
+    ) -> str | Undefined | None:
         return super()._name_internal(device_class_name, platform_translations)
 
 
