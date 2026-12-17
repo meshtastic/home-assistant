@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 from homeassistant.helpers import entity_registry as er
 
+from custom_components.meshtastic import notify
 from custom_components.meshtastic.api import (
     ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID,
     ATTR_EVENT_MESHTASTIC_API_DATA,
@@ -21,6 +22,7 @@ from custom_components.meshtastic.const import CONF_OPTION_NOTIFY_PLATFORM, CONF
 from .conftest import FakeClient, make_entry, make_node
 
 if TYPE_CHECKING:
+    import pytest
     from homeassistant.core import HomeAssistant
     from pytest_homeassistant.common import MockConfigEntry
 
@@ -216,3 +218,20 @@ async def test_a_rename_while_unloaded_shows_the_new_name(hass: HomeAssistant, f
 
     assert _friendly(hass, THEIRS) == "Node moved on"
     assert _friendly(hass, OURS) == f"Node {NAME}"
+
+
+async def test_an_update_without_a_rename_names_nothing(
+    hass: HomeAssistant, fake_client: FakeClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_client.nodes[OURS] = make_node(OURS, NAME)
+    entry = _entry()
+    entry.add_to_hass(hass)
+    await _setup(hass, entry)
+    passes = []
+    monkeypatch.setattr(notify, "_async_name_node_entities", lambda *args: passes.append(args))
+
+    await _rename(hass, entry, OURS, NAME)
+    assert not passes
+
+    await _rename(hass, entry, OURS, "andis test")
+    assert len(passes) == 1

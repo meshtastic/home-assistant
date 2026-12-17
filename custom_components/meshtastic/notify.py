@@ -54,8 +54,6 @@ if TYPE_CHECKING:
 
 PARALLEL_UPDATES = 1
 
-# what the integration appends to a node name that more than one node carries
-
 
 def _create_node_entity_filter_factory(config_entry: MeshtasticConfigEntry) -> Callable[[int], bool]:
     create_nodes = config_entry.options.get(CONF_OPTION_NOTIFY_PLATFORM, {}).get(
@@ -111,11 +109,10 @@ async def async_setup_entry(
             async_add_entities([entity])
         else:
             existing_entity = cast("MeshtasticNodeNotify", platform.domain_entities[registered_entity_id])
-            renamed = {}
             if existing_entity.base_name != entity.base_name:
-                renamed[node_id] = existing_entity.base_name
+                previous = existing_entity.base_name
                 existing_entity.update_from(entity)
-            _async_name_node_entities(entity_registry, platform, [], renamed)
+                _async_name_node_entities(entity_registry, platform, [], {node_id: previous})
 
     config_entry.async_on_unload(hass.bus.async_listen(EVENT_MESHTASTIC_API_NODE_UPDATED, _api_node_updated))
 
