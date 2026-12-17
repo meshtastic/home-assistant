@@ -27,6 +27,7 @@ from homeassistant.const import (
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_platform
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceConnectionCollisionError
 from homeassistant.helpers.entity_component import EntityComponent
@@ -81,6 +82,7 @@ from .helpers import fetch_meshtastic_hardware_names
 from .logbook import async_setup_message_logger
 from .meshtastic_tcp import async_setup_tcp_proxy, async_unload_tcp_proxy
 from .renumber import (
+    RenumberOutcome,
     async_load_notify_node_keys,
     async_remove_notify_node_keys,
     async_save_notify_node_keys,
@@ -188,12 +190,13 @@ async def _async_setup_connected_entry(
     coordinator: MeshtasticDataUpdateCoordinator,
 ) -> None:
     gateway_node = await client.async_get_own_node()
-    keep_device_nums = await _async_follow_renumbered_nodes(hass, entry, client, gateway_node)
+    outcome = await _async_follow_renumbered_nodes(hass, entry, client, gateway_node)
     entry.runtime_data = MeshtasticData(
         client=client,
         integration=async_get_loaded_integration(hass, entry.domain),
         coordinator=coordinator,
         gateway_node=gateway_node,
+        refused_renumbers=outcome.refused,
     )
 
     entry.async_on_unload(client.add_connection_state_listener(coordinator.async_connection_state_changed))
@@ -206,7 +209,7 @@ async def _async_setup_connected_entry(
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
 
-    await _setup_meshtastic_devices(hass, entry, client, keep_device_nums)
+    await _setup_meshtastic_devices(hass, entry, client, outcome.keep_device_nums, outcome.gateway_held)
     # the devices exist first, so the platform's entities attach to them
     await hass.data[DATA_COMPONENT].async_setup_entry(entry)
 
@@ -230,32 +233,60 @@ async def _async_setup_connected_entry(
         await async_setup_meshtastic_chat(hass, entry)
 
 
-async def _async_follow_renumbered_nodes(  # noqa: PLR0912
+def _notify_entities_by_num(
+    hass: HomeAssistant, entry: MeshtasticConfigEntry
+) -> tuple[dict[int, er.RegistryEntry], set[int]]:
+    """
+    Return the global notify entities by node number, and the numbers this entry may move.
+
+    A notify entity belongs to the entry that created it. Another entry may only move it when
+    that entry is gone, or when the creating entry recorded the same public key for the number
+    (the shared-peer case, checked at rewrite time): two gateways can hold different peers at
+    the same number, and one gateway's evidence must not retarget the other's entity.
+    """
+    entity_registry = er.async_get(hass)
+    by_num = {
+        num: e
+        for e in entity_registry.entities.values()
+        if e.platform == DOMAIN and (num := notify_node_num(e.unique_id)) is not None
+    }
+    owned = {
+        num
+        for num, e in by_num.items()
+        if e.config_entry_id in (None, entry.entry_id) or hass.config_entries.async_get_entry(e.config_entry_id) is None
+    }
+    return by_num, owned
+
+
+async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
     hass: HomeAssistant,
     entry: MeshtasticConfigEntry,
     client: MeshtasticApiClient,
     gateway_node: Mapping[str, Any],
-) -> set[int]:
-    """Move devices and entities to renumbered node numbers; return numbers whose device must be kept as is."""
+) -> RenumberOutcome:
+    """Move devices and entities to renumbered node numbers; report what was followed and refused."""
     nodes = await client.async_get_all_nodes()
     entity_registry = er.async_get(hass)
     device_registry = dr.async_get(hass)
     entries = er.async_entries_for_config_entry(entity_registry, entry.entry_id)
     filter_nodes = entry.options.get(CONF_OPTION_FILTER_NODES, [])
+    selected_nums = {el["id"] for el in filter_nodes}
 
     # notify entities are global and default to every node, selected or not, so their nodes are
     # followed too: by the key kept for them, or, for entities from before keys were kept, by the
-    # old node DB entry the radio may still hold
+    # old node DB entry the radio may still hold. Only this entry's own notify entities start a
+    # follow here; another gateway's entity is moved only on shared-key evidence, below
     stored_notify_keys = await async_load_notify_node_keys(hass, entry.entry_id)
-    notify_nums = {
-        num
-        for e in entity_registry.entities.values()
-        if e.platform == DOMAIN and (num := notify_node_num(e.unique_id)) is not None
-    }
+    notify_by_num, owned_notify_nums = _notify_entities_by_num(hass, entry)
     known_keys: dict[int, str | None] = {el["id"]: el.get("public_key") for el in filter_nodes}
     for num, key in stored_notify_keys.items():
-        known_keys.setdefault(num, key)
-    for num in notify_nums:
+        # a node selected without a stored filter key still has its saved notify key; a saved
+        # key for another gateway's notify entity is not this entry's evidence, though
+        if known_keys.get(num) is None and (
+            num in selected_nums or num in owned_notify_nums or num not in notify_by_num
+        ):
+            known_keys[num] = key
+    for num in owned_notify_nums:
         known_keys.setdefault(num, None)
 
     renumbered = find_renumbered_nodes(known_keys, nodes)
@@ -278,6 +309,7 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912
     # nothing else moves either: entities and the stored filter id stay on the old number with
     # its device, instead of pointing at the new one while the old device is left behind
     followed: dict[int, int] = {}
+    refused: dict[int, int] = {}
     keep_device_nums: set[int] = set()
     for old_num, new_num in renumbered.items():
         device = device_registry.async_get_device_by_identifier((DOMAIN, str(old_num)), entry.entry_id)
@@ -288,6 +320,7 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912
             # neither device is merged or removed: device setup would otherwise drop the new
             # number's device as unselected, since the filter still holds the old number
             keep_device_nums.update({old_num, new_num})
+            refused[old_num] = new_num
             continue
         if device is not None:
             device_registry.async_update_device(device.id, new_identifiers={(DOMAIN, str(new_num))})
@@ -296,12 +329,35 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912
 
     if followed:
         node_unique_ids = {f"meshtastic_node_{old}": f"meshtastic_node_{new}" for old, new in followed.items()}
+
+        # another gateway's notify entity moves only when its own entry recorded the same key
+        # for the old number: that is the shared peer, not a different peer at the same number
+        owner_keys: dict[str, dict[int, str]] = {}
+
+        async def notify_move_authorized(old_num: int, new_num: int) -> bool:
+            if old_num in owned_notify_nums:
+                return True
+            owner_id = notify_by_num[old_num].config_entry_id
+            if owner_id is None:
+                return True
+            if owner_id not in owner_keys:
+                owner_keys[owner_id] = await async_load_notify_node_keys(hass, owner_id)
+            evidence_key = (
+                known_keys.get(old_num) or node_public_key(nodes.get(old_num)) or node_public_key(nodes.get(new_num))
+            )
+            return evidence_key is not None and owner_keys[owner_id].get(old_num) == evidence_key
+
         candidates = {
             e.entity_id: e
             for e in list(entries)
             + [e for e in entity_registry.entities.values() if e.platform == DOMAIN and e.unique_id in node_unique_ids]
         }
         for registry_entry in candidates.values():
+            notify_num = notify_node_num(registry_entry.unique_id)
+            if notify_num is None or registry_entry.unique_id not in node_unique_ids:
+                notify_num = None
+            if notify_num is not None and not await notify_move_authorized(notify_num, followed[notify_num]):
+                continue
             new_unique_id = node_unique_ids.get(registry_entry.unique_id) or rewrite_unique_id(
                 registry_entry.unique_id, followed
             )
@@ -310,6 +366,10 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912
             ):
                 continue
             entity_registry.async_update_entity(registry_entry.entity_id, new_unique_id=new_unique_id)
+            if notify_num is not None:
+                # the entity may be live under another gateway; retarget it now instead of
+                # leaving it sending to the old number until that entry reloads
+                _retarget_live_notify_entity(hass, registry_entry.entity_id, followed[notify_num])
 
     # keep each selected node's key so a later renumber is followed even after the radio forgets the old entry
     new_filter_nodes = []
@@ -333,7 +393,21 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912
     await _async_keep_notify_node_keys(
         hass, entry, nodes, stored_notify_keys, followed, {el["id"] for el in new_filter_nodes}
     )
-    return keep_device_nums
+    return RenumberOutcome(
+        followed=followed,
+        refused=refused,
+        keep_device_nums=keep_device_nums,
+        gateway_held=old_gateway_num is not None and old_gateway_num in refused,
+    )
+
+
+def _retarget_live_notify_entity(hass: HomeAssistant, entity_id: str, new_num: int) -> None:
+    for platform in entity_platform.async_get_platforms(hass, DOMAIN):
+        if platform.domain != "notify":
+            continue
+        entity = platform.domain_entities.get(entity_id)
+        if entity is not None and hasattr(entity, "retarget_node"):
+            entity.retarget_node(new_num)
 
 
 async def _async_keep_notify_node_keys(  # noqa: PLR0912, PLR0913
@@ -345,12 +419,8 @@ async def _async_keep_notify_node_keys(  # noqa: PLR0912, PLR0913
     selected_nums: set[int],
 ) -> None:
     """Keep the public key of every node with a notify entity, so its renumber can be followed."""
-    entity_registry = er.async_get(hass)
-    notify_entity_nums = {
-        num
-        for e in entity_registry.entities.values()
-        if e.platform == DOMAIN and (num := notify_node_num(e.unique_id)) is not None
-    }
+    notify_by_num, notify_entity_nums = _notify_entities_by_num(hass, entry)
+    other_owned_nums = set(notify_by_num) - notify_entity_nums
     notify_mode = entry.options.get(CONF_OPTION_NOTIFY_PLATFORM, {}).get(
         CONF_OPTION_NOTIFY_PLATFORM_NODES, CONF_OPTION_NOTIFY_PLATFORM_NODES_DEFAULT
     )
@@ -375,9 +445,10 @@ async def _async_keep_notify_node_keys(  # noqa: PLR0912, PLR0913
                 keys[num] = selected_key
 
     # a key is only worth keeping while its notify entity exists, or the platform will recreate
-    # that entity from the node DB; anything else is a node the mesh and the registry both forgot
+    # that entity from the node DB; anything else is a node the mesh and the registry both forgot.
+    # Another gateway's notify entity is that gateway's to record, not this entry's
     if notify_mode == ConfigOptionNotifyPlatformNodes.ALL:
-        keep = notify_entity_nums | (set(nodes) - stale_nums)
+        keep = notify_entity_nums | (set(nodes) - stale_nums - other_owned_nums)
     elif notify_mode == ConfigOptionNotifyPlatformNodes.SELECTED:
         keep = notify_entity_nums | selected_nums
     else:
@@ -441,6 +512,7 @@ async def _setup_meshtastic_devices(
     entry: MeshtasticConfigEntry,
     client: MeshtasticApiClient,
     keep_device_nums: set[int] | None = None,
+    gateway_held: bool = False,  # noqa: FBT001, FBT002
 ) -> Mapping[str, Any]:
     gateway_node = await client.async_get_own_node()
     nodes = await client.async_get_all_nodes()
@@ -450,23 +522,33 @@ async def _setup_meshtastic_devices(
     device_hardware_names = await fetch_meshtastic_hardware_names(hass)
     # the gateway always gets its device set up, selected or not: its entities carry only the
     # identifier, so without this the device is nameless and removed and recreated on every setup.
-    # It goes first so selected peers can point at it as their via device.
+    # It goes first so selected peers can point at it as their via device. The exception is a
+    # refused gateway renumber: the device at the gateway's new number belongs to another node,
+    # and registering the gateway there would repurpose that record
     gateway_node_id = cast("int", gateway_node["num"])
-    await _setup_meshtastic_device(
-        client,
-        device_hardware_names,
-        device_registry,
-        entry,
-        gateway_node,
-        nodes.get(gateway_node_id, gateway_node),
-        gateway_node_id,
-    )
+    if not gateway_held:
+        await _setup_meshtastic_device(
+            client,
+            device_hardware_names,
+            device_registry,
+            entry,
+            gateway_node,
+            nodes.get(gateway_node_id, gateway_node),
+            gateway_node_id,
+        )
     for node_id, node in nodes.items():
         if node_id == gateway_node_id or node_id in (keep_device_nums or set()):
             continue
         if node_id in filter_node_nums:
             await _setup_meshtastic_device(
-                client, device_hardware_names, device_registry, entry, gateway_node, node, node_id
+                client,
+                device_hardware_names,
+                device_registry,
+                entry,
+                gateway_node,
+                node,
+                node_id,
+                gateway_device_held=gateway_held,
             )
 
         else:
@@ -490,6 +572,8 @@ async def _setup_meshtastic_device(  # noqa: PLR0913
     gateway_node: Mapping[str, Any],
     node: Mapping[str, Any],
     node_id: int,
+    *,
+    gateway_device_held: bool = False,
 ) -> None:
     """Register a selected node, using stable identifiers when user metadata is incomplete."""
     gateway_node_id = cast("int", gateway_node["num"])
@@ -504,7 +588,12 @@ async def _setup_meshtastic_device(  # noqa: PLR0913
     # None clears the via device (the gateway has none); UNDEFINED keeps it while the gateway device is unregistered
     via_device_id = None
     if gateway_node_id != node_id:
-        gateway_device = device_registry.async_get_device_by_identifier((DOMAIN, str(gateway_node_id)), entry.entry_id)
+        # a held gateway number's device is another node's record, never the peers' via device
+        gateway_device = (
+            None
+            if gateway_device_held
+            else device_registry.async_get_device_by_identifier((DOMAIN, str(gateway_node_id)), entry.entry_id)
+        )
         via_device_id = gateway_device.id if gateway_device is not None else UNDEFINED
 
     if existing_device:

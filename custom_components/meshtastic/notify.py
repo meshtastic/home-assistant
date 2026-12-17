@@ -104,6 +104,7 @@ async def async_setup_entry(
     await _add_channel_entities(hass, config_entry, platform, entity_registry, async_add_entities)
 
     should_create_node = _create_node_entity_filter_factory(config_entry)
+    refused_renumbers = config_entry.runtime_data.refused_renumbers if config_entry.runtime_data else {}
 
     @callback
     def _api_node_updated(event: Event) -> None:
@@ -121,12 +122,15 @@ async def async_setup_entry(
             return
 
         # a stale pre-renumber DB entry must not recreate the old entity once the canonical
-        # number has one; it targets a number the node no longer answers on
+        # number has one; it targets a number the node no longer answers on. A refused renumber
+        # is the exception: the move never happened, so the old selected target stays the live one
         key = node_public_key(node_info)
         canonical = canonical_node_num(key)
+        refused = refused_renumbers.get(node_id)
         if (
             canonical is not None
             and canonical != node_id
+            and not (refused == canonical and should_create_node(node_id) and not should_create_node(canonical))
             and (
                 entity_registry.async_get_entity_id(
                     platform.domain, platform.platform_name, f"meshtastic_node_{canonical}"
@@ -135,7 +139,11 @@ async def async_setup_entry(
         ):
             return
 
-        if key and notify_node_keys.get(node_id) != key:
+        if (
+            key
+            and notify_node_keys.get(node_id) != key
+            and not _notify_owned_by_other(hass, config_entry, entity_registry, node_id)
+        ):
             config_entry.async_create_background_task(
                 hass, record_notify_node_keys({node_id: key}), name="meshtastic notify node key"
             )
@@ -155,6 +163,21 @@ async def async_setup_entry(
     config_entry.async_on_unload(hass.bus.async_listen(EVENT_MESHTASTIC_API_NODE_UPDATED, _api_node_updated))
 
 
+def _notify_owned_by_other(
+    hass: HomeAssistant, config_entry: MeshtasticConfigEntry, entity_registry: EntityRegistry, node_id: int
+) -> bool:
+    """
+    Whether the global notify entity for a number belongs to another, still-existing entry.
+
+    Its key is that entry's to record: two gateways can hold different peers at one number.
+    """
+    entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{node_id}")
+    if entity_id is None or (registry_entry := entity_registry.async_get(entity_id)) is None:
+        return False
+    owner_id = registry_entry.config_entry_id
+    return owner_id not in (None, config_entry.entry_id) and hass.config_entries.async_get_entry(owner_id) is not None
+
+
 @callback
 async def _add_node_entities(  # noqa: PLR0913
     hass: HomeAssistant,
@@ -167,14 +190,24 @@ async def _add_node_entities(  # noqa: PLR0913
     """Add selected node notification entities using node numbers for missing names."""
     should_create_node = _create_node_entity_filter_factory(config_entry)
     nodes = await config_entry.runtime_data.client.async_get_all_nodes()
+    refused_renumbers = config_entry.runtime_data.refused_renumbers
     # a stale pre-renumber DB entry next to its canonical twin gets no entity of its own:
-    # the renumber follow already moved the old entity onto the canonical number
-    stale_nums = stale_renumbered_nums(nodes)
+    # the renumber follow already moved the old entity onto the canonical number. When the
+    # move was refused and only the old number is selected, the old target is the live one:
+    # excluding it as stale would activate neither number, on every reload
+    stale_nums = {
+        num
+        for num in stale_renumbered_nums(nodes)
+        if not (num in refused_renumbers and should_create_node(num) and not should_create_node(refused_renumbers[num]))
+    }
     await record_notify_node_keys(
         {
             node_id: key
             for node_id, node_info in nodes.items()
-            if node_id not in stale_nums and should_create_node(node_id) and (key := node_public_key(node_info))
+            if node_id not in stale_nums
+            and should_create_node(node_id)
+            and not _notify_owned_by_other(hass, config_entry, entity_registry, node_id)
+            and (key := node_public_key(node_info))
         }
     )
     entities = [
@@ -182,8 +215,6 @@ async def _add_node_entities(  # noqa: PLR0913
         for node_id, node_info in nodes.items()
         if node_id not in stale_nums and should_create_node(node_id)
     ]
-    platform = entity_platform.async_get_current_platform()
-    entity_registry = er.async_get(hass)
     new_entities = []
     for e in entities:
         registered_entity_id = entity_registry.async_get_entity_id(
@@ -350,6 +381,16 @@ class MeshtasticNodeNotify(NotifyEntity):
             return
 
         self._attr_name = entity._attr_name
+
+    def retarget_node(self, node_id: int) -> None:
+        """Follow a renumber in place: the registry entry already moved to the new number."""
+        if node_id == self._node_id:
+            return
+        self._node_id = node_id
+        self._attr_unique_id = f"meshtastic_node_{node_id}"
+        self._attr_extra_state_attributes = {"node_id": node_id, "user_id": f"!{node_id:08x}"}
+        if self.hass is not None:
+            self.async_write_ha_state()
 
     @property
     def suggested_object_id(self) -> str | None:
