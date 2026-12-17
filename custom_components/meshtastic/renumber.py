@@ -133,6 +133,21 @@ async def async_load_notify_node_keys(hass: HomeAssistant, entry_id: str) -> dic
     return keys
 
 
+async def async_owner_notify_node_keys(hass: HomeAssistant, owner_id: str) -> dict[int, str]:
+    """
+    Return the keys a notify entity's owning entry recorded, pending ones included.
+
+    A loaded owner's keys live in its runtime data and can be ahead of the persisted store
+    by one batched save; reading only the store would miss a peer it just discovered and
+    refuse a shared move that its own records authorize. An unloaded owner has only the store.
+    """
+    owner = hass.config_entries.async_get_entry(owner_id)
+    live_keys = getattr(getattr(owner, "runtime_data", None), "notify_node_keys", None)
+    if live_keys:
+        return dict(live_keys)
+    return await async_load_notify_node_keys(hass, owner_id)
+
+
 async def async_save_notify_node_keys(
     hass: HomeAssistant,
     entry_id: str,

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 from homeassistant.components.notify import NotifyEntity, NotifyEntityFeature
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers import entity_registry as er
 
@@ -42,6 +43,7 @@ from .const import (
 )
 from .renumber import (
     async_load_notify_node_keys,
+    async_owner_notify_node_keys,
     async_save_notify_node_keys,
     canonical_node_num,
     delay_save_notify_node_keys,
@@ -96,6 +98,10 @@ async def async_setup_entry(  # noqa: C901, PLR0915
     # store per node; unloading flushes what is still pending, and Home Assistant's final write
     # covers a stop inside the delay
     notify_node_keys = await async_load_notify_node_keys(hass, config_entry.entry_id)
+    if config_entry.runtime_data is not None:
+        # the same dict, so another gateway authorizing a shared move sees keys still
+        # pending their batched save, not only what has reached the store
+        config_entry.runtime_data.notify_node_keys = notify_node_keys
     notify_node_key_store_instance = notify_node_key_store(hass, config_entry.entry_id)
     notify_node_keys_dirty = False
 
@@ -141,11 +147,30 @@ async def async_setup_entry(  # noqa: C901, PLR0915
                 _async_name_node_entities(entity_registry, platform, [], {node_id: previous})
 
     @callback
-    def _move_notify_entity(old_num: int, node_id: int, long_name: str) -> bool:
+    def _move_notify_entity(
+        old_num: int,
+        node_id: int,
+        long_name: str,
+        *,
+        expected_entity_id: str | None = None,
+        expected_owner_id: str | None = None,
+    ) -> bool:
         """Move the notify entity at a renumbered peer's old number onto its new one, in place."""
         entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{old_num}")
         if entity_id is None or entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{node_id}"):
             return False
+        if expected_entity_id is not None:
+            # a deferred move was authorized for one exact registry record: if that record
+            # is gone and a different peer's entity now occupies the old number, the
+            # authorization must not rewrite its successor
+            registry_entry = entity_registry.async_get(entity_id)
+            if (
+                entity_id != expected_entity_id
+                or registry_entry is None
+                or registry_entry.unique_id != f"meshtastic_node_{old_num}"
+                or registry_entry.config_entry_id != expected_owner_id
+            ):
+                return False
         entity_registry.async_update_entity(entity_id, new_unique_id=f"meshtastic_node_{node_id}")
         # the kept key follows the move, so the next setup does not try to move it again
         if key := notify_node_keys.pop(old_num, None):
@@ -161,21 +186,25 @@ async def async_setup_entry(  # noqa: C901, PLR0915
             )
         return True
 
-    async def _async_move_shared_notify_entity(old_num: int, node_id: int, long_name: str, key: str) -> None:
+    async def _async_move_shared_notify_entity(  # noqa: PLR0913
+        old_num: int, node_id: int, long_name: str, key: str, entity_id: str, owner_id: str | None
+    ) -> None:
         # another gateway's entity moves only when its own entry recorded the same key for the
-        # old number: that is the shared peer, not a different peer at the same number
-        entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{old_num}")
-        registry_entry = entity_registry.async_get(entity_id) if entity_id else None
-        owner_id = registry_entry.config_entry_id if registry_entry else None
-        owner_keys = await async_load_notify_node_keys(hass, owner_id) if owner_id else {}
-        if owner_keys.get(old_num) == key and _move_notify_entity(old_num, node_id, long_name):
+        # old number: that is the shared peer, not a different peer at the same number. The
+        # record and owner were captured when the update arrived; the write below revalidates
+        # that exact record, so an overlapping change cannot redirect it onto a successor.
+        # The loaded owner's pending keys count, not only its persisted store
+        owner_keys = await async_owner_notify_node_keys(hass, owner_id) if owner_id else {}
+        if owner_keys.get(old_num) == key and _move_notify_entity(
+            old_num, node_id, long_name, expected_entity_id=entity_id, expected_owner_id=owner_id
+        ):
             if should_create_node(node_id):
                 _add_or_update_node_entity(node_id, long_name)
         elif should_create_node(node_id):
             _add_or_update_node_entity(node_id, long_name)
 
     @callback
-    def _api_node_updated(event: Event) -> None:
+    def _api_node_updated(event: Event) -> None:  # noqa: PLR0912
         event_data = cast("dict[str, Any]", deepcopy(event.data))
         config_entry_id = event_data.pop(ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID, None)
         if config_entry_id != config_entry.entry_id:
@@ -191,17 +220,42 @@ async def async_setup_entry(  # noqa: C901, PLR0915
         # a peer that renumbered while HA is running arrives at its new number with the key kept
         # for the old one: move that entity instead of adding a second at the new number, which
         # would orphan the old entity and block the move at the next setup. A refused renumber
-        # never moved, so its old target stays where it is
-        if key and not entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{node_id}"):
+        # never moved, so its old target stays where it is. The destination must be the key's
+        # canonical number, as at setup: a retained alias record carrying the same key must not
+        # retarget the automation back, and neither may a number this entry would not create a
+        # notify entity for at either end. A destination that already has a device is the
+        # collision setup would refuse, so the live path refuses it too and records the refusal
+        if (
+            key
+            and canonical_node_num(key) == node_id
+            and not entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{node_id}")
+        ):
             for old_num, stored_key in list(notify_node_keys.items()):
                 if stored_key != key or old_num == node_id or refused_renumbers.get(old_num) == node_id:
                     continue
-                if not entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{old_num}"):
+                if not (should_create_node(node_id) or should_create_node(old_num)):
+                    continue
+                old_entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{old_num}")
+                if not old_entity_id:
+                    continue
+                if (
+                    dr.async_get(hass).async_get_device_by_identifier((DOMAIN, str(node_id)), config_entry.entry_id)
+                    is not None
+                ):
+                    cast("dict[int, int]", refused_renumbers)[old_num] = node_id
                     continue
                 if _notify_owned_by_other(hass, config_entry, entity_registry, old_num):
+                    registry_entry = entity_registry.async_get(old_entity_id)
                     config_entry.async_create_background_task(
                         hass,
-                        _async_move_shared_notify_entity(old_num, node_id, long_name, key),
+                        _async_move_shared_notify_entity(
+                            old_num,
+                            node_id,
+                            long_name,
+                            key,
+                            old_entity_id,
+                            registry_entry.config_entry_id if registry_entry else None,
+                        ),
                         name="meshtastic notify renumber move",
                     )
                     return
@@ -222,6 +276,12 @@ async def async_setup_entry(  # noqa: C901, PLR0915
             canonical is not None
             and canonical != node_id
             and not (refused == canonical and should_create_node(node_id) and not should_create_node(canonical))
+            # an old entity still registered next to the canonical one was never adopted by
+            # the rewrite (its destination was occupied): suppressing it would strand the
+            # automation on an entity nothing instantiates
+            and not entity_registry.async_get_entity_id(
+                platform.domain, platform.platform_name, f"meshtastic_node_{node_id}"
+            )
             and (
                 entity_registry.async_get_entity_id(
                     platform.domain, platform.platform_name, f"meshtastic_node_{canonical}"
@@ -322,14 +382,29 @@ async def _add_node_entities(  # noqa: PLR0913
     should_create_node = _create_node_entity_filter_factory(config_entry)
     nodes = await config_entry.runtime_data.client.async_get_all_nodes()
     refused_renumbers = config_entry.runtime_data.refused_renumbers
+
     # a stale pre-renumber DB entry next to its canonical twin gets no entity of its own:
     # the renumber follow already moved the old entity onto the canonical number. When the
     # move was refused and only the old number is selected, the old target is the live one:
     # excluding it as stale would activate neither number, on every reload
+    def _notify_registered(num: int) -> bool:
+        return (
+            entity_registry.async_get_entity_id(platform.domain, platform.platform_name, f"meshtastic_node_{num}")
+            is not None
+        )
+
     stale_nums = {
         num
         for num in stale_renumbered_nums(nodes)
         if not (num in refused_renumbers and should_create_node(num) and not should_create_node(refused_renumbers[num]))
+        # both numbers registered means the rewrite never adopted the old entity (the
+        # canonical id was already taken): suppressing the old number would leave its
+        # automation with no live target, on every reload
+        and not (
+            _notify_registered(num)
+            and (canonical := canonical_node_num(node_public_key(nodes.get(num)))) is not None
+            and _notify_registered(canonical)
+        )
     }
     record_notify_node_keys(
         {
@@ -346,6 +421,24 @@ async def _add_node_entities(  # noqa: PLR0913
         for node_id, node_info in nodes.items()
         if node_id not in stale_nums and should_create_node(node_id)
     ]
+    # a refused renumber whose old number the radio has forgotten still has its entity and
+    # its automation: instantiate the old target instead of neither, when the new number
+    # is not itself an eligible live target
+    filter_names = {el["id"]: el.get("name") for el in config_entry.options.get(CONF_OPTION_FILTER_NODES, [])}
+    for old_num, new_num in refused_renumbers.items():
+        if old_num in nodes or not should_create_node(old_num):
+            continue
+        if should_create_node(new_num) and new_num in nodes:
+            continue
+        name = filter_names.get(old_num)
+        if not name:
+            old_entity_id = entity_registry.async_get_entity_id(
+                platform.domain, platform.platform_name, f"meshtastic_node_{old_num}"
+            )
+            registry_entry = entity_registry.async_get(old_entity_id) if old_entity_id else None
+            original = registry_entry.original_name if registry_entry else None
+            name = original.removeprefix("Node ") if original else str(old_num)
+        entities.append(MeshtasticNodeNotify(node_id=old_num, entity_name=name))
     new_entities = []
     renamed = {}
     for e in entities:

@@ -84,6 +84,7 @@ from .meshtastic_tcp import async_setup_tcp_proxy, async_unload_tcp_proxy
 from .renumber import (
     RenumberOutcome,
     async_load_notify_node_keys,
+    async_owner_notify_node_keys,
     async_remove_notify_node_keys,
     async_save_notify_node_keys,
     canonical_node_num,
@@ -313,8 +314,13 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
     keep_device_nums: set[int] = set()
     for old_num, new_num in renumbered.items():
         device = device_registry.async_get_device_by_identifier((DOMAIN, str(old_num)), entry.entry_id)
-        if device is not None and (
-            device_registry.async_get_device_by_identifier((DOMAIN, str(new_num)), entry.entry_id) is not None
+        # an occupied destination is refused even when the old device is absent: an unselected
+        # node can hold only a notify entity and its saved key, and following it would rewrite
+        # that entity while device setup removes the destination device as unselected. A
+        # selected node or the gateway with a device already at its new number is the same
+        # node's device, though, and its follow stays coherent
+        if device_registry.async_get_device_by_identifier((DOMAIN, str(new_num)), entry.entry_id) is not None and (
+            device is not None or (old_num not in selected_nums and old_num != old_gateway_num)
         ):
             LOGGER.warning("Node %s renumbered to %s, which already has a device; not merging", old_num, new_num)
             # neither device is merged or removed: device setup would otherwise drop the new
@@ -341,7 +347,9 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
             if owner_id is None:
                 return True
             if owner_id not in owner_keys:
-                owner_keys[owner_id] = await async_load_notify_node_keys(hass, owner_id)
+                # the loaded owner's pending keys count too: a peer it just discovered may
+                # not have reached its persisted store yet
+                owner_keys[owner_id] = await async_owner_notify_node_keys(hass, owner_id)
             evidence_key = (
                 known_keys.get(old_num) or node_public_key(nodes.get(old_num)) or node_public_key(nodes.get(new_num))
             )
