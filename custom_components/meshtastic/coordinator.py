@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import time
 from copy import deepcopy
 from datetime import timedelta
 from functools import wraps
@@ -21,13 +22,14 @@ from .api import (
     EVENT_MESHTASTIC_API_NODE_UPDATED,
     EVENT_MESHTASTIC_API_POSITION,
     EVENT_MESHTASTIC_API_TELEMETRY,
+    EVENT_MESHTASTIC_API_TEXT_MESSAGE,
     EventMeshtasticApiTelemetryType,
     MeshtasticApiClientError,
 )
 from .const import CONF_OPTION_FILTER_NODES, DOMAIN, LOGGER
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, MutableMapping
     from datetime import datetime
 
     from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, _DataT
@@ -113,6 +115,9 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         )
         self._remove_event_listeners.append(hass.bus.async_listen(EVENT_MESHTASTIC_API_TELEMETRY, self._api_telemetry))
         self._remove_event_listeners.append(hass.bus.async_listen(EVENT_MESHTASTIC_API_POSITION, self._api_position))
+        self._remove_event_listeners.append(
+            hass.bus.async_listen(EVENT_MESHTASTIC_API_TEXT_MESSAGE, self._api_text_message)
+        )
 
     async def async_shutdown(self) -> None:
         await super().async_shutdown()
@@ -169,11 +174,57 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             return
         self.async_set_updated_data(data)
 
+    @staticmethod
+    def _touch_last_heard(data: NodeData, node_id: int) -> bool:
+        """
+        Record that the gateway just heard this node; True if that changed anything.
+
+        The radio-side node DB advances lastHeard on every packet, but the
+        coordinator snapshot only refreshes hourly or on node-info/telemetry/
+        position events. Without this, ordinary text leaves the snapshot stale
+        and the device tracker can expire a peer that is actively sending.
+        """
+        now = int(time.time())
+        if (data[node_id].get("lastHeard") or 0) >= now:
+            return False
+        data[node_id]["lastHeard"] = now
+        return True
+
+    @staticmethod
+    def _preserve_last_heard(existing: Mapping[str, Any] | None, incoming: MutableMapping[str, Any]) -> None:
+        """
+        Keep the newest lastHeard when a snapshot replaces node data.
+
+        Live text/telemetry/position receipt is recorded locally (the radio DB
+        does not advance on a packet with rx_time 0), but a later node
+        announcement or full refresh republishes the radio DB's older value.
+        Overwriting with it would expire a peer heard moments ago.
+        """
+        if not existing:
+            return
+        known = existing.get("lastHeard") or 0
+        if known > (incoming.get("lastHeard") or 0):
+            incoming["lastHeard"] = known
+
+    @meshtastic_api_event_callback
+    async def _api_text_message(self, node_id: int, data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
+        # a Store & Forward replay is history, not evidence the sender is in range now
+        if data.get("store_forward"):
+            return
+        sender = data.get("from")
+        if not isinstance(sender, int) or sender not in self.data:
+            return
+        updated = deepcopy(self.data)
+        if self._touch_last_heard(updated, sender):
+            self.async_set_updated_data(updated)
+
     @meshtastic_api_event_callback
     async def _api_node_updated(self, node_id: int, node_data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
-        if self.data[node_id] != node_data:
+        merged = {**self.data[node_id], **node_data}
+        self._preserve_last_heard(self.data[node_id], merged)
+        if self.data[node_id] != merged:
             data = deepcopy(self.data)
-            data[node_id].update(node_data)
+            data[node_id] = merged
             self.async_set_updated_data(data)
 
     @meshtastic_api_event_callback
@@ -203,11 +254,12 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
 
         new_metrics = data
         existing_metrics = self.data[node_id].get(metric_type, None)
-        if existing_metrics == new_metrics:
+        updated = deepcopy(self.data)
+        touched = self._touch_last_heard(updated, node_id)
+        if existing_metrics == new_metrics and not touched:
             self._logger.debug("Received telemetry identical to existing metrics, ignoring event")
             return
 
-        updated = deepcopy(self.data)
         updated[node_id][metric_type] = new_metrics
         self.async_set_updated_data(updated)
 
@@ -220,11 +272,12 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
     ) -> None:
         new_position = data
         existing_position = self.data[node_id].get("position", {})
-        if existing_position == new_position:
+        updated = deepcopy(self.data)
+        touched = self._touch_last_heard(updated, node_id)
+        if existing_position == new_position and not touched:
             self._logger.debug("Received position identical to existing position, ignoring event")
             return
 
-        updated = deepcopy(self.data)
         updated[node_id]["position"] = new_position
         self.async_set_updated_data(updated)
 
@@ -245,6 +298,7 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         if node_id is None or node_id not in self.data:
             return
 
+        self._preserve_last_heard(self.data[node_id], event_data)
         if self.data[node_id] != event_data:
             data = deepcopy(self.data)
             data[node_id] = event_data
@@ -267,11 +321,13 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
 
             filter_nodes = self.config_entry.options.get(CONF_OPTION_FILTER_NODES, [])
             filter_node_nums = [el["id"] for el in filter_nodes]
-            data = {
-                node_num: deepcopy(node_info)
+            data: NodeData = {
+                node_num: dict(deepcopy(node_info))
                 for node_num, node_info in node_infos.items()
                 if node_num in filter_node_nums
             }
+            for node_num, node_info in data.items():
+                self._preserve_last_heard((self.data or {}).get(node_num), node_info)
         except MeshtasticApiClientError as exception:
             raise UpdateFailed(exception) from exception
 
