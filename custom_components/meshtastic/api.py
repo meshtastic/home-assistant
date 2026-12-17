@@ -44,6 +44,7 @@ from .const import (
     LOGGER,
     ConnectionType,
 )
+from .renumber import canonical_node_num, node_public_key
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterable, Mapping, MutableMapping
@@ -61,6 +62,7 @@ _LOGGER = LOGGER.getChild(__name__)
 
 EVENT_MESHTASTIC_API_BASE = f"{DOMAIN}_api"
 EVENT_MESHTASTIC_API_NODE_UPDATED = EVENT_MESHTASTIC_API_BASE + "_node_updated"
+EVENT_MESHTASTIC_API_NODE_DISCOVERED = EVENT_MESHTASTIC_API_BASE + "_node_discovered"
 EVENT_MESHTASTIC_API_TELEMETRY = EVENT_MESHTASTIC_API_BASE + "_telemetry"
 EVENT_MESHTASTIC_API_PACKET = EVENT_MESHTASTIC_API_BASE + "_packet"
 EVENT_MESHTASTIC_API_TEXT_MESSAGE = EVENT_MESHTASTIC_API_BASE + "_text_message"
@@ -79,6 +81,7 @@ ATTR_EVENT_MESHTASTIC_API_NODE = "node"
 ATTR_EVENT_MESHTASTIC_API_DATA = "data"
 ATTR_EVENT_MESHTASTIC_API_TELEMETRY_TYPE = "telemetry_type"
 ATTR_EVENT_MESHTASTIC_API_NODE_INFO = "node_info"
+ATTR_EVENT_MESHTASTIC_API_IS_NEW = "is_new"
 
 
 def _without_admin_payload(packet: mesh_pb2.MeshPacket) -> mesh_pb2.MeshPacket:
@@ -158,6 +161,12 @@ class MeshtasticApiClient:
         )
         self._packet_processor: asyncio.Task | None = None
         self._background_tasks: set[asyncio.Task] = set()
+        # Nodes this gateway already knows, for the discovered event. Seeded from the
+        # gateway's node DB once connect() finishes the config exchange, so the
+        # initial DB dump (and a reconnect re-dump) never reports known nodes as new.
+        self._seen_node_ids: set[int] = set()
+        self._seen_public_keys: set[str] = set()
+        self._node_discovery_seeded = False
 
         add_listener = self._interface.add_packet_app_listener
         add_listener(packet_type=portnums_pb2.PortNum.NODEINFO_APP, callback=self._on_node_info, as_dict=True)
@@ -192,6 +201,7 @@ class MeshtasticApiClient:
                 raise MeshtasticApiClientCommunicationError from exception
             raise MeshtasticApiClientCommunicationError
 
+        self._seed_seen_nodes()
         self._packet_processor = asyncio.create_task(self._process_meshtastic_packet())
 
         async def send_time() -> None:
@@ -449,13 +459,46 @@ class MeshtasticApiClient:
             ATTR_EVENT_MESHTASTIC_API_DATA: data,
         }
 
+    def _seed_seen_nodes(self) -> None:
+        """Mark every node in the gateway's DB as known; only later arrivals are new."""
+        nodes = self._interface.nodes()
+        self._seen_node_ids.update(nodes)
+        self._seen_public_keys.update(key for node in nodes.values() if (key := node_public_key(node)))
+        self._node_discovery_seeded = True
+
     async def _on_node_info(self, node: MeshNode, info: dict[str, Any]) -> None:
+        # Before seeding, announcements are the gateway's initial DB dump, not
+        # discoveries. Afterwards a node id never seen by this gateway is new,
+        # exactly once: it joins the seen set before either event fires. A known
+        # public key announcing at its canonical number is a firmware 2.8
+        # renumber of a seen node, not a discovery, and the gateway itself is
+        # never new to itself.
+        public_key = node_public_key(info)
+        my_info = self._interface.connected_node_info()
+        renumbered = (
+            public_key is not None
+            and public_key in self._seen_public_keys
+            and canonical_node_num(public_key) == node.id
+        )
+        is_new = (
+            self._node_discovery_seeded
+            and node.id not in self._seen_node_ids
+            and not renumbered
+            and (my_info is None or node.id != my_info.my_node_num)
+        )
+        self._seen_node_ids.add(node.id)
+        if public_key:
+            self._seen_public_keys.add(public_key)
+
         event_data = self._build_event_data(node.id, info)
+        event_data[ATTR_EVENT_MESHTASTIC_API_IS_NEW] = is_new
         position = event_data.get(ATTR_EVENT_MESHTASTIC_API_DATA, {}).get("position", {})
         if position:
             self._modify_position(position)
 
         self._hass.bus.async_fire(EVENT_MESHTASTIC_API_NODE_UPDATED, event_data)
+        if is_new:
+            self._hass.bus.async_fire(EVENT_MESHTASTIC_API_NODE_DISCOVERED, dict(event_data))
 
     async def _on_text_message(self, node: MeshNode, packet: Packet) -> None:
         if packet.to_id == MeshInterface.BROADCAST_NUM:

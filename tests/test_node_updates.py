@@ -17,9 +17,15 @@ from homeassistant.helpers import entity_registry as er
 
 from custom_components.meshtastic import api, helpers
 from custom_components.meshtastic.api import MeshtasticApiClient, MeshtasticApiClientError
-from custom_components.meshtastic.const import DOMAIN
+from custom_components.meshtastic.const import (
+    CONF_CONNECTION_TCP_HOST,
+    CONF_CONNECTION_TCP_PORT,
+    CONF_CONNECTION_TYPE,
+    DOMAIN,
+    ConnectionType,
+)
 
-from .conftest import GATEWAY_NUM, PEER_NUM, FakeClient
+from .conftest import GATEWAY_NUM, PEER_KEY, PEER_NUM, FakeClient, canonical, make_node
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -33,6 +39,10 @@ def bare_client(hass: HomeAssistant | None = None) -> MeshtasticApiClient:
     client._hass = hass
     client._config_entry_id = "entry"
     client._interface = MagicMock()
+    client._seen_node_ids = set()
+    client._seen_public_keys = set()
+    client._node_discovery_seeded = False
+    client._interface.connected_node_info.return_value = None
     return client
 
 
@@ -146,3 +156,98 @@ async def test_text_message_events_carry_the_sender_id_and_hop_count(
     assert data["from_id"] == f"!{PEER_NUM:08x}"
     assert data["hops_away"] == hops_away
     assert events[0].data["message_id"] == 42
+
+
+async def _announce(client: MeshtasticApiClient, num: int) -> None:
+    await client._on_node_info(SimpleNamespace(id=num), {"num": num, "user": {"id": f"!{num:08x}", "longName": "Node"}})
+
+
+async def test_unknown_node_fires_discovered_once(hass: HomeAssistant) -> None:
+    client = bare_client(hass)
+    client._interface.nodes.return_value = {GATEWAY_NUM: {}, PEER_NUM: {}}
+    client._seed_seen_nodes()
+    updated, discovered = [], []
+    hass.bus.async_listen(api.EVENT_MESHTASTIC_API_NODE_UPDATED, updated.append)
+    hass.bus.async_listen(api.EVENT_MESHTASTIC_API_NODE_DISCOVERED, discovered.append)
+
+    await _announce(client, 0x33333333)
+    await _announce(client, 0x33333333)  # repeat announcement must not re-fire
+    await hass.async_block_till_done()
+
+    assert [e.data["is_new"] for e in updated] == [True, False]
+    assert len(discovered) == 1
+    assert discovered[0].data["node"] == 0x33333333
+    assert discovered[0].data["is_new"] is True
+    assert discovered[0].data["data"]["user"]["longName"] == "Node"
+
+
+async def test_seeded_and_initial_dump_nodes_are_not_new(hass: HomeAssistant) -> None:
+    client = bare_client(hass)
+    updated, discovered = [], []
+    hass.bus.async_listen(api.EVENT_MESHTASTIC_API_NODE_UPDATED, updated.append)
+    hass.bus.async_listen(api.EVENT_MESHTASTIC_API_NODE_DISCOVERED, discovered.append)
+
+    # the gateway's initial node DB dump arrives before connect() seeds discovery
+    await _announce(client, PEER_NUM)
+    client._interface.nodes.return_value = {GATEWAY_NUM: {}, PEER_NUM: {}}
+    client._seed_seen_nodes()
+    # reconnect re-dumps the same DB; known nodes stay known
+    await _announce(client, PEER_NUM)
+    await _announce(client, GATEWAY_NUM)
+    await hass.async_block_till_done()
+
+    assert [e.data["is_new"] for e in updated] == [False, False, False]
+    assert discovered == []
+
+
+async def test_renumbered_node_and_gateway_itself_are_not_discovered(hass: HomeAssistant) -> None:
+    client = bare_client(hass)
+    client._interface.nodes.return_value = {PEER_NUM: make_node(PEER_NUM, "Peer", PEER_KEY)}
+    client._interface.connected_node_info.return_value = SimpleNamespace(my_node_num=GATEWAY_NUM)
+    client._seed_seen_nodes()
+    discovered = []
+    hass.bus.async_listen(api.EVENT_MESHTASTIC_API_NODE_DISCOVERED, discovered.append)
+
+    # firmware 2.8: the known peer announces at crc32(public_key), a new number
+    await client._on_node_info(
+        SimpleNamespace(id=canonical(PEER_KEY)), make_node(canonical(PEER_KEY), "Peer", PEER_KEY)
+    )
+    # the gateway re-dumps itself after renumbering; it is never new to itself
+    await _announce(client, GATEWAY_NUM)
+    await hass.async_block_till_done()
+
+    assert discovered == []
+
+
+async def test_connect_seeds_discovery_from_the_node_db(hass: HomeAssistant) -> None:
+    client = MeshtasticApiClient(
+        {
+            CONF_CONNECTION_TYPE: ConnectionType.TCP.value,
+            CONF_CONNECTION_TCP_HOST: "192.0.2.10",
+            CONF_CONNECTION_TCP_PORT: 4403,
+        },
+        hass,
+        "entry",
+    )
+    client._interface = MagicMock()
+    client._interface.start = AsyncMock()
+    client._interface.connected_node_ready = AsyncMock(return_value=True)
+    client._interface.nodes.return_value = {GATEWAY_NUM: {}, PEER_NUM: {}}
+    client._interface.connected_node_info.return_value = SimpleNamespace(my_node_num=GATEWAY_NUM)
+
+    async def noop() -> None:
+        return None
+
+    client._process_meshtastic_packet = noop
+    discovered = []
+    hass.bus.async_listen(api.EVENT_MESHTASTIC_API_NODE_DISCOVERED, discovered.append)
+    try:
+        await client.connect()
+        await _announce(client, PEER_NUM)  # in the DB at connect: known
+        await _announce(client, 0x33333333)  # first seen after connect: discovered
+        await hass.async_block_till_done()
+    finally:
+        for task in client._background_tasks:
+            task.cancel()
+
+    assert [e.data["node"] for e in discovered] == [0x33333333]
