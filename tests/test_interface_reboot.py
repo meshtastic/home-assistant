@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 
 import pytest
 
@@ -20,7 +20,9 @@ class FakeRadio(ClientApiConnection):
     def __init__(self) -> None:
         super().__init__()
         self.connects = 0
+        self.config_requests = 0
         self.ignore_config_requests = 0
+        self.incomplete_config_requests = 0
         self.fail_next_disconnect = False
         self.stall_next_disconnect = False
         self.disconnect_started = asyncio.Event()
@@ -59,6 +61,18 @@ class FakeRadio(ClientApiConnection):
         elif to_radio.HasField("want_config_id"):
             self._from_radio.put_nowait(mesh_pb2.FromRadio(config_complete_id=to_radio.want_config_id))
         return True
+
+    async def request_config(
+        self,
+        minimal: bool = False,  # noqa: FBT001, FBT002
+        on_packet: Callable[[mesh_pb2.FromRadio], Awaitable[None]] | None = None,
+    ) -> bool:
+        self.config_requests += 1
+        if self.incomplete_config_requests:
+            # the stream ended cleanly before a matching config_complete_id arrived
+            self.incomplete_config_requests -= 1
+            return False
+        return await super().request_config(minimal=minimal, on_packet=on_packet)
 
     def receive(self, packet: mesh_pb2.FromRadio) -> None:
         self._from_radio.put_nowait(packet)
@@ -279,3 +293,73 @@ async def test_a_reboot_during_stop_does_not_start_a_replacement_restart() -> No
     finally:
         interface._cancel_task = type(interface)._cancel_task.__get__(interface)  # type: ignore[method-assign]
         await interface.stop()
+
+
+async def test_an_incomplete_config_exchange_does_not_signal_readiness() -> None:
+    radio = FakeRadio()
+    radio.incomplete_config_requests = 1
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    await radio.connect()
+    try:
+        await interface._start_config()
+
+        # the rebuilt node database is partial, so nothing may treat it as ready to publish
+        assert not interface._connected_node_ready.is_set()
+
+        await interface._start_config()
+
+        assert interface._connected_node_ready.is_set()
+        assert radio.config_requests == 2
+    finally:
+        await radio.disconnect()
+
+
+async def test_an_incomplete_config_exchange_after_a_reboot_is_retried_not_published(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(interface_module, "_REBOOT_RESTART_RETRY_S", 0.01)
+    monkeypatch.setattr(interface_module, "_REBOOT_CONFIG_TIMEOUT_S", 0.05)
+    radio = FakeRadio()
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    states: list[ConnectionState] = []
+    interface.add_connection_state_listener(states.append)
+    await interface.start()
+    try:
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        radio.incomplete_config_requests = 1
+        radio.receive(mesh_pb2.FromRadio(rebooted=True))
+
+        for _ in range(300):
+            if radio.connects >= 3 and states and states[-1] == ConnectionState.CONNECTED:
+                break
+            await asyncio.sleep(0.01)
+
+        # the first restart attempt's exchange never completed, so it was retried instead of
+        # publishing CONNECTED over the partial rebuild; only the completed attempt reports it
+        assert radio.connects == 3
+        assert interface.is_running
+        assert await interface.connected_node_ready()
+        assert ConnectionState.FAILED in states
+        assert states.count(ConnectionState.CONNECTED) == 1
+        assert states[-1] == ConnectionState.CONNECTED
+    finally:
+        await interface.stop()
+
+
+async def test_reconnect_retries_an_incomplete_config_exchange_before_reporting_connected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    radio.incomplete_config_requests = 1
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    interface._is_running.set()  # as start() does, without the packet loop, which is busy during a reconnect
+    states: list[ConnectionState] = []
+    interface.add_connection_state_listener(states.append)
+
+    await asyncio.wait_for(interface._reconnect_while_running(), timeout=5)
+
+    assert radio.config_requests == 2
+    assert radio.connects == 2
+    assert interface._connected_node_ready.is_set()
+    assert states == [ConnectionState.RECONNECTING, ConnectionState.CONNECTED]
