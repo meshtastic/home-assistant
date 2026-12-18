@@ -138,6 +138,28 @@ async def test_short_drop_within_grace_keeps_entities_available(
     assert not [r for r in caplog.records if r.levelno >= logging.INFO and "gateway" in r.getMessage().lower()]
 
 
+async def test_short_drop_still_refreshes_the_rebuilt_node_database(
+    hass: HomeAssistant,
+    coordinator: tuple[MeshtasticDataUpdateCoordinator, FakeClient],
+) -> None:
+    # a serial radio that reboots and answers again inside the grace period: the restart clears and
+    # rebuilds the node DB, so keeping the pre-reboot coordinator data would strand renamed or
+    # removed nodes (and drop events for new ones) until the hourly poll
+    coordinator, client = coordinator
+    coordinator.async_connection_state_changed(ConnectionState.RECONNECTING)
+    await advance(hass, GATEWAY_LINK_GRACE_PERIOD / 2)
+    client.nodes = {NODE: {"num": NODE, "user": {"longName": "renamed"}}}
+    calls = client.calls
+
+    coordinator.async_connection_state_changed(ConnectionState.CONNECTED)
+    await hass.async_block_till_done()
+    await asyncio.sleep(0)
+
+    assert coordinator.last_update_success
+    assert client.calls > calls
+    assert coordinator.data[NODE]["user"]["longName"] == "renamed"
+
+
 async def test_long_drop_marks_unavailable_and_logs_once(
     hass: HomeAssistant,
     coordinator: tuple[MeshtasticDataUpdateCoordinator, FakeClient],

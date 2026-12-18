@@ -1147,15 +1147,12 @@ class MeshInterface:
 
                     try:
                         # the packet loop is not listening while we reconnect, so apply the bootstrap here
-                        await asyncio.wait_for(
+                        completed = await asyncio.wait_for(
                             self._connection.request_config(
                                 minimal=self.no_nodes, on_packet=self._process_connected_node_packets
                             ),
                             timeout=60,
                         )
-                        if not self._connected_node_ready.is_set():
-                            self._logger.debug("Completed first request config as part of reconnect")
-                            self._connected_node_ready.set()
                     except TimeoutError:
                         self._logger.debug(
                             "Reconnect requesting config did timeout, forcing next reconnect in %.0f seconds",
@@ -1164,12 +1161,24 @@ class MeshInterface:
                         force_reconnect = True
                         await asyncio.sleep(reconnect_delay)
                         continue
-                    else:
-                        force_reconnect = False
-                        self._logger.debug("Reconnect finished")
-                        self._set_connection_state(ConnectionState.CONNECTED)
-                        self._reconnect_done.set()
-                        return
+                    if not completed:
+                        # the stream ended before the exchange completed, so the rebuild is partial:
+                        # neither signal readiness nor report CONNECTED over it, reconnect and ask again
+                        self._logger.debug(
+                            "Reconnect config exchange did not complete, forcing next reconnect in %.0f seconds",
+                            reconnect_delay,
+                        )
+                        force_reconnect = True
+                        await asyncio.sleep(reconnect_delay)
+                        continue
+                    if not self._connected_node_ready.is_set():
+                        self._logger.debug("Completed first request config as part of reconnect")
+                        self._connected_node_ready.set()
+                    force_reconnect = False
+                    self._logger.debug("Reconnect finished")
+                    self._set_connection_state(ConnectionState.CONNECTED)
+                    self._reconnect_done.set()
+                    return
 
             except asyncio.CancelledError:
                 self._logger.debug("Reconnecting cancelled", exc_info=True)
@@ -1181,8 +1190,12 @@ class MeshInterface:
     async def _restart_after_reboot(self) -> None:
         """Bring the interface back after the radio reported a reboot, retrying until it answers or stop() is called."""
         self._set_connection_state(ConnectionState.RECONNECTING)
-        # subscribers of the packet streams outlive the restart, they do not resubscribe
-        await self._stop(close_packet_streams=False)
+        # subscribers of the packet streams outlive the restart, they do not resubscribe; a transport
+        # that vanished with the reboot can refuse the disconnect, which must not end the restart
+        try:
+            await self._stop(close_packet_streams=False)
+        except Exception:
+            self._logger.debug("Stopping the rebooted radio's transport failed", exc_info=True)
         delay = _REBOOT_RESTART_RETRY_S
         while not self._stop_requested:
             try:
@@ -1195,7 +1208,10 @@ class MeshInterface:
                 )
                 self._set_connection_state(ConnectionState.FAILED)
                 # drop a half-started attempt, the next start() opens the transport again
-                await self._stop(close_packet_streams=False)
+                try:
+                    await self._stop(close_packet_streams=False)
+                except Exception:
+                    self._logger.debug("Stopping a half-started restart failed", exc_info=True)
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, _REBOOT_RESTART_RETRY_MAX_S)
             else:
@@ -1211,8 +1227,15 @@ class MeshInterface:
             self._connected_node_queue_status = None
             self._node_database = {}
 
-            await self._connection.request_config(minimal=self.no_nodes)
-            self._connected_node_ready.set()
+            if await self._connection.request_config(minimal=self.no_nodes):
+                self._connected_node_ready.set()
+            else:
+                # the stream ended before the exchange completed, so the node database just cleared
+                # above is only partly rebuilt; signalling readiness would let the coordinator
+                # replace its snapshot with the partial rebuild and strand the omitted nodes.
+                # Callers waiting on readiness time out instead (the reboot restart then retries,
+                # the API client's connect fails the setup), and a reconnect that completes sets it.
+                self._logger.debug("Config exchange did not complete, node not ready")
 
     def _add_background_task(self, coro: Awaitable[None], name: str | None = None) -> asyncio.Task:
         task = asyncio.create_task(cast("Coroutine[Any, Any, None]", coro), name=name)
