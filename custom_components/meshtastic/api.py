@@ -268,6 +268,21 @@ class MeshtasticApiClient:
     def get_node_info(self, node_id: int) -> MeshNode | None:
         return self._interface.find_node(node_id=node_id)
 
+    def _sender_names(self, node_id: int | None) -> tuple[str | None, str | None]:
+        """
+        Return the sender's (short name, long name) from the node DB, for message events.
+
+        Resolved here rather than taken from the listener's node argument, which is a stub with
+        fabricated names for a sender the DB does not know. Unknown or unnamed senders get None,
+        never an invented name.
+        """
+        node_info = self.get_node_info(node_id) if node_id is not None else None
+        if node_info is None:
+            return None, None
+        short_name = node_info.short_name if isinstance(node_info.short_name, str) and node_info.short_name else None
+        long_name = node_info.long_name if isinstance(node_info.long_name, str) and node_info.long_name else None
+        return short_name, long_name
+
     async def async_get_all_nodes(self) -> Mapping[int, Mapping[str, Any]]:
         await self._async_wait_node_ready()
         return {node_id: self._transform_node_info(node_info) for node_id, node_info in self._interface.nodes().items()}
@@ -297,10 +312,14 @@ class MeshtasticApiClient:
             to_node = destination_id
 
         gateway_id = self.get_own_node()["num"]
+        from_short_name, from_long_name = self._sender_names(gateway_id)
         event_data = self._build_event_data(
             gateway_id,
             {
                 "from": gateway_id,
+                "from_id": f"!{gateway_id:08x}",
+                "from_short_name": from_short_name,
+                "from_long_name": from_long_name,
                 "to": {"node": to_node, "channel": to_channel},
                 "gateway": gateway_id,
                 "message": text,
@@ -466,11 +485,14 @@ class MeshtasticApiClient:
             to_node = packet.to_id
 
         assert packet.mesh_packet is not None  # noqa: S101  (dereferenced below)
+        from_short_name, from_long_name = self._sender_names(packet.from_id)
         event_data = self._build_event_data(
             node.id,
             {
                 "from": packet.from_id,
                 "from_id": f"!{packet.from_id:08x}" if packet.from_id is not None else None,
+                "from_short_name": from_short_name,
+                "from_long_name": from_long_name,
                 "to": {"node": to_node, "channel": to_channel},
                 "gateway": self.get_own_node()["num"],
                 "message": packet.app_payload,
