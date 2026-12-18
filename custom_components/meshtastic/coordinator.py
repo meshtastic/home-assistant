@@ -177,19 +177,25 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         self.async_set_updated_data(data)
 
     @staticmethod
-    def _touch_last_heard(data: NodeData, node_id: int) -> bool:
+    def _touch_last_heard(data: NodeData, node_id: int, when: int | None = None) -> bool:
         """
-        Record that the gateway just heard this node; True if that changed anything.
+        Record when the gateway heard this node; True if that changed anything.
 
         The radio-side node DB advances lastHeard on every packet, but the
         coordinator snapshot only refreshes hourly or on node-info/telemetry/
         position events. Without this, ordinary text leaves the snapshot stale
         and the device tracker can expire a peer that is actively sending.
+
+        `when` is the packet's own timestamp where one exists. Firmware 2.8
+        replays stored positions and telemetry after config_complete_id;
+        stamping those with the receipt time would mark long-gone nodes fresh
+        on every restart or reconnect, so replayed data only ever advances
+        lastHeard to when it was originally heard.
         """
-        now = int(time.time())
-        if (data[node_id].get("lastHeard") or 0) >= now:
+        heard_at = when or int(time.time())
+        if (data[node_id].get("lastHeard") or 0) >= heard_at:
             return False
-        data[node_id]["lastHeard"] = now
+        data[node_id]["lastHeard"] = heard_at
         return True
 
     @staticmethod
@@ -235,13 +241,21 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         decoded = data.get("decoded") or {}
         if decoded.get("portnum") in ("STORE_FORWARD_APP", 65):
             return
+        if decoded.get("portnum") in ("POSITION_APP", "TELEMETRY_APP", 3, 67):
+            # the typed handlers judge these by their own timestamps; firmware
+            # replays stored copies after a reconnect, and receipt here would
+            # mark a long-gone node fresh
+            return
         # a busy mesh delivers packets constantly; freshness only needs
-        # minute-level resolution against an hour deadline, and every touch
+        # minute-level resolution against a two-hour deadline, and every touch
         # republishes coordinator data to all entities
         if (self.data[node_id].get("lastHeard") or 0) >= int(time.time()) - 60:
             return
         updated = deepcopy(self.data)
-        if self._touch_last_heard(updated, node_id):
+        # rxTime is when the gateway actually received the packet; a replayed
+        # packet keeps its original time and must not refresh lastHeard
+        rx_time = data.get("rxTime")
+        if self._touch_last_heard(updated, node_id, rx_time if isinstance(rx_time, int) else None):
             self.async_set_updated_data(updated)
 
     @meshtastic_api_event_callback
@@ -281,7 +295,9 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         new_metrics = data
         existing_metrics = self.data[node_id].get(metric_type, None)
         updated = deepcopy(self.data)
-        touched = self._touch_last_heard(updated, node_id)
+        # identical metrics are the stored copy firmware replays after a
+        # reconnect, not evidence the node was heard now
+        touched = existing_metrics != new_metrics and self._touch_last_heard(updated, node_id)
         if existing_metrics == new_metrics and not touched:
             self._logger.debug("Received telemetry identical to existing metrics, ignoring event")
             return
@@ -299,7 +315,14 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         new_position = data
         existing_position = self.data[node_id].get("position", {})
         updated = deepcopy(self.data)
-        touched = self._touch_last_heard(updated, node_id)
+        # judge by the position's own timestamp: a stored position replayed
+        # after a reconnect carries its original time. Without one, only a
+        # changed position counts as heard now; an identical copy is a replay.
+        position_time = data.get("time")
+        if isinstance(position_time, int) and position_time > 0:
+            touched = self._touch_last_heard(updated, node_id, position_time)
+        else:
+            touched = existing_position != new_position and self._touch_last_heard(updated, node_id)
         if existing_position == new_position and not touched:
             self._logger.debug("Received position identical to existing position, ignoring event")
             return

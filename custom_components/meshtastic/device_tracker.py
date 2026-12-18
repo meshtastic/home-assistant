@@ -30,10 +30,11 @@ if TYPE_CHECKING:
 
 PARALLEL_UPDATES = 0
 
-# A node broadcasts its position every 15 minutes by default (and telemetry every 30), so an hour
-# without hearing anything from it means several missed broadcasts: the stored position is history,
-# not where the node is. Reporting it as current keeps a node that is off, or out of range, "home".
-POSITION_STALE_AFTER = timedelta(hours=1)
+# Firmware's default position interval is 60 minutes and its own online window is 2 hours
+# (NUM_ONLINE_SECS), so follow that window: shorter would flap quiet nodes between broadcasts.
+# Past it, the stored position is history, not where the node is; reporting it as current
+# keeps a node that is off, or out of range, "home".
+POSITION_STALE_AFTER = timedelta(hours=2)
 
 
 def _build_device_trackers(
@@ -149,26 +150,30 @@ class MeshtasticDeviceTracker(MeshtasticNodeEntity, TrackerEntity):
             return
         delay = (stale_at - now).total_seconds()
         if delay <= 0:
-            # the deadline has passed; leaving _attr_available set with no timer
-            # armed would report the stale position until the next update
-            self._attr_available = False
+            # the deadline has passed; leaving the position set with no timer
+            # armed would report it as current until the next update
+            self._clear_position()
             return
         # nothing else wakes the tracker up when a node simply goes quiet: coordinator updates only
         # arrive with mesh traffic, and the fallback poll is hourly
         self._cancel_stale_timer = async_call_later(self.hass, delay, self._async_stale_timer_expired)
 
-    @property
-    def available(self) -> bool:
-        # the coordinator-based available only reports gateway health and node presence, so the
-        # position freshness recorded in _attr_available has to be folded in here (as sensor.py does)
-        return super().available and self._attr_available
+    def _clear_position(self) -> None:
+        # a stale position is unknown, not unavailable: the gateway is reachable
+        # and the entity works, it just cannot say where the node is. Clearing
+        # the coordinates makes the tracker report unknown; unavailable stays
+        # for when the gateway itself is unreachable (coordinator health).
+        self._attr_latitude = None
+        self._attr_longitude = None
+        self._attr_location_accuracy = 0
+        self._attr_extra_state_attributes = {}
 
     @callback
     def _async_stale_timer_expired(self, _now: datetime) -> None:
         self._cancel_stale_timer = None
         # the timer was set for the moment the position goes stale, and any newer packet from the
         # node would have rescheduled it through a coordinator update
-        self._attr_available = False
+        self._clear_position()
         self.async_write_ha_state()
 
     def _async_update_attrs(self) -> None:
@@ -181,9 +186,9 @@ class MeshtasticDeviceTracker(MeshtasticNodeEntity, TrackerEntity):
         # available with its expiry timer cancelled
         now = dt_util.utcnow()
         heard_recently = self._is_gateway or (stale_at is not None and now < stale_at)
-        self._attr_available = "position" in node and heard_recently
         self._async_schedule_stale_timer(now)
-        if not self._attr_available:
+        if "position" not in node or not heard_recently:
+            self._clear_position()
             return
 
         position = self.coordinator.data[self.node_id].get("position", {})

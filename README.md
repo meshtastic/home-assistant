@@ -445,10 +445,11 @@ Note: When logbook is not enabled, messages are not recorded.
 
 For nodes selected as part of the configuration, their position is exposed as a device tracker.
 You can see the nodes on home assistant map accordingly and home assistant will report if 
-node is at home or away. If a node has not been heard from for over an hour, its tracker
-becomes unavailable instead of continuing to report its last known position as current.
-After a restart or reload, a tracker whose gateway holds no recent timestamp for the
-node stays unavailable until the node is next heard from.
+node is at home or away. If a node has not been heard from for over two hours (the
+firmware's own online window), its tracker reports unknown instead of continuing to
+report its last known position as current; it is unavailable only while the gateway
+itself is unreachable. After a restart or reload, a tracker whose gateway holds no
+recent timestamp for the node stays unknown until the node is next heard from.
 
 ### Node numbers on firmware 2.8
 
