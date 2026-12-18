@@ -4,6 +4,7 @@
 
 """The TCP proxy advertises itself over zeroconf like a radio (#128)."""
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -60,6 +61,7 @@ def fake_proxy(monkeypatch: pytest.MonkeyPatch) -> tuple[AsyncMock, AsyncMock]:
     )
     meshtastic_tcp._servers.clear()
     meshtastic_tcp._advertisements.clear()
+    meshtastic_tcp._failed_proxies.clear()
     return server, aiozc
 
 
@@ -229,3 +231,104 @@ async def test_toggling_advertising_off_withdraws_on_reload(fake_proxy: tuple[As
     aiozc.async_unregister_service.assert_awaited_once_with(info)
     assert await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry) is True  # type: ignore[arg-type]
     assert aiozc.async_register_service.await_count == 1
+
+
+async def test_srv_target_uses_full_entry_id(fake_proxy: tuple[AsyncMock, AsyncMock]) -> None:
+    """
+    SRV targets use the full entry id.
+
+    Entry ids are ULIDs: the first 8 chars are a timestamp prefix that
+    repeats, so two Home Assistant hosts proxying one gateway must not
+    publish conflicting addresses under one SRV target.
+    """
+    _server, aiozc = fake_proxy
+    first_id = "01JABCDE" + "F" * 18
+    second_id = "01JABCDE" + "G" * 18
+    assert first_id[:8] == second_id[:8]
+
+    await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), FakeEntry(first_id, _node(1, "AAAA")))  # type: ignore[arg-type]
+    await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), FakeEntry(second_id, _node(1, "AAAA"), port=4404))  # type: ignore[arg-type]
+
+    targets = [call.args[0].server for call in aiozc.async_register_service.await_args_list]
+    assert targets == [
+        f"meshtastic-proxy-{first_id.lower()}.local.",
+        f"meshtastic-proxy-{second_id.lower()}.local.",
+    ]
+
+
+async def test_failure_during_registration_leaves_no_record(fake_proxy: tuple[AsyncMock, AsyncMock]) -> None:
+    """
+    Failure during registration leaves no discovery record.
+
+    A terminal forwarding failure while registration is still awaiting
+    zeroconf must not leave a record for the dead listener: the scheduled
+    withdrawal runs before any handle is stored, so registration
+    completing afterwards has to withdraw what it just published.
+    """
+    _server, aiozc = fake_proxy
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _announced() -> None:
+        return None
+
+    async def _register(*_a: Any, **_k: Any) -> Any:
+        entered.set()
+        await release.wait()
+        return _announced()
+
+    aiozc.async_register_service = AsyncMock(side_effect=_register)
+    entry = FakeEntry("entry1", _node(1, "AAAA"))
+    hass = MagicMock()
+    scheduled: list[asyncio.Task[Any]] = []
+    hass.async_create_task = MagicMock(side_effect=lambda coro: scheduled.append(asyncio.create_task(coro)))
+
+    setup = asyncio.create_task(meshtastic_tcp.async_setup_tcp_proxy(hass, entry))  # type: ignore[arg-type]
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    info = aiozc.async_register_service.await_args.args[0]
+
+    on_failure = meshtastic_tcp.MeshtasticTcpProxy.call_args.kwargs["on_failure"]  # type: ignore[attr-defined]
+    on_failure()
+    # the failure withdrawal runs while registration is still in flight
+    await asyncio.gather(*scheduled)
+    aiozc.async_unregister_service.assert_not_awaited()
+
+    release.set()
+    assert await asyncio.wait_for(setup, timeout=5) is True
+    aiozc.async_unregister_service.assert_awaited_once_with(info)
+    assert "entry1" not in meshtastic_tcp._advertisements
+
+
+async def test_failure_before_registration_never_publishes(fake_proxy: tuple[AsyncMock, AsyncMock]) -> None:
+    """
+    Failure before registration never publishes.
+
+    Failure while still gathering announce addresses: nothing is
+    registered for the dead listener at all.
+    """
+    _server, aiozc = fake_proxy
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _addresses(_hass: Any) -> list[str]:
+        entered.set()
+        await release.wait()
+        return ["192.168.1.10"]
+
+    meshtastic_tcp.network.async_get_announce_addresses = AsyncMock(side_effect=_addresses)  # type: ignore[method-assign]
+    entry = FakeEntry("entry1", _node(1, "AAAA"))
+    hass = MagicMock()
+    scheduled: list[asyncio.Task[Any]] = []
+    hass.async_create_task = MagicMock(side_effect=lambda coro: scheduled.append(asyncio.create_task(coro)))
+
+    setup = asyncio.create_task(meshtastic_tcp.async_setup_tcp_proxy(hass, entry))  # type: ignore[arg-type]
+    await asyncio.wait_for(entered.wait(), timeout=5)
+
+    on_failure = meshtastic_tcp.MeshtasticTcpProxy.call_args.kwargs["on_failure"]  # type: ignore[attr-defined]
+    on_failure()
+    await asyncio.gather(*scheduled)
+
+    release.set()
+    assert await asyncio.wait_for(setup, timeout=5) is True
+    aiozc.async_register_service.assert_not_awaited()
+    assert "entry1" not in meshtastic_tcp._advertisements

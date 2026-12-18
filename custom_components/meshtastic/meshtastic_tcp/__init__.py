@@ -27,6 +27,13 @@ _LOGGER = LOGGER.getChild(__name__)
 
 _servers: dict[str, MeshtasticTcpProxy] = {}
 _advertisements: dict[str, AsyncServiceInfo] = {}
+# entries whose proxy listener died from a terminal forwarding failure.
+# Set synchronously by the failure callback, because registration may
+# still be in flight then: the withdrawal it schedules finds no stored
+# handle yet, so the in-flight advertisement checks this flag instead
+# of leaving a record pointing at the dead listener. Cleared on setup,
+# when a fresh proxy replaces the failed one.
+_failed_proxies: set[str] = set()
 
 
 def _gateway_identity(entry: MeshtasticConfigEntry) -> tuple[str, dict[str, str]]:
@@ -77,10 +84,18 @@ async def _async_advertise_proxy(hass: HomeAssistant, entry: MeshtasticConfigEnt
             # distinct SRV target per entry: allow_name_change renames the
             # instance on collision but not the target, so two Home
             # Assistant instances proxying one gateway would otherwise
-            # publish conflicting address records for the same target
-            server=f"meshtastic-proxy-{entry.entry_id[:8]}.local.",
+            # publish conflicting address records for the same target.
+            # The full entry id, not a prefix: entry ids are ULIDs whose
+            # first 8 characters are a timestamp prefix that repeats
+            # between hosts created at nearly the same time. Lowercased
+            # for a canonical DNS label (ULIDs are uppercase base32).
+            server=f"meshtastic-proxy-{entry.entry_id.lower()}.local.",
         )
         aiozc = await zeroconf.async_get_async_instance(hass)
+        if entry.entry_id in _failed_proxies:
+            # the listener died while gathering addresses; never publish
+            _LOGGER.debug("Not advertising tcp proxy: proxy failed during startup")
+            return
         # registration returns the announcement task; await it so an
         # immediate unload cannot goodbye before the broadcasts land
         await (await aiozc.async_register_service(info, allow_name_change=True))
@@ -88,6 +103,15 @@ async def _async_advertise_proxy(hass: HomeAssistant, entry: MeshtasticConfigEnt
         _LOGGER.warning("Failed to advertise tcp proxy over zeroconf: %s", e)
         return
     _advertisements[entry.entry_id] = info
+    if entry.entry_id in _failed_proxies:
+        # the listener died while registration was in flight, so the
+        # withdrawal the failure scheduled found no handle and returned;
+        # withdraw the record just published instead of leaving it
+        # directing clients at a dead endpoint. The handle stays stored
+        # if withdrawal fails, so a later unload or setup can retry.
+        _LOGGER.debug("Withdrawing tcp proxy advertisement: proxy failed during registration")
+        await _async_withdraw_proxy(hass, entry)
+        return
     _LOGGER.debug("Advertising tcp proxy as %s on port %s", info.name, port)
 
 
@@ -118,9 +142,16 @@ async def async_setup_tcp_proxy(
 
     tcp_proxy_port = tcp_proxy_config.get(CONF_OPTION_TCP_PROXY_PORT, CONF_OPTION_TCP_PROXY_PORT_DEFAULT)
 
+    # a fresh proxy replaces any failed one from a previous setup
+    _failed_proxies.discard(entry.entry_id)
+
     def _on_proxy_failure() -> None:
         # terminal forwarding failure closed the listener; withdraw the
-        # discovery record instead of directing clients at a dead endpoint
+        # discovery record instead of directing clients at a dead
+        # endpoint. Mark the failure synchronously first: registration
+        # may still be in flight, and the scheduled withdrawal would
+        # find no stored handle yet.
+        _failed_proxies.add(entry.entry_id)
         hass.async_create_task(_async_withdraw_proxy(hass, entry))
 
     interface = entry.runtime_data.client._interface  # noqa: SLF001
