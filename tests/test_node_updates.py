@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -18,6 +19,7 @@ from homeassistant.helpers import entity_registry as er
 from custom_components.meshtastic import api, helpers
 from custom_components.meshtastic.api import MeshtasticApiClient, MeshtasticApiClientError
 from custom_components.meshtastic.const import DOMAIN
+from custom_components.meshtastic.coordinator import MeshtasticDataUpdateCoordinator
 
 from .conftest import GATEWAY_NUM, PEER_NUM, FakeClient
 
@@ -146,3 +148,25 @@ async def test_text_message_events_carry_the_sender_id_and_hop_count(
     assert data["from_id"] == f"!{PEER_NUM:08x}"
     assert data["hops_away"] == hops_away
     assert events[0].data["message_id"] == 42
+
+
+async def test_coordinator_preserves_local_receipt_across_snapshots(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    """A node snapshot with an older lastHeard must not undo a just-heard live packet."""
+    coordinator = MeshtasticDataUpdateCoordinator(hass=hass, config_entry=entry)
+    now = int(time.time())
+    coordinator.data = {PEER_NUM: {"num": PEER_NUM, "lastHeard": now, "user": {"longName": "Peer"}}}
+    # node announcement republishing the radio DB's older lastHeard
+    hass.bus.async_fire(
+        api.EVENT_MESHTASTIC_API_NODE_UPDATED,
+        {
+            "config_entry_id": entry.entry_id,
+            "node": PEER_NUM,
+            "data": {"num": PEER_NUM, "lastHeard": now - 7200, "user": {"longName": "Peer2"}},
+        },
+    )
+    await hass.async_block_till_done()
+    assert coordinator.data[PEER_NUM]["lastHeard"] == now
+    assert coordinator.data[PEER_NUM]["user"]["longName"] == "Peer2"
+    await coordinator.async_shutdown()
