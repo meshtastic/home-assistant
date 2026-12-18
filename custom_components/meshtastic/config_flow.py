@@ -56,6 +56,8 @@ from .const import (
     CONF_OPTION_NOTIFY_PLATFORM_NODES,
     CONF_OPTION_NOTIFY_PLATFORM_NODES_DEFAULT,
     CONF_OPTION_TCP_PROXY,
+    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
+    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT,
     CONF_OPTION_TCP_PROXY_ENABLE,
     CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT,
     CONF_OPTION_TCP_PROXY_PORT,
@@ -210,6 +212,13 @@ def _build_meshtastic_tcp_schema(
             vol.Required(
                 CONF_OPTION_TCP_PROXY_ENABLE,
                 default=options.get(CONF_OPTION_TCP_PROXY_ENABLE, CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT),
+            ): cv.boolean,
+            vol.Required(
+                CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
+                default=options.get(
+                    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
+                    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT,
+                ),
             ): cv.boolean,
             vol.Required(
                 CONF_OPTION_TCP_PROXY_PORT,

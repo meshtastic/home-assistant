@@ -10,6 +10,8 @@ from zeroconf.asyncio import AsyncServiceInfo
 
 from ..const import (  # noqa: TID252
     CONF_OPTION_TCP_PROXY,
+    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
+    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT,
     CONF_OPTION_TCP_PROXY_ENABLE,
     CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT,
     CONF_OPTION_TCP_PROXY_PORT,
@@ -129,7 +131,15 @@ async def async_setup_tcp_proxy(
         _LOGGER.warning("Failed to start tcp proxy server: %s", e)
         return False
     _servers[entry.entry_id] = server
-    await _async_advertise_proxy(hass, entry, tcp_proxy_port)
+    # Advertising is opt-in, off by default: the proxy is unauthenticated,
+    # and released versions of this integration do not check the ha_proxy
+    # marker, so other Home Assistant installs would offer an advertised
+    # proxy as a new gateway. Only advertise when explicitly enabled.
+    if tcp_proxy_config.get(
+        CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
+        CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT,
+    ):
+        await _async_advertise_proxy(hass, entry, tcp_proxy_port)
 
     return True
 

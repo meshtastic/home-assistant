@@ -16,9 +16,20 @@ from custom_components.meshtastic.meshtastic_tcp.server import MeshtasticTcpProx
 
 
 class FakeEntry:
-    def __init__(self, entry_id: str, gateway_node: dict[str, Any], *, enable: bool = True, port: int = 4403) -> None:
+    def __init__(
+        self,
+        entry_id: str,
+        gateway_node: dict[str, Any],
+        *,
+        enable: bool = True,
+        port: int = 4403,
+        advertise: bool | None = True,
+    ) -> None:
         self.entry_id = entry_id
-        self.options = {"tcp_proxy": {"enable": enable, "port": port}}
+        tcp_proxy: dict[str, Any] = {"enable": enable, "port": port}
+        if advertise is not None:
+            tcp_proxy["advertise_zeroconf"] = advertise
+        self.options = {"tcp_proxy": tcp_proxy}
         self.runtime_data = SimpleNamespace(
             client=SimpleNamespace(_interface=object()),
             gateway_node=gateway_node,
@@ -185,3 +196,36 @@ async def test_forwarding_failure_invokes_on_failure() -> None:
     proxy = MeshtasticTcpProxy(FailingInterface(), on_failure=lambda: failures.append(True))  # type: ignore[arg-type]
     await proxy._forward_from_radio()
     assert failures == [True]
+
+
+async def test_no_advertisement_by_default(fake_proxy: tuple[AsyncMock, AsyncMock]) -> None:
+    """Existing installs (no advertise_zeroconf option) never advertise."""
+    server, aiozc = fake_proxy
+    entry = FakeEntry("entry1", _node(1, "AAAA"), advertise=None)
+
+    assert await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry) is True  # type: ignore[arg-type]
+    server.start.assert_awaited_once()
+    aiozc.async_register_service.assert_not_awaited()
+
+
+async def test_no_advertisement_when_toggle_off(fake_proxy: tuple[AsyncMock, AsyncMock]) -> None:
+    _server, aiozc = fake_proxy
+    entry = FakeEntry("entry1", _node(1, "AAAA"), advertise=False)
+
+    assert await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry) is True  # type: ignore[arg-type]
+    aiozc.async_register_service.assert_not_awaited()
+
+
+async def test_toggling_advertising_off_withdraws_on_reload(fake_proxy: tuple[AsyncMock, AsyncMock]) -> None:
+    _server, aiozc = fake_proxy
+    entry = FakeEntry("entry1", _node(1, "AAAA"), advertise=True)
+    await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry)  # type: ignore[arg-type]
+    info = aiozc.async_register_service.await_args.args[0]
+
+    # Options change reloads the entry: unload withdraws, setup with the
+    # toggle off does not re-register.
+    entry.options["tcp_proxy"]["advertise_zeroconf"] = False
+    assert await meshtastic_tcp.async_unload_tcp_proxy(MagicMock(), entry) is True  # type: ignore[arg-type]
+    aiozc.async_unregister_service.assert_awaited_once_with(info)
+    assert await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry) is True  # type: ignore[arg-type]
+    assert aiozc.async_register_service.await_count == 1
