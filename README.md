@@ -111,7 +111,9 @@ For nodes selected as part of the configuration, metrics are exposed as correspo
 The gateway's **Online Nodes** sensor carries the list behind its count as attributes:
 `online_node_names`, and `online_nodes` with each node's id, short and long name and last-heard time.
 A node counts as online for two hours after it was last heard, matching the firmware's own count, and
-the list covers every node in the gateway's node database, selected or not. Nodes drop off the list
+the list covers every node in the gateway's node database, selected or not, capped at the 50 most
+recently heard so a busy public mesh does not push hundreds of entries to every frontend; the count
+itself is the firmware's and is not capped. Nodes drop off the list
 as their two hours run out, even if nothing new is heard. Anyone who can read this sensor in Home
 Assistant can see those node ids, names and last-heard times, including for nodes you did not select;
 disable the sensor if you only want the count kept private. The list itself is not recorded:

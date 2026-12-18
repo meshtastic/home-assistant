@@ -68,6 +68,10 @@ ONLINE_NODE_WINDOW = dt.timedelta(hours=2)
 # cover selected nodes, so recheck periodically for unselected nodes becoming
 # fresh (or expiring) without a coordinator update.
 ONLINE_NODE_RECHECK = dt.timedelta(minutes=5)
+# On a busy public mesh the list could hold a couple of hundred entries,
+# rebuilt on every update and pushed to every frontend; cap it at the most
+# recently heard. The count itself stays firmware's, uncapped.
+ONLINE_NODE_LIST_MAX = 50
 
 
 def _online_node_attributes(nodes: Mapping[int, Mapping[str, Any]], now: dt.datetime) -> dict[str, Any]:
@@ -91,6 +95,7 @@ def _online_node_attributes(nodes: Mapping[int, Mapping[str, Any]], now: dt.date
             }
         )
     online.sort(key=lambda node: node["last_heard"], reverse=True)
+    online = online[:ONLINE_NODE_LIST_MAX]
     return {
         "online_nodes": online,
         "online_node_names": [node["long_name"] or node["short_name"] or node["node_id"] for node in online],

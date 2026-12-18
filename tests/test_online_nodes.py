@@ -55,6 +55,21 @@ def test_online_attributes_window_and_unknown_last_heard() -> None:
     assert attrs["online_nodes"][0]["last_heard"] == (now - dt.timedelta(minutes=5)).isoformat()
 
 
+def test_online_attributes_capped_at_most_recent_50() -> None:
+    """A busy mesh lists only the 50 most recently heard, newest first."""
+    now = dt.datetime(2026, 12, 17, 12, 0, tzinfo=dt.UTC)
+    nodes = {
+        num: make_node(num, f"Node{num}", lastHeard=int((now - dt.timedelta(minutes=num)).timestamp()))
+        for num in range(1, 61)
+    }
+
+    attrs = _online_node_attributes(nodes, now)
+
+    assert len(attrs["online_nodes"]) == 50
+    assert attrs["online_node_names"] == [f"Node{num}" for num in range(1, 51)]
+    assert [node["num"] for node in attrs["online_nodes"]] == list(range(1, 51))
+
+
 async def _setup_online_sensor(hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient) -> str:
     fake_client.nodes[GATEWAY_NUM] = make_node(
         GATEWAY_NUM, "Gateway", localStats={"numOnlineNodes": 2, "numTotalNodes": 5}
