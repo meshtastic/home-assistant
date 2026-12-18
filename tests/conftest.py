@@ -84,6 +84,9 @@ class FakeClient:
     async def async_get_own_node(self) -> dict[str, Any]:
         return self.get_own_node()
 
+    def get_all_nodes(self) -> dict[int, dict[str, Any]]:
+        return dict(self.nodes)
+
     async def async_get_all_nodes(self) -> dict[int, dict[str, Any]]:
         return dict(self.nodes)
 
