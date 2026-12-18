@@ -70,7 +70,7 @@ async def _async_advertise_proxy(hass: HomeAssistant, entry: MeshtasticConfigEnt
     if entry.entry_id in _advertisements:
         # a previous record could not be withdrawn; retry before publishing
         # a new one, or its handle would be lost under the new record
-        await _async_withdraw_proxy(hass, entry)
+        await _async_withdraw_proxy(hass, entry.entry_id)
         if entry.entry_id in _advertisements:
             _LOGGER.warning("Not advertising tcp proxy: previous zeroconf record could not be withdrawn")
             return
@@ -98,13 +98,22 @@ async def _async_advertise_proxy(hass: HomeAssistant, entry: MeshtasticConfigEnt
             # the listener died while gathering addresses; never publish
             _LOGGER.debug("Not advertising tcp proxy: proxy failed during startup")
             return
-        # registration returns the announcement task; await it so an
-        # immediate unload cannot goodbye before the broadcasts land
-        await (await aiozc.async_register_service(info, allow_name_change=True))
+        # registration returns the announcement task; retain the handle
+        # before awaiting it, so cancellation during the announcements
+        # still has a record to withdraw instead of orphaning it
+        announcement = await aiozc.async_register_service(info, allow_name_change=True)
+        _advertisements[entry.entry_id] = info
+        try:
+            # await it so an immediate unload cannot goodbye before the
+            # broadcasts land
+            await announcement
+        except BaseException:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(_async_withdraw_proxy(hass, entry.entry_id))
+            raise
     except Exception as e:  # noqa: BLE001 - discovery must never break the proxy
         _LOGGER.warning("Failed to advertise tcp proxy over zeroconf: %s", e)
         return
-    _advertisements[entry.entry_id] = info
     if entry.entry_id in _failed_proxies:
         # the listener died while registration was in flight, so the
         # withdrawal the failure scheduled found no handle and returned;
@@ -112,13 +121,13 @@ async def _async_advertise_proxy(hass: HomeAssistant, entry: MeshtasticConfigEnt
         # directing clients at a dead endpoint. The handle stays stored
         # if withdrawal fails, so a later unload or setup can retry.
         _LOGGER.debug("Withdrawing tcp proxy advertisement: proxy failed during registration")
-        await _async_withdraw_proxy(hass, entry)
+        await _async_withdraw_proxy(hass, entry.entry_id)
         return
     _LOGGER.debug("Advertising tcp proxy as %s on port %s", info.name, port)
 
 
-async def _async_withdraw_proxy(hass: HomeAssistant, entry: MeshtasticConfigEntry) -> None:
-    info = _advertisements.get(entry.entry_id)
+async def _async_withdraw_proxy(hass: HomeAssistant, entry_id: str) -> None:
+    info = _advertisements.get(entry_id)
     if info is None:
         return
     try:
@@ -130,8 +139,8 @@ async def _async_withdraw_proxy(hass: HomeAssistant, entry: MeshtasticConfigEntr
         # keep the handle so a later unload or setup can retry removal
         _LOGGER.warning("Failed to withdraw tcp proxy zeroconf advertisement: %s", e)
         return
-    if _advertisements.get(entry.entry_id) is info:
-        del _advertisements[entry.entry_id]
+    if _advertisements.get(entry_id) is info:
+        del _advertisements[entry_id]
 
 
 async def async_setup_tcp_proxy(
@@ -144,6 +153,23 @@ async def async_setup_tcp_proxy(
 
     tcp_proxy_port = tcp_proxy_config.get(CONF_OPTION_TCP_PROXY_PORT, CONF_OPTION_TCP_PROXY_PORT_DEFAULT)
 
+    # A previous gateway's record that could not be withdrawn still
+    # advertises its identity on this port; binding it for another
+    # gateway would let a client following that listing reach (and
+    # command) the successor. Retry the withdrawal, and refuse the
+    # port while the stale record stands.
+    for other_id, info in list(_advertisements.items()):
+        if other_id == entry.entry_id or other_id in _servers or info.port != tcp_proxy_port:
+            continue
+        await _async_withdraw_proxy(hass, other_id)
+        if other_id in _advertisements:
+            _LOGGER.warning(
+                "Not starting tcp proxy on port %s: a previous gateway's zeroconf "
+                "record for that port could not be withdrawn",
+                tcp_proxy_port,
+            )
+            return False
+
     # a fresh proxy replaces any failed one from a previous setup
     _failed_proxies.discard(entry.entry_id)
 
@@ -154,7 +180,7 @@ async def async_setup_tcp_proxy(
         # may still be in flight, and the scheduled withdrawal would
         # find no stored handle yet.
         _failed_proxies.add(entry.entry_id)
-        hass.async_create_task(_async_withdraw_proxy(hass, entry))
+        hass.async_create_task(_async_withdraw_proxy(hass, entry.entry_id))
 
     interface = entry.runtime_data.client._interface  # noqa: SLF001
     server = MeshtasticTcpProxy(interface, port=tcp_proxy_port, on_failure=_on_proxy_failure)
@@ -195,7 +221,7 @@ async def async_unload_tcp_proxy(
     hass: HomeAssistant,
     entry: MeshtasticConfigEntry,
 ) -> bool:
-    await _async_withdraw_proxy(hass, entry)
+    await _async_withdraw_proxy(hass, entry.entry_id)
     server = _servers.pop(entry.entry_id, None)
     if server:
         await server.stop()
