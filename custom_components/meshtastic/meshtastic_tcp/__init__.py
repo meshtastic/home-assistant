@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: MIT
 
+import asyncio
+import contextlib
 from typing import Any
 
 from homeassistant.components import network, zeroconf
@@ -161,6 +163,12 @@ async def async_setup_tcp_proxy(
     except Exception as e:  # noqa: BLE001
         _LOGGER.warning("Failed to start tcp proxy server: %s", e)
         return False
+    except BaseException:
+        # cancelled after binding: a failed setup never runs unload, so
+        # release the port here or a same-port retry cannot bind
+        with contextlib.suppress(Exception):
+            await asyncio.shield(server.stop())
+        raise
     _servers[entry.entry_id] = server
     # Advertising is opt-in, off by default: the proxy is unauthenticated,
     # and released versions of this integration do not check the ha_proxy
@@ -170,7 +178,15 @@ async def async_setup_tcp_proxy(
         CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
         CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT,
     ):
-        await _async_advertise_proxy(hass, entry, tcp_proxy_port)
+        try:
+            await _async_advertise_proxy(hass, entry, tcp_proxy_port)
+        except BaseException:
+            # cancellation while gathering announcement addresses bypasses
+            # the discovery error handler; withdraw and stop the bound
+            # listener, shielded so the cleanup itself completes
+            with contextlib.suppress(Exception):
+                await asyncio.shield(async_unload_tcp_proxy(hass, entry))
+            raise
 
     return True
 

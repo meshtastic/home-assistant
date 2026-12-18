@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from custom_components.meshtastic import meshtastic_tcp
+from custom_components.meshtastic import async_unload_entry, meshtastic_tcp
 from custom_components.meshtastic.config_flow import ConfigFlow
 from custom_components.meshtastic.meshtastic_tcp.server import MeshtasticTcpProxy
 
@@ -332,3 +332,47 @@ async def test_failure_before_registration_never_publishes(fake_proxy: tuple[Asy
     assert await asyncio.wait_for(setup, timeout=5) is True
     aiozc.async_register_service.assert_not_awaited()
     assert "entry1" not in meshtastic_tcp._advertisements
+
+
+async def test_setup_cancellation_stops_proxy(fake_proxy: tuple[AsyncMock, AsyncMock]) -> None:
+    """Cancelling setup while gathering addresses must free the bound port."""
+    server, aiozc = fake_proxy
+    entered = asyncio.Event()
+
+    async def _addresses(_hass: Any) -> list[str]:
+        entered.set()
+        await asyncio.Event().wait()
+        return ["192.168.1.10"]  # pragma: no cover
+
+    meshtastic_tcp.network.async_get_announce_addresses = AsyncMock(side_effect=_addresses)  # type: ignore[method-assign]
+    entry = FakeEntry("entry1", _node(1, "AAAA"))
+
+    setup = asyncio.create_task(meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry))  # type: ignore[arg-type]
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    setup.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await setup
+
+    server.stop.assert_awaited_once()
+    assert "entry1" not in meshtastic_tcp._servers
+    aiozc.async_register_service.assert_not_awaited()
+
+
+async def test_unload_withdraws_even_when_platform_unload_fails(
+    fake_proxy: tuple[AsyncMock, AsyncMock],
+) -> None:
+    """A failed platform unload must not leave the advertisement behind."""
+    server, aiozc = fake_proxy
+    entry = FakeEntry("entry1", _node(1, "AAAA"))
+    entry.runtime_data.client.disconnect = AsyncMock()  # type: ignore[attr-defined]
+    await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry)  # type: ignore[arg-type]
+    info = aiozc.async_register_service.await_args.args[0]
+
+    hass = MagicMock()
+    hass.config_entries.async_unload_platforms = AsyncMock(return_value=False)
+
+    assert await async_unload_entry(hass, entry) is False  # type: ignore[arg-type]
+    aiozc.async_unregister_service.assert_awaited_once_with(info)
+    server.stop.assert_awaited_once()
+    assert "entry1" not in meshtastic_tcp._advertisements
+    assert "entry1" not in meshtastic_tcp._servers
