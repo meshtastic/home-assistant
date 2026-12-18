@@ -51,8 +51,18 @@ CONF_OPTION_TCP_PROXY = "tcp_proxy"
 CONF_OPTION_TCP_PROXY_ENABLE = "enable"
 CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT = False
 
+CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF = "advertise_zeroconf"
+CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT = False
+
 CONF_OPTION_TCP_PROXY_PORT = "port"
 CONF_OPTION_TCP_PROXY_PORT_DEFAULT = 4403
+
+# The service type Meshtastic firmware advertises for its TCP API and the
+# official apps browse for, so a proxy is discoverable exactly like a radio.
+ZEROCONF_SERVICE_TYPE = "_meshtastic._tcp.local."
+# TXT marker telling this integration's own discovery that the advertised
+# service is one of its proxies, not a radio to set up as a new gateway.
+ZEROCONF_PROXY_PROPERTY = "ha_proxy"
 
 
 CONF_OPTION_CHAT = "chat"

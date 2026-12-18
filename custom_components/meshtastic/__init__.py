@@ -154,6 +154,11 @@ async def async_setup_entry(
         # unload never runs for a failed setup, and many radios accept only one API connection;
         # the options flow must not pick up the stopped client either
         entry.runtime_data = None  # type: ignore[assignment]  # cleared so the options flow skips the stopped client
+        # unload never runs either, so a proxy bound before the failure
+        # (or its advertisement) must not outlive the attempt: the old
+        # listener would hold the port against the retry
+        with contextlib.suppress(Exception):
+            await async_unload_tcp_proxy(hass, entry)
         with contextlib.suppress(Exception):
             await client.disconnect()
         # a retry must not find the entity platform of the failed attempt still registered
@@ -440,6 +445,11 @@ async def async_unload_entry(
         LOGGER.warning("Failed to disconnect client during unload of entry", exc_info=True)
 
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    # the radio is already disconnected above, so the proxy cannot serve
+    # its gateway whatever the platforms did: withdraw its advertisement
+    # and stop it even when platform unload fails, or clients keep
+    # discovering a dead endpoint
+    await async_unload_tcp_proxy(hass, entry)
     if unload_ok:
         await hass.data[DATA_COMPONENT].async_unload_entry(entry)
 
@@ -458,8 +468,6 @@ async def async_unload_entry(
 
         if not any_web_client_enabled:
             await async_unload_meshtastic_web(hass)
-
-        await async_unload_tcp_proxy(hass, entry)
 
         await async_unload_meshtastic_chat(hass, entry)
 

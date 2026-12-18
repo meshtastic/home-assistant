@@ -56,6 +56,8 @@ from .const import (
     CONF_OPTION_NOTIFY_PLATFORM_NODES,
     CONF_OPTION_NOTIFY_PLATFORM_NODES_DEFAULT,
     CONF_OPTION_TCP_PROXY,
+    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
+    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT,
     CONF_OPTION_TCP_PROXY_ENABLE,
     CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT,
     CONF_OPTION_TCP_PROXY_PORT,
@@ -65,6 +67,7 @@ from .const import (
     CURRENT_CONFIG_VERSION_MAJOR,
     DOMAIN,
     LOGGER,
+    ZEROCONF_PROXY_PROPERTY,
     ConfigOptionNotifyPlatformNodes,
     ConnectionType,
 )
@@ -209,6 +212,13 @@ def _build_meshtastic_tcp_schema(
             vol.Required(
                 CONF_OPTION_TCP_PROXY_ENABLE,
                 default=options.get(CONF_OPTION_TCP_PROXY_ENABLE, CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT),
+            ): cv.boolean,
+            vol.Required(
+                CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
+                default=options.get(
+                    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
+                    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT,
+                ),
             ): cv.boolean,
             vol.Required(
                 CONF_OPTION_TCP_PROXY_PORT,
@@ -474,6 +484,11 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_zeroconf(self, discovery_info: ZeroconfServiceInfo) -> ConfigFlowResult:
         self._zeroconf_discovery_info = discovery_info
         if discovery_info.type == "_http._tcp.local." and discovery_info.name != "Meshtastic._http._tcp.local.":
+            return self.async_abort(reason="not_meshtastic_device")
+
+        # A TCP proxy advertises itself like a radio so apps can find it;
+        # it is not a new gateway, including another instance's proxy.
+        if discovery_info.properties.get(ZEROCONF_PROXY_PROPERTY):
             return self.async_abort(reason="not_meshtastic_device")
 
         if discovery_info.type == "_meshtastic._tcp.local.":
