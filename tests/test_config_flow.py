@@ -15,6 +15,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 
 from custom_components.meshtastic.api import MeshtasticApiClientCommunicationError
 from custom_components.meshtastic.config_flow import CannotConnectError, validate_input_for_connection
@@ -50,6 +51,76 @@ async def _start_manual_tcp(hass: HomeAssistant) -> str:
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "manual_tcp"
     return result["flow_id"]
+
+
+async def _discover_app(hass: HomeAssistant, **config: Any) -> config_entries.ConfigFlowResult:
+    return await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_HASSIO},
+        data=HassioServiceInfo(
+            name="Mesh gateway",
+            slug="local_mesh_gateway",
+            uuid="a" * 32,
+            config=config,
+        ),
+    )
+
+
+@pytest.mark.parametrize(("config", "port"), [({}, 4403), ({"port": 4404, "host": NEW_HOST}, 4404)])
+async def test_hassio_discovery_waits_for_confirmation(
+    hass: HomeAssistant, validate_input: AsyncMock, config: dict, port: int
+) -> None:
+    result = await _discover_app(hass, **config)
+    assert result["step_id"] == "hassio_confirm"
+    assert result["description_placeholders"] == {
+        "name": "Mesh gateway",
+        "host": "local-mesh-gateway",
+        "port": str(port),
+    }
+    validate_input.assert_not_awaited()
+
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["step_id"] == "node"
+    assert hass.config_entries.flow.async_get(result["flow_id"])["context"]["unique_id"] == str(GATEWAY_NUM)
+    validate_input.assert_awaited_once()
+    assert validate_input.await_args.args[1] == {
+        CONF_CONNECTION_TYPE: "tcp",
+        CONF_CONNECTION_TCP_HOST: "local-mesh-gateway",
+        CONF_CONNECTION_TCP_PORT: port,
+    }
+
+
+async def test_hassio_retry(hass: HomeAssistant, validate_input: AsyncMock) -> None:
+    result = await _discover_app(hass)
+    validate_input.side_effect = CannotConnectError
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["step_id"] == "hassio_confirm"
+    assert result["errors"] == {"base": "cannot_connect"}
+
+    validate_input.side_effect = None
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["step_id"] == "node"
+
+
+async def test_hassio_duplicate_discovery(hass: HomeAssistant, validate_input: AsyncMock) -> None:
+    result = await _discover_app(hass)
+    duplicate = await _discover_app(hass)
+    assert duplicate["reason"] == "already_in_progress"
+    hass.config_entries.flow.async_abort(result["flow_id"])
+
+    entry = make_entry()
+    entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_CONNECTION_TCP_HOST: "local-mesh-gateway"})
+    assert (await _discover_app(hass))["reason"] == "already_configured"
+    assert (await _discover_app(hass, port=4404))["step_id"] == "hassio_confirm"
+    validate_input.assert_not_awaited()
+
+
+@pytest.mark.parametrize("port", [0, 65536, "invalid"])
+async def test_hassio_invalid_port(hass: HomeAssistant, validate_input: AsyncMock, port: int | str) -> None:
+    result = await _discover_app(hass, port=port)
+    assert result["reason"] == "invalid_discovery_port"
+    validate_input.assert_not_awaited()
 
 
 async def test_manual_tcp_flow_creates_entry_with_nodes_and_options(

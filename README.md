@@ -79,6 +79,10 @@ A gateway is any Meshtastic radio the integration can reach with the phone API, 
 | Bluetooth LE | Any radio with Bluetooth, directly or through a [Bluetooth Proxy](https://esphome.io/components/bluetooth_proxy.html) |
 | Serial (USB) | Radios on a USB port of the Home Assistant host, including nRF52 boards that have no TCP |
 
+On Home Assistant OS, an app running `meshtasticd` can announce its TCP gateway through Supervisor. Install the Meshtastic integration, then open **Settings > Devices & services** and confirm the discovered gateway. The integration waits for confirmation before connecting, since a second client can disconnect the first. If the app does not announce itself, use manual TCP setup.
+
+App authors can list `meshtastic` under `discovery` in the app's `config.yaml` and [send a discovery message](https://contributors.home-assistant.io/apps/guides/services-discovery/#send-a-discovery-message) when the gateway is ready. Send `{"service":"meshtastic","config":{"port":4403}}` to `POST /discovery`. The port defaults to 4403. The integration uses the app's internal hostname from Supervisor, so no host port mapping is needed.
+
 A Bluetooth connection never starts by pairing. When the radio rejects the first read, write or notification subscription with a GATT authentication or encryption error, the integration asks the Bluetooth backend to pair once and retries that operation once. If pairing fails, or the retry still reports an authentication or encryption error, the connection error names pairing as the cause. Radios without a PIN never see a pairing request. Home Assistant has no screen to enter a PIN, so pairing completes only where the backend already holds the key or the proxy supplies it:
 
 - **No PIN:** works on a local adapter and through a Bluetooth Proxy.

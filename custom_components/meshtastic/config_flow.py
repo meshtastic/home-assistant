@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, cast
 import homeassistant.helpers.config_validation as cv
 import probatio as vol
 from homeassistant import config_entries, data_entry_flow
+from homeassistant.const import CONF_PORT
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, IntegrationError
 from homeassistant.helpers.selector import (
@@ -79,6 +80,7 @@ if TYPE_CHECKING:
     from homeassistant.components.usb import UsbServiceInfo
     from homeassistant.config_entries import ConfigEntry, ConfigFlowResult
     from homeassistant.core import HomeAssistant
+    from homeassistant.helpers.service_info.hassio import HassioServiceInfo
     from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
 _LOGGER = LOGGER.getChild(__name__)
@@ -468,6 +470,48 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 self.data.get(CONF_CONNECTION_BLUETOOTH_ADDRESS)
             ),
             description_placeholders=self.context["title_placeholders"],
+            errors=errors,
+        )
+
+    async def async_step_hassio(self, discovery_info: HassioServiceInfo) -> ConfigFlowResult:
+        """Offer the TCP gateway served by a Supervisor app."""
+        # Supervisor assigns the internal hostname. Ignore any host in the app's payload.
+        host = discovery_info.slug.replace("_", "-")
+        try:
+            port = cv.port(discovery_info.config.get(CONF_PORT, TcpConnection.DEFAULT_TCP_PORT))
+        except vol.Invalid:
+            return self.async_abort(reason="invalid_discovery_port")
+
+        self.data = {
+            CONF_CONNECTION_TYPE: ConnectionType.TCP.value,
+            CONF_CONNECTION_TCP_HOST: host,
+            CONF_CONNECTION_TCP_PORT: port,
+        }
+        self.context["title_placeholders"] = {"name": discovery_info.name}
+
+        # Use the endpoint until confirmation gives us the gateway's node number.
+        await self.async_set_unique_id(f"{host}:{port}")
+        self._abort_if_unique_id_configured()
+        return await self.async_step_hassio_confirm()
+
+    async def async_step_hassio_confirm(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Wait for confirmation before taking the radio's single client connection."""
+        # A manual setup may have finished while the discovery card was open.
+        self._async_abort_entries_match(self.data)
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            result = await self._handle_connection_user_input(errors, user_input)
+            if result is not None:
+                return result
+
+        return self.async_show_form(
+            step_id="hassio_confirm",
+            data_schema=vol.Schema({}),
+            description_placeholders={
+                "name": self.context["title_placeholders"]["name"],
+                "host": self.data[CONF_CONNECTION_TCP_HOST],
+                "port": str(self.data[CONF_CONNECTION_TCP_PORT]),
+            },
             errors=errors,
         )
 

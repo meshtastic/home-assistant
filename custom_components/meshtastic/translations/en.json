@@ -18,6 +18,9 @@
           "tcp_host": "IP Address or Hostname"
         }
       },
+      "hassio_confirm": {
+        "description": "Connect to the Meshtastic gateway provided by {name} at {host}:{port}? This may disconnect another client using the radio."
+      },
       "discovery_zeroconf_confirm": {
         "description": "Connect via TCP/IP",
         "data": {
@@ -154,6 +157,7 @@
     },
     "abort": {
       "already_configured": "Meshtastic device is already configured",
+      "invalid_discovery_port": "The app reported an invalid TCP port.",
       "different_device": "The device at this address is a different radio than the one this entry was set up for. Add it as a new entry instead.",
       "reconfigure_successful": "The connection was updated."
     }
