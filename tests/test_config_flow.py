@@ -123,10 +123,11 @@ async def test_hassio_updates_existing_tcp_gateway_after_confirmation(
     validate_input.assert_awaited_once()
 
 
-async def test_hassio_rejects_same_number_with_another_key(hass: HomeAssistant, validate_input: AsyncMock) -> None:
+@pytest.mark.parametrize("key", [None, "b3RoZXI="])
+async def test_hassio_requires_known_key(hass: HomeAssistant, validate_input: AsyncMock, key: str | None) -> None:
     entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": GATEWAY_NUM, "name": "Gateway", "public_key": GATEWAY_KEY}]})
     entry.add_to_hass(hass)
-    other = make_node(GATEWAY_NUM, "Other", "b3RoZXI=")
+    other = make_node(GATEWAY_NUM, "Other", key)
     validate_input.return_value = (other, {GATEWAY_NUM: other})
 
     result = await _discover_app(hass)
@@ -153,6 +154,35 @@ async def test_hassio_preserves_non_tcp_connection(
 
     assert result["reason"] == "already_configured"
     assert entry.data == connection
+
+
+@pytest.mark.usefixtures("fake_client")
+async def test_hassio_moved_and_renumbered_unselected_gateway(hass: HomeAssistant, validate_input: AsyncMock) -> None:
+    entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer"}]})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+    renumbered = make_node(canonical(GATEWAY_KEY), "Gateway", GATEWAY_KEY)
+    validate_input.return_value = (renumbered, {renumbered["num"]: renumbered})
+    result = await _discover_app(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "gateway_renumbered"
+    assert entry.data[CONF_CONNECTION_TCP_HOST] == HOST
+    assert hass.config_entries.async_entries(DOMAIN) == [entry]
+
+
+async def test_hassio_duplicate_during_node_selection(hass: HomeAssistant, validate_input: AsyncMock) -> None:
+    result = await _discover_app(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["step_id"] == "node"
+    assert (await _discover_app(hass))["reason"] == "already_in_progress"
+    assert (await _discover_app(hass, port=4404))["step_id"] == "hassio_confirm"
+    validate_input.assert_awaited_once()
 
 
 async def test_hassio_duplicate_discovery(hass: HomeAssistant, validate_input: AsyncMock) -> None:

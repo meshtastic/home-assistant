@@ -157,6 +157,7 @@
     },
     "abort": {
       "already_configured": "Meshtastic device is already configured",
+      "gateway_renumbered": "This gateway is already configured under another node number. Select Reconfigure on the existing gateway to update its connection.",
       "invalid_discovery_port": "The app reported an invalid TCP port.",
       "different_device": "The device at this address is a different radio than the one this entry was set up for. Add it as a new entry instead.",
       "reconfigure_successful": "The connection was updated."

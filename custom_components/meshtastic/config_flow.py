@@ -32,6 +32,7 @@ from .const import (
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
     CONF_CONNECTION_TYPE,
+    CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_ADD_ANOTHER_NODE,
     CONF_OPTION_CHAT,
     CONF_OPTION_CHAT_CHANNEL_MANAGEMENT,
@@ -74,7 +75,7 @@ from .renumber import is_same_gateway, node_public_key
 if TYPE_CHECKING:
     import asyncio
     from collections.abc import Callable, Mapping
-    from typing import Any
+    from typing import Any, Self
 
     from habluetooth import BluetoothServiceInfo
     from homeassistant.components.usb import UsbServiceInfo
@@ -354,16 +355,11 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         else:
             # Checks that the device is actually unique, otherwise abort
             entry = await self.async_set_unique_id(str(gateway_node["num"]))
-            updates = user_input
-            if (
-                self.source == config_entries.SOURCE_HASSIO
-                and entry is not None
-                and entry.data.get(CONF_CONNECTION_TYPE) == ConnectionType.TCP.value
-            ):
-                # Supervisor confirmation has no fields. Refresh only the same TCP gateway.
-                if not is_same_gateway(*_known_gateway_identity(entry), gateway_node):
-                    return self.async_abort(reason="different_device")
-                updates = data
+            updates = (
+                self._supervisor_connection_updates(entry, gateway_node)
+                if self.source == config_entries.SOURCE_HASSIO
+                else user_input
+            )
             self._abort_if_unique_id_configured(updates=updates)
 
             self.gateway_node = gateway_node
@@ -483,6 +479,33 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    def is_matching(self, other_flow: Self) -> bool:
+        """Keep matching the app endpoint after the unique ID becomes the node number."""
+        return self.source == other_flow.source == config_entries.SOURCE_HASSIO and self.data == other_flow.data
+
+    def _supervisor_connection_updates(
+        self, entry: ConfigEntry | None, gateway: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Only move an existing TCP entry after confirming its identity."""
+        key = node_public_key(gateway)
+        if entry is None:
+            # When both the number and address changed, let the user select the entry to move.
+            if key and any(
+                candidate.data.get(CONF_CONNECTION_TYPE) == ConnectionType.TCP.value
+                and _known_gateway_identity(candidate)[1] == key
+                for candidate in self._async_current_entries()
+            ):
+                raise data_entry_flow.AbortFlow(reason="gateway_renumbered")
+            return None
+
+        if entry.data.get(CONF_CONNECTION_TYPE) != ConnectionType.TCP.value:
+            return None
+        known_num, known_key = _known_gateway_identity(entry)
+        if (known_key and key != known_key) or (not known_key and known_num != gateway["num"]):
+            raise data_entry_flow.AbortFlow(reason="different_device")
+        # The confirmation form has no fields. Use the validated endpoint.
+        return self.data
+
     async def async_step_hassio(self, discovery_info: HassioServiceInfo) -> ConfigFlowResult:
         """Offer the TCP gateway served by a Supervisor app."""
         # Supervisor assigns the internal hostname. Ignore any host in the app's payload.
@@ -498,6 +521,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             CONF_CONNECTION_TCP_PORT: port,
         }
         self.context["title_placeholders"] = {"name": discovery_info.name}
+
+        if self.hass.config_entries.flow.async_has_matching_flow(self):
+            return self.async_abort(reason="already_in_progress", translation_domain="homeassistant")
 
         # Use the endpoint until confirmation gives us the gateway's node number.
         await self.async_set_unique_id(f"{host}:{port}")
@@ -796,7 +822,7 @@ def _known_gateway_identity(entry: ConfigEntry) -> tuple[int | None, str | None]
     known_num = live_node.get("num") if live_node else None
     if known_num is None and entry.unique_id and entry.unique_id.isdigit():
         known_num = int(entry.unique_id)
-    known_key = node_public_key(live_node)
+    known_key = node_public_key(live_node) or entry.data.get(CONF_GATEWAY_PUBLIC_KEY)
     if known_key is None:
         known_key = next(
             (el.get("public_key") for el in entry.options.get(CONF_OPTION_FILTER_NODES, []) if el["id"] == known_num),
