@@ -353,8 +353,18 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors["base"] = "unknown"
         else:
             # Checks that the device is actually unique, otherwise abort
-            await self.async_set_unique_id(str(gateway_node["num"]))
-            self._abort_if_unique_id_configured(updates=user_input)
+            entry = await self.async_set_unique_id(str(gateway_node["num"]))
+            updates = user_input
+            if (
+                self.source == config_entries.SOURCE_HASSIO
+                and entry is not None
+                and entry.data.get(CONF_CONNECTION_TYPE) == ConnectionType.TCP.value
+            ):
+                # Supervisor confirmation has no fields. Refresh only the same TCP gateway.
+                if not is_same_gateway(*_known_gateway_identity(entry), gateway_node):
+                    return self.async_abort(reason="different_device")
+                updates = data
+            self._abort_if_unique_id_configured(updates=updates)
 
             self.gateway_node = gateway_node
             self.nodes = nodes

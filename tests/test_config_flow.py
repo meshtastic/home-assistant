@@ -20,6 +20,8 @@ from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from custom_components.meshtastic.api import MeshtasticApiClientCommunicationError
 from custom_components.meshtastic.config_flow import CannotConnectError, validate_input_for_connection
 from custom_components.meshtastic.const import (
+    CONF_CONNECTION_BLUETOOTH_ADDRESS,
+    CONF_CONNECTION_SERIAL_PORT,
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
     CONF_CONNECTION_TYPE,
@@ -100,6 +102,57 @@ async def test_hassio_retry(hass: HomeAssistant, validate_input: AsyncMock) -> N
     validate_input.side_effect = None
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
     assert result["step_id"] == "node"
+
+
+async def test_hassio_updates_existing_tcp_gateway_after_confirmation(
+    hass: HomeAssistant, entry: MockConfigEntry, validate_input: AsyncMock
+) -> None:
+    result = await _discover_app(hass, port=4404)
+    assert entry.data[CONF_CONNECTION_TCP_HOST] == HOST
+    validate_input.assert_not_awaited()
+
+    with _setup_entry_patch():
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+        await hass.async_block_till_done()
+
+    assert result["reason"] == "already_configured"
+    assert entry.data[CONF_CONNECTION_TCP_HOST] == "local-mesh-gateway"
+    assert entry.data[CONF_CONNECTION_TCP_PORT] == 4404
+    assert hass.config_entries.async_entries(DOMAIN) == [entry]
+    assert (await _discover_app(hass, port=4404))["reason"] == "already_configured"
+    validate_input.assert_awaited_once()
+
+
+async def test_hassio_rejects_same_number_with_another_key(hass: HomeAssistant, validate_input: AsyncMock) -> None:
+    entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": GATEWAY_NUM, "name": "Gateway", "public_key": GATEWAY_KEY}]})
+    entry.add_to_hass(hass)
+    other = make_node(GATEWAY_NUM, "Other", "b3RoZXI=")
+    validate_input.return_value = (other, {GATEWAY_NUM: other})
+
+    result = await _discover_app(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+
+    assert result["reason"] == "different_device"
+    assert entry.data[CONF_CONNECTION_TCP_HOST] == HOST
+
+
+@pytest.mark.usefixtures("validate_input")
+@pytest.mark.parametrize(
+    "connection",
+    [
+        {CONF_CONNECTION_TYPE: "serial", CONF_CONNECTION_SERIAL_PORT: "/dev/ttyACM0"},
+        {CONF_CONNECTION_TYPE: "bluetooth", CONF_CONNECTION_BLUETOOTH_ADDRESS: "AA:BB:CC:DD:EE:FF"},
+    ],
+)
+async def test_hassio_preserves_non_tcp_connection(
+    hass: HomeAssistant, entry: MockConfigEntry, connection: dict[str, str]
+) -> None:
+    hass.config_entries.async_update_entry(entry, data=connection)
+    result = await _discover_app(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+
+    assert result["reason"] == "already_configured"
+    assert entry.data == connection
 
 
 async def test_hassio_duplicate_discovery(hass: HomeAssistant, validate_input: AsyncMock) -> None:
