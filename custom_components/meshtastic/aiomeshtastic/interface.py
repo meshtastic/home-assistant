@@ -1132,46 +1132,33 @@ class MeshInterface:
 
             try:
                 self._logger.debug("Starting to reconnect")
-                try:
-                    await asyncio.wait_for(self._connection.reconnect(force=force_reconnect), timeout=30)
-                except TimeoutError:
-                    self._logger.debug("Reconnect connection did timeout, retrying in %.0f seconds", reconnect_delay)
-                    await asyncio.sleep(reconnect_delay)
+                await asyncio.wait_for(self._connection.reconnect(force=force_reconnect), timeout=30)
+                self._logger.debug("Reconnect connection succeeded, requesting config")
 
-                    continue
-                else:
-                    self._logger.debug("Reconnect connection succeeded, requesting config")
-
-                try:
-                    # the packet loop is not listening while we reconnect, so apply the bootstrap here
-                    await asyncio.wait_for(
-                        self._connection.request_config(
-                            minimal=self.no_nodes, on_packet=self._process_connected_node_packets
-                        ),
-                        timeout=60,
-                    )
-                    if not self._connected_node_ready.is_set():
-                        self._logger.debug("Completed first request config as part of reconnect")
-                        self._connected_node_ready.set()
-                except TimeoutError:
-                    self._logger.debug(
-                        "Reconnect requesting config did timeout, forcing next reconnect in %.0f seconds",
-                        reconnect_delay,
-                    )
-                    force_reconnect = True
-                    await asyncio.sleep(reconnect_delay)
-                    continue
-                else:
-                    self._logger.debug("Reconnect finished")
-                    self._set_connection_state(ConnectionState.CONNECTED)
-                    return
-
+                # A broken stream can still report connected. If configuration fails,
+                # the next attempt must reopen the transport.
+                force_reconnect = True
+                # The packet loop is not listening during recovery, so apply the bootstrap here.
+                configured = await asyncio.wait_for(
+                    self._connection.request_config(
+                        minimal=self.no_nodes, on_packet=self._process_connected_node_packets
+                    ),
+                    timeout=60,
+                )
             except asyncio.CancelledError:
                 self._logger.debug("Reconnecting cancelled", exc_info=True)
                 break
             except Exception:  # noqa: BLE001
                 self._logger.debug("Reconnecting failed, retrying in %.0f seconds", reconnect_delay)
-                await asyncio.sleep(reconnect_delay)
+            else:
+                if configured:
+                    self._connected_node_ready.set()
+                    self._logger.debug("Reconnect finished")
+                    self._set_connection_state(ConnectionState.CONNECTED)
+                    return
+                self._logger.debug("Configuration ended early, retrying in %.0f seconds", reconnect_delay)
+
+            await asyncio.sleep(reconnect_delay)
 
     async def _restart_after_reboot(self) -> None:
         """Bring the interface back after the radio reported a reboot, retrying until it answers or stop() is called."""

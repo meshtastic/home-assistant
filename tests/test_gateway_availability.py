@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, call, patch
 
 import pytest
 from homeassistant.core import HomeAssistant
@@ -99,6 +99,22 @@ async def test_concurrent_reconnect_waits_for_the_same_configuration(monkeypatch
     finish.set()
     await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
     assert connection.reconnect_calls == 1
+    assert interface.connection_state == ConnectionState.CONNECTED
+
+
+@pytest.mark.parametrize("failure", [ConnectionError(), TimeoutError(), False])
+async def test_failed_config_forces_a_new_transport(
+    monkeypatch: pytest.MonkeyPatch, *, failure: Exception | bool
+) -> None:
+    connection = FakeConnection()
+    interface = running_interface(connection, monkeypatch)
+    reconnect = AsyncMock(return_value=False)
+    monkeypatch.setattr(connection, "reconnect", reconnect)
+    monkeypatch.setattr(connection, "request_config", AsyncMock(side_effect=[failure, True]))
+
+    await interface._reconnect_while_running()
+
+    assert reconnect.await_args_list == [call(force=False), call(force=True)]
     assert interface.connection_state == ConnectionState.CONNECTED
 
 
