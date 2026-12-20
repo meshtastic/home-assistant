@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 
 # Rebuild the bundled web client from a meshtastic/web release tag.
-# Usage: scripts/build_web_client v2.7.2
-# Needs git, node and pnpm (or corepack). Patches live in scripts/web-client/patches.
+# Usage: scripts/build_web_client v2.8.2
+# Needs git, Node 24+, JDK 21 and pnpm (or corepack). Patches live in scripts/web-client/patches.
 
 set -euo pipefail
 
@@ -26,6 +26,7 @@ trap 'rm -rf "$work"' EXIT
 
 git clone --quiet --depth 1 --branch "$tag" https://github.com/meshtastic/web.git "$work/web"
 cd "$work/web"
+git submodule update --init --depth 1 -- packages/sdk-kmp/vendor/meshtastic-sdk
 
 for patch in "$root"/scripts/web-client/patches/*.patch; do
   echo "applying $(basename "$patch")"
@@ -33,6 +34,9 @@ for patch in "$root"/scripts/web-client/patches/*.patch; do
 done
 
 HUSKY=0 "${pnpm[@]}" install --frozen-lockfile
+"${pnpm[@]}" --filter @meshtastic/sdk-kmp build
+"${pnpm[@]}" --filter @meshtastic/sdk-kmp test
+(cd apps/web && "${pnpm[@]}" exec vitest run src/core/connections/haAutoConnect.test.ts)
 (cd apps/web && "${pnpm[@]}" exec vite build --base /meshtastic/web/)
 
 static="$root/custom_components/meshtastic/meshtastic_web/static"

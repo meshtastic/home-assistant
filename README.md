@@ -491,6 +491,9 @@ To open the web client:
 2. Open the "Meshtastic" sidebar item. If you don't see it, reload the Home Assistant interface.
 3. Press "Open" on the gateway. The web client connects to it on its own.
 
+Web v2.8.2 starts a new message history in each browser. Older messages stay in the previous browser database
+for rollback. They won't appear in the new client.
+
 ## What the integration does on its own
 
 - **Sets the gateway's clock** each time it connects, as the Meshtastic apps do.
