@@ -23,6 +23,7 @@ CONF_CONNECTION_SERIAL_PORT = "serial_port"
 
 CONF_CONNECTION_TCP_HOST = "tcp_host"
 CONF_CONNECTION_TCP_PORT = "tcp_port"
+CONF_GATEWAY_PUBLIC_KEY = "gateway_public_key"
 
 CONF_OPTION_FILTER_NODES = "nodes"
 CONF_OPTION_NODE = "node"
