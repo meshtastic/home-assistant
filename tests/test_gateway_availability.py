@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.core import HomeAssistant
@@ -56,6 +57,48 @@ async def test_interface_reports_reconnect_then_connected(monkeypatch: pytest.Mo
     await interface._reconnect_while_running()
 
     assert states == [ConnectionState.RECONNECTING, ConnectionState.CONNECTED]
+    assert interface.connection_state == ConnectionState.CONNECTED
+
+
+async def test_restart_probe_during_retry_does_not_start_a_second_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    connection = FakeConnection(reconnect_failures=1)
+    interface = running_interface(connection, monkeypatch)
+    interface._connected_node_ready.set()
+    probe = AsyncMock(side_effect=ConnectionError)
+    monkeypatch.setattr(interface, "request_connection_status", probe)
+
+    async def during_backoff(_delay: float) -> None:
+        await interface._check_connection("Restart check")
+
+    with patch.object(asyncio, "sleep", side_effect=during_backoff) as sleep:
+        await interface._reconnect_while_running()
+        sleep.assert_awaited_once()
+
+    assert connection.reconnect_calls == 2
+    probe.assert_not_awaited()
+    assert interface.connection_state == ConnectionState.CONNECTED
+
+
+async def test_concurrent_reconnect_waits_for_the_same_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
+    connection = FakeConnection()
+    interface = running_interface(connection, monkeypatch)
+    configuring = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def request_config(**_kwargs: object) -> bool:
+        configuring.set()
+        return await finish.wait()
+
+    monkeypatch.setattr(connection, "request_config", request_config)
+    first = asyncio.create_task(interface._reconnect_while_running())
+    await asyncio.wait_for(configuring.wait(), timeout=5)
+    second = asyncio.create_task(interface._reconnect_while_running(force=True))
+    await asyncio.sleep(0)
+    assert not second.done()
+
+    finish.set()
+    await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
+    assert connection.reconnect_calls == 1
     assert interface.connection_state == ConnectionState.CONNECTED
 
 

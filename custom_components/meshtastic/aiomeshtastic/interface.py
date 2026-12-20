@@ -249,7 +249,6 @@ class MeshInterface:
         self._background_tasks: set[asyncio.Task] = set()
 
         self._reconnect_lock = asyncio.Lock()
-        self._reconnect_done = asyncio.Event()
         self._listen_lock = asyncio.Lock()
 
         self._packet_stream_listeners: list[ClientApiConnectionPacketStreamListener] = []
@@ -1099,7 +1098,16 @@ class MeshInterface:
                 except Exception:  # noqa: BLE001
                     await self._reconnect_while_running()
 
-    async def _reconnect_while_running(self, *, force: bool = False) -> None:  # noqa: PLR0912, PLR0915
+    async def _reconnect_while_running(self, *, force: bool = False) -> None:
+        # Keep ownership across retry delays. A probe reconnecting during backoff
+        # can report success while the packet loop is still asleep.
+        in_progress = self._reconnect_lock.locked()
+        async with self._reconnect_lock:
+            if in_progress:
+                return
+            await self._retry_connection(force=force)
+
+    async def _retry_connection(self, *, force: bool) -> None:
         force_reconnect = force
         reconnect_counter_max = 6
         reconnect_counter = -1
@@ -1123,53 +1131,40 @@ class MeshInterface:
             reconnect_delay = float(random.randint(2**reconnect_counter, 2 ** (reconnect_counter + 1)))  # noqa: S311
 
             try:
-                if self._reconnect_lock.locked():
-                    # other reconnect in progress, wait and return here (we don't want to queue multiple reconnect at
-                    # the reconnect lock below)
-                    self._logger.debug("Other reconnect in progress")
-                    await self._reconnect_done.wait()
+                self._logger.debug("Starting to reconnect")
+                try:
+                    await asyncio.wait_for(self._connection.reconnect(force=force_reconnect), timeout=30)
+                except TimeoutError:
+                    self._logger.debug("Reconnect connection did timeout, retrying in %.0f seconds", reconnect_delay)
+                    await asyncio.sleep(reconnect_delay)
+
+                    continue
+                else:
+                    self._logger.debug("Reconnect connection succeeded, requesting config")
+
+                try:
+                    # the packet loop is not listening while we reconnect, so apply the bootstrap here
+                    await asyncio.wait_for(
+                        self._connection.request_config(
+                            minimal=self.no_nodes, on_packet=self._process_connected_node_packets
+                        ),
+                        timeout=60,
+                    )
+                    if not self._connected_node_ready.is_set():
+                        self._logger.debug("Completed first request config as part of reconnect")
+                        self._connected_node_ready.set()
+                except TimeoutError:
+                    self._logger.debug(
+                        "Reconnect requesting config did timeout, forcing next reconnect in %.0f seconds",
+                        reconnect_delay,
+                    )
+                    force_reconnect = True
+                    await asyncio.sleep(reconnect_delay)
+                    continue
+                else:
+                    self._logger.debug("Reconnect finished")
+                    self._set_connection_state(ConnectionState.CONNECTED)
                     return
-
-                async with self._reconnect_lock:
-                    self._reconnect_done.clear()
-                    self._logger.debug("Starting to reconnect")
-                    try:
-                        await asyncio.wait_for(self._connection.reconnect(force=force_reconnect), timeout=30)
-                    except TimeoutError:
-                        self._logger.debug(
-                            "Reconnect connection did timeout, retrying in %.0f seconds", reconnect_delay
-                        )
-                        await asyncio.sleep(reconnect_delay)
-
-                        continue
-                    else:
-                        self._logger.debug("Reconnect connection succeeded, requesting config")
-
-                    try:
-                        # the packet loop is not listening while we reconnect, so apply the bootstrap here
-                        await asyncio.wait_for(
-                            self._connection.request_config(
-                                minimal=self.no_nodes, on_packet=self._process_connected_node_packets
-                            ),
-                            timeout=60,
-                        )
-                        if not self._connected_node_ready.is_set():
-                            self._logger.debug("Completed first request config as part of reconnect")
-                            self._connected_node_ready.set()
-                    except TimeoutError:
-                        self._logger.debug(
-                            "Reconnect requesting config did timeout, forcing next reconnect in %.0f seconds",
-                            reconnect_delay,
-                        )
-                        force_reconnect = True
-                        await asyncio.sleep(reconnect_delay)
-                        continue
-                    else:
-                        force_reconnect = False
-                        self._logger.debug("Reconnect finished")
-                        self._set_connection_state(ConnectionState.CONNECTED)
-                        self._reconnect_done.set()
-                        return
 
             except asyncio.CancelledError:
                 self._logger.debug("Reconnecting cancelled", exc_info=True)
