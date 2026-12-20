@@ -494,6 +494,9 @@ To open the web client:
 Web v2.8.2 starts a new message history in each browser. Older messages stay in the previous browser database
 for rollback. They won't appear in the new client.
 
+This build includes [Meshtastic Web #1591](https://github.com/meshtastic/web/pull/1591) so direct messages
+can match delivery acknowledgements even when the packet ID is above 2,147,483,647.
+
 ## What the integration does on its own
 
 - **Sets the gateway's clock** each time it connects, as the Meshtastic apps do.

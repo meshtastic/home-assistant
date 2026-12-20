@@ -1,0 +1,209 @@
+Backport of https://github.com/meshtastic/web/pull/1591 (16e72175164134187fc7267556436d8be2f38459).
+Remove when the bundled tag includes this change.
+
+diff --git a/packages/sdk-kmp/README.md b/packages/sdk-kmp/README.md
+index 656d05b..503e3a3 100644
+--- a/packages/sdk-kmp/README.md
++++ b/packages/sdk-kmp/README.md
+@@ -10,7 +10,9 @@ auto-reconnect, node DB, admin); this package owns only the glue:
+   `MeshtasticClient`, `ConnectionStateJs`). Only plain objects, `Promise`s,
+   `Uint8Array`s and unsubscribe functions cross into TypeScript; protobuf
+   messages cross as bytes and are decoded with `@meshtastic/protobufs`.
+-  Sends return a `SendHandleJs` (the packet id now, the outcome later).
++  Sends return a `SendHandleJs` (the packet id now, the outcome later). Packet ids
++  and node numbers cross unsigned, the form `@meshtastic/protobufs` decodes them
++  in, so a sent packet's id equals the `request_id` of its routing ACK.
+ - `Storage.kt` and `BoundedStorage.kt`: `createBrowserStorage`, the SDK's
+   SQLDelight storage running SQLite in a web worker (one database per radio),
+   which keeps the node DB, config bundle, channels and heartbeats across
+diff --git a/packages/sdk-kmp/src/jsMain/kotlin/org/meshtastic/sdk/js/Client.kt b/packages/sdk-kmp/src/jsMain/kotlin/org/meshtastic/sdk/js/Client.kt
+index f731659..9cbed81 100644
+--- a/packages/sdk-kmp/src/jsMain/kotlin/org/meshtastic/sdk/js/Client.kt
++++ b/packages/sdk-kmp/src/jsMain/kotlin/org/meshtastic/sdk/js/Client.kt
+@@ -175,9 +175,10 @@ class MeshtasticClient internal constructor(
+         } catch (e: Throwable) {
+             throw e.toJsError().unsafeCast<Throwable>()
+         }
++        val id = handle.id.raw.toJsUint32()
+         val js = jso<dynamic>()
+-        js.id = handle.id.raw
+-        js.outcome = scope.promise { handle.await().toJs(handle.id.raw) }
++        js.id = id
++        js.outcome = scope.promise { handle.await().toJs(id) }
+         return js.unsafeCast<SendHandleJs>()
+     }
+
+diff --git a/packages/sdk-kmp/src/jsMain/kotlin/org/meshtastic/sdk/js/Data.kt b/packages/sdk-kmp/src/jsMain/kotlin/org/meshtastic/sdk/js/Data.kt
+index 4bf7856..119700f 100644
+--- a/packages/sdk-kmp/src/jsMain/kotlin/org/meshtastic/sdk/js/Data.kt
++++ b/packages/sdk-kmp/src/jsMain/kotlin/org/meshtastic/sdk/js/Data.kt
+@@ -21,13 +21,15 @@ external interface NodeChangeJs {
+     val kind: String
+     val nodes: Array<Uint8Array>?
+     val node: Uint8Array?
+-    val nodeNum: Int
++    /** The node's number, unsigned; see [toJsUint32]. */
++    val nodeNum: Double
+ }
+
+ /** Terminal state of a sent packet. */
+ @JsExport
+ external interface SendOutcomeJs {
+-    val id: Int
++    /** The packet's id, the same number [SendHandleJs.id] gave. */
++    val id: Double
+     val ok: Boolean
+     val reason: String?
+ }
+@@ -35,17 +37,30 @@ external interface SendOutcomeJs {
+ /** A packet handed to the SDK: its id straight away, its outcome once the mesh answers. */
+ @JsExport
+ external interface SendHandleJs {
+-    val id: Int
++    /**
++     * The packet's id, unsigned: the `request_id` of the routing ACK the mesh sends back
++     * for it, in the form the web reads that packet.
++     */
++    val id: Double
+     val outcome: Promise<SendOutcomeJs>
+ }
+
++/**
++ * A uint32 as the web app compares it. Kotlin `Int`s reach JavaScript as signed numbers,
++ * but packet ids and node numbers are uint32 on the wire, and the web decodes every packet
++ * and node it receives with protobuf-es, which writes them unsigned. A handle id handed out
++ * as `-1551343342` never matched the routing ACK whose `request_id` reads `2743623954`, so
++ * the facade hands out the unsigned form throughout, as [MeshtasticClient.myNodeNum] does.
++ */
++internal fun Int.toJsUint32(): Double = toUInt().toDouble()
++
+ internal fun NodeInfo.encodeJs(): Uint8Array = NodeInfo.ADAPTER.encode(this).toUint8Array()
+
+ internal fun NodeChange.toJs(): NodeChangeJs {
+     val change = jso<dynamic>()
+     change.nodes = null
+     change.node = null
+-    change.nodeNum = 0
++    change.nodeNum = 0.0
+     when (this) {
+         is NodeChange.Snapshot -> {
+             change.kind = "snapshot"
+@@ -54,30 +69,30 @@ internal fun NodeChange.toJs(): NodeChangeJs {
+         is NodeChange.Added -> {
+             change.kind = "added"
+             change.node = node.encodeJs()
+-            change.nodeNum = node.num
++            change.nodeNum = node.num.toJsUint32()
+         }
+         is NodeChange.Updated -> {
+             change.kind = "updated"
+             change.node = node.encodeJs()
+-            change.nodeNum = node.num
++            change.nodeNum = node.num.toJsUint32()
+         }
+         is NodeChange.Removed -> {
+             change.kind = "removed"
+-            change.nodeNum = nodeId.raw
++            change.nodeNum = nodeId.raw.toJsUint32()
+         }
+         is NodeChange.WentOffline -> {
+             change.kind = "went-offline"
+-            change.nodeNum = nodeId.raw
++            change.nodeNum = nodeId.raw.toJsUint32()
+         }
+         is NodeChange.CameOnline -> {
+             change.kind = "came-online"
+-            change.nodeNum = nodeId.raw
++            change.nodeNum = nodeId.raw.toJsUint32()
+         }
+     }
+     return change.unsafeCast<NodeChangeJs>()
+ }
+
+-internal fun SendOutcome.toJs(id: Int): SendOutcomeJs {
++internal fun SendOutcome.toJs(id: Double): SendOutcomeJs {
+     val outcome = jso<dynamic>()
+     outcome.id = id
+     outcome.ok = this is SendOutcome.Success
+diff --git a/packages/sdk-kmp/src/jsTest/kotlin/org/meshtastic/sdk/js/Uint32JsTest.kt b/packages/sdk-kmp/src/jsTest/kotlin/org/meshtastic/sdk/js/Uint32JsTest.kt
+new file mode 100644
+index 0000000..ac190b1
+--- /dev/null
++++ b/packages/sdk-kmp/src/jsTest/kotlin/org/meshtastic/sdk/js/Uint32JsTest.kt
+@@ -0,0 +1,76 @@
++package org.meshtastic.sdk.js
++
++import org.meshtastic.proto.NodeInfo
++import org.meshtastic.sdk.NodeChange
++import org.meshtastic.sdk.NodeId
++import org.meshtastic.sdk.SendOutcome
++import kotlin.test.Test
++import kotlin.test.assertEquals
++import kotlin.test.assertNull
++
++/**
++ * Packet ids and node numbers are uint32 on the wire and the web reads them unsigned, so the
++ * facade must not hand them out as the negative half of a Kotlin `Int`.
++ */
++class Uint32JsTest {
++    // 0xa3886112, top bit set: negative as an Int, too large for one as read from a packet.
++    private val signedId = -1551343342
++    private val unsignedId = 2_743_623_954.0
++
++    // 0xacae7d85, a node number in the same position.
++    private val signedNodeNum = -1397850747
++    private val unsignedNodeNum = 2_897_116_549.0
++
++    @Test
++    fun a_negative_int_is_its_unsigned_value() {
++        assertEquals(unsignedId, signedId.toJsUint32())
++    }
++
++    @Test
++    fun a_small_int_is_unchanged() {
++        assertEquals(42.0, 42.toJsUint32())
++    }
++
++    /** A node with only `num` set, encoded as field 1 holds 0xacae7d85. */
++    private fun nodeInfo(): NodeInfo =
++        NodeInfo.ADAPTER.decode(byteArrayOf(0x08, 0x85.toByte(), 0xFB.toByte(), 0xB9.toByte(), 0xE5.toByte(), 0x0A))
++
++    @Test
++    fun a_number_read_from_the_wire_is_its_unsigned_value() {
++        // The wire runtime reads 0xacae7d85 back as a negative Int, the form the web cannot
++        // compare against the unsigned number protobuf-es gives the same field.
++        assertEquals(signedNodeNum, nodeInfo().num)
++        assertEquals(unsignedNodeNum, nodeInfo().num.toJsUint32())
++    }
++
++    @Test
++    fun an_added_node_carries_its_unsigned_number() {
++        val change = NodeChange.Added(nodeInfo()).toJs()
++
++        assertEquals("added", change.kind)
++        assertEquals(unsignedNodeNum, change.nodeNum)
++    }
++
++    @Test
++    fun a_removed_node_carries_its_unsigned_number() {
++        val change = NodeChange.Removed(NodeId(signedNodeNum)).toJs()
++
++        assertEquals("removed", change.kind)
++        assertEquals(unsignedNodeNum, change.nodeNum)
++        assertNull(change.node)
++    }
++
++    @Test
++    fun a_change_without_a_node_numbers_none() {
++        assertEquals(0.0, NodeChange.Snapshot(emptyMap()).toJs().nodeNum)
++    }
++
++    @Test
++    fun an_outcome_names_its_packet_by_the_id_it_was_given() {
++        val outcome = SendOutcome.Success.toJs(unsignedId)
++
++        assertEquals(unsignedId, outcome.id)
++        assertEquals(true, outcome.ok)
++        assertNull(outcome.reason)
++    }
++}
