@@ -13,6 +13,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.meshtastic.const import (
+    CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_FILTER_NODES,
     CONF_OPTION_NOTIFY_PLATFORM,
     CONF_OPTION_NOTIFY_PLATFORM_NODES,
@@ -281,11 +282,11 @@ async def test_a_refused_renumber_keeps_the_selected_notify_target_live(
     assert entry.options[CONF_OPTION_FILTER_NODES] == [{"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY}]
 
 
-async def test_a_refused_gateway_renumber_does_not_repurpose_the_destination_device(
+async def test_a_refused_gateway_renumber_still_moves_the_entry_to_the_new_number(
     hass: HomeAssistant, fake_client: FakeClient
 ) -> None:
-    # the unselected gateway renumbered onto a number whose device already exists; the refused
-    # move must leave that device (and the selected peer's via link) exactly as it was
+    # the unselected gateway renumbered onto a number whose device already exists; the devices
+    # are not merged, but the entry follows the gateway's number and stores its key
     entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY}]})
     entry.add_to_hass(hass)
     device_registry = dr.async_get(hass)
@@ -320,29 +321,22 @@ async def test_a_refused_gateway_renumber_does_not_repurpose_the_destination_dev
     assert destination.name == "Occupied"
     assert destination.serial_number == "!occupied"
     assert destination.via_device_id == peer_device.id
-    peer = device_registry.async_get_device_by_identifier((DOMAIN, str(PEER_NUM)), entry.entry_id)
-    assert peer.via_device_id != destination.id
-    assert entry.unique_id == str(GATEWAY_NUM)
+    assert entry.unique_id == str(NEW_GATEWAY)
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
 
 
-async def test_a_refused_target_the_database_forgot_is_still_instantiated(
+async def test_a_missing_old_device_with_the_new_number_taken_still_follows(
     hass: HomeAssistant, fake_client: FakeClient
 ) -> None:
-    # O->N refused and the radio no longer holds O; with Selected notifications and only
-    # O selected, setup must activate O's entity instead of neither target
-    entry = make_entry(
-        {
-            CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY}],
-            CONF_OPTION_NOTIFY_PLATFORM: {CONF_OPTION_NOTIFY_PLATFORM_NODES: ConfigOptionNotifyPlatformNodes.SELECTED},
-        }
-    )
+    # no device at the old number, so there is nothing to merge: the device at the new
+    # number is the same node's, and the follow goes ahead
+    entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY}]})
     entry.add_to_hass(hass)
     device_registry = dr.async_get(hass)
     entity_registry = er.async_get(hass)
-    for num in (PEER_NUM, NEW_PEER):
-        device_registry.async_get_or_create(
-            config_entry_id=entry.entry_id, identifiers={(DOMAIN, str(num))}, name="Peer"
-        )
+    new_device = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, str(NEW_PEER))}, name="Peer"
+    )
     entity_registry.async_get_or_create(
         "notify", DOMAIN, f"meshtastic_node_{PEER_NUM}", suggested_object_id="old_peer", config_entry=entry
     )
@@ -354,8 +348,44 @@ async def test_a_refused_target_the_database_forgot_is_still_instantiated(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
-    state = hass.states.get("notify.old_peer")
-    assert state is not None
-    assert state.state != "unavailable"
-    assert state.attributes["node_id"] == PEER_NUM
-    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}") == "notify.old_peer"
+    assert entry.options[CONF_OPTION_FILTER_NODES] == [{"id": NEW_PEER, "name": "Peer", "public_key": PEER_KEY}]
+    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{NEW_PEER}") == "notify.old_peer"
+    destination = device_registry.async_get_device_by_identifier((DOMAIN, str(NEW_PEER)), entry.entry_id)
+    assert destination.id == new_device.id
+
+
+async def test_a_refused_renumber_with_both_numbers_selected_still_refreshes_both_devices(
+    hass: HomeAssistant, fake_client: FakeClient
+) -> None:
+    # only removal is guarded for a refused renumber: selected devices at both numbers
+    # still get their name and serial refreshed
+    entry = make_entry(
+        {
+            CONF_OPTION_FILTER_NODES: [
+                {"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY},
+                {"id": NEW_PEER, "name": "Peer new"},
+            ]
+        }
+    )
+    entry.add_to_hass(hass)
+    device_registry = dr.async_get(hass)
+    for num in (PEER_NUM, NEW_PEER):
+        device_registry.async_get_or_create(
+            config_entry_id=entry.entry_id,
+            identifiers={(DOMAIN, str(num))},
+            name="Stale",
+            serial_number="!stale",
+        )
+    fake_client.nodes = {
+        GATEWAY_NUM: make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY),
+        PEER_NUM: make_node(PEER_NUM, "Peer"),
+        NEW_PEER: make_node(NEW_PEER, "Peer new", PEER_KEY),
+    }
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    old = device_registry.async_get_device_by_identifier((DOMAIN, str(PEER_NUM)), entry.entry_id)
+    new = device_registry.async_get_device_by_identifier((DOMAIN, str(NEW_PEER)), entry.entry_id)
+    assert (old.name, old.serial_number) == ("Peer", f"!{PEER_NUM:08x}")
+    assert (new.name, new.serial_number) == ("Peer new", f"!{NEW_PEER:08x}")

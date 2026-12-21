@@ -186,24 +186,6 @@ async def _add_node_entities(
         for node_id, node_info in nodes.items()
         if should_create_node(node_id)
     ]
-    # a refused renumber whose old number the radio has forgotten still has its entity and
-    # its automation: instantiate the old target instead of neither, when the new number
-    # is not itself an eligible live target
-    filter_names = {el["id"]: el.get("name") for el in config_entry.options.get(CONF_OPTION_FILTER_NODES, [])}
-    for old_num, new_num in config_entry.runtime_data.refused_renumbers.items():
-        if old_num in nodes or not should_create_node(old_num):
-            continue
-        if should_create_node(new_num) and new_num in nodes:
-            continue
-        name = filter_names.get(old_num)
-        if not name:
-            old_entity_id = entity_registry.async_get_entity_id(
-                platform.domain, platform.platform_name, f"meshtastic_node_{old_num}"
-            )
-            registry_entry = entity_registry.async_get(old_entity_id) if old_entity_id else None
-            original = registry_entry.original_name if registry_entry else None
-            name = original.removeprefix("Node ") if original else str(old_num)
-        entities.append(MeshtasticNodeNotify(node_id=old_num, entity_name=name))
     platform = entity_platform.async_get_current_platform()
     entity_registry = er.async_get(hass)
     new_entities = []

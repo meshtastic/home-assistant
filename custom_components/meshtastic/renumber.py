@@ -10,25 +10,10 @@ import base64
 import binascii
 import re
 import zlib
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-
-
-@dataclass(frozen=True)
-class RenumberOutcome:
-    """What one setup's renumber follow did, for the device and notify setup that follow it."""
-
-    followed: dict[int, int] = field(default_factory=dict)
-    # moves refused because the destination already has a device: nothing was rewritten for
-    # these, so later setup must keep using the old number instead of inferring the move happened
-    refused: dict[int, int] = field(default_factory=dict)
-    keep_device_nums: set[int] = field(default_factory=set)
-    # the gateway itself was refused: its new number's device belongs to another node and
-    # must not be repurposed as the gateway device
-    gateway_held: bool = False
 
 
 def canonical_node_num(public_key: str | None) -> int | None:
