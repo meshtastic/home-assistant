@@ -1,51 +1,134 @@
 {
-  "emptyState": "Результаты не найдены.",
+  "emptyState": "Ничего не найдено",
   "page": {
-    "title": "Командное меню"
+    "title": "Меню команд"
   },
   "pinGroup": {
-    "label": "Закрепить группу команд"
+    "named": "Pin {{group}} to the top"
   },
   "unpinGroup": {
-    "label": "Открепить группу команд"
+    "named": "Unpin {{group}}"
   },
   "goto": {
-    "label": "Перейти",
+    "label": "Go to",
     "command": {
       "messages": "Сообщения",
       "map": "Карта",
       "config": "Настройки",
-      "nodes": "Ноды"
+      "nodes": "Узлы"
     }
   },
+  "settings": {
+    "label": "Настройки"
+  },
   "manage": {
-    "label": "Управление",
     "command": {
-      "switchNode": "Переключить ноду",
+      "switchNode": "Сменить ноду",
       "connectNewNode": "Подключить новую ноду"
     }
   },
   "contextual": {
-    "label": "Контекстные",
     "command": {
-      "qrCode": "QR-код",
-      "qrGenerator": "Генератор",
-      "qrImport": "Импорт",
       "scheduleShutdown": "Запланировать выключение",
       "scheduleReboot": "Перезагрузить устройство",
-      "resetNodeDb": "Сбросить базу нод",
+      "resetNodeDb": "Стереть базу данных нод",
       "dfuMode": "Войти в режим DFU",
-      "factoryResetDevice": "Сброс устройства к заводским настройкам",
-      "factoryResetConfig": "Сброс настроек к заводским",
+      "factoryResetDevice": "Сброс устройства к заводским установкам",
+      "factoryResetConfig": "Сброс настроек к заводским установкам",
       "disconnect": "Отключиться"
     }
   },
   "debug": {
-    "label": "Отладка",
+    "label": "Debug",
     "command": {
-      "reconfigure": "Перенастроить",
-      "clearAllStoredMessages": "Очистить все сохранённые сообщения",
+      "reconfigure": "Настроить заново",
+      "clearAllStoredMessages": "Удалить все сохранённые сообщения",
       "clearAllStores": "Очистить всё локальное хранилище"
     }
+  },
+  "search": {
+    "label": "Search commands",
+    "placeholder": "Search chats, nodes, settings, or type a command",
+    "pickNode": "Поиск нод",
+    "pickDevice": "Search devices"
+  },
+  "groups": {
+    "conversations": "Чаты",
+    "nodes": "Ноды",
+    "commands": "Commands",
+    "navigation": "Go to",
+    "settings": "Настройки"
+  },
+  "action": {
+    "traceroute": "Traceroute to…",
+    "qrGenerator": "Share channels as QR code",
+    "qrImport": "Import channels from QR code"
+  },
+  "hint": {
+    "managed": "Radio is managed",
+    "unread_one": "{{count}} unread",
+    "unread_other": "{{count}} unread",
+    "channel": "Канал",
+    "directMessage": "Direct message",
+    "direct": "Прямой",
+    "hops_one": "{{count}} hop",
+    "hops_other": "{{count}} hops",
+    "pickNode": "Pick a node",
+    "pickDevice": "Pick a device",
+    "connectMethods": "Bluetooth, Serial, HTTP",
+    "firmware": "Firmware update",
+    "switchToDevice": "Switch to this device"
+  },
+  "settingsHint": {
+    "user": "Name, short name, licensed mode",
+    "lora": "Region, preset, hop limit",
+    "channels": "Names, keys, sharing",
+    "security": "Keys and admin access",
+    "device": "Role, position, power, display, Bluetooth",
+    "module": "MQTT, serial, telemetry and more",
+    "administration": "Reboot, shutdown, factory reset",
+    "backup": "Import or export a profile",
+    "firmware": "Install new firmware",
+    "cleanNodes": "Remove stale nodes",
+    "debug": "Device log records",
+    "app": "Theme, language and more",
+    "messageFilter": "Hide messages containing words",
+    "about": "Version and licences",
+    "help": "Guides and community"
+  },
+  "pages": {
+    "traceroute": "Трассировка маршрута",
+    "switchDevice": "Switch device",
+    "back": "Назад"
+  },
+  "footer": {
+    "move": "↑↓ to move",
+    "open": "↵ to open",
+    "commandsOnly": "Type > for commands only",
+    "back": "⌫ to go back"
+  },
+  "results_one": "{{count}} result",
+  "results_other": "{{count}} results",
+  "keys": {
+    "esc": "esc",
+    "then": "then",
+    "sequence": "{{first}} then {{second}}",
+    "ctrl": "Ctrl"
+  },
+  "toast": {
+    "tracerouteFailed": "Traceroute failed",
+    "notConnected": "Connect a device first"
+  },
+  "keywords": {
+    "messageFilter": "filter words block hide mute spam regex",
+    "user": "owner profile name",
+    "lora": "radio region modem preset",
+    "security": "keys admin",
+    "backup": "backup restore profile",
+    "firmware": "update flash",
+    "app": "theme language units",
+    "help": "docs documentation support",
+    "qr": "qr code",
+    "pin": "pin unpin favourite"
   }
 }

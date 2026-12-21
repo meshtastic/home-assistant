@@ -15,6 +15,7 @@ from .const import (
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
     CONF_CONNECTION_SERIAL_PORT,
     CONF_CONNECTION_TCP_HOST,
+    CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_FILTER_NODES,
     CONF_OPTION_TCP_PROXY,
     CONF_OPTION_TCP_PROXY_ENABLE,
@@ -42,6 +43,7 @@ TO_REDACT = set(sensitive_json_names()) | {
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
     CONF_CONNECTION_SERIAL_PORT,
+    CONF_GATEWAY_PUBLIC_KEY,
     "public_key",
     "title",
     # public keys: Security config, User and the selected-node options

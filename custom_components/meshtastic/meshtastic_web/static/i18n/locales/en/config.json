@@ -13,7 +13,29 @@
     "tabSecurity": "Security"
   },
   "sidebar": {
-    "label": "Configuration"
+    "label": "Configuration",
+    "configuration": "Configuration",
+    "backupRestore": "Backup & Restore",
+    "advanced": "Advanced",
+    "app": "App",
+    "information": "Information"
+  },
+  "navigation": {
+    "user": "User",
+    "lora": "LoRa",
+    "channels": "Channels",
+    "security": "Security",
+    "deviceConfiguration": "Device configuration",
+    "moduleConfiguration": "Module configuration",
+    "administration": "Administration",
+    "deviceProfile": "Import / export configuration",
+    "firmwareUpdate": "Firmware update",
+    "cleanNodeDb": "Clean node database",
+    "debugPanel": "Debug panel",
+    "appSettings": "App settings",
+    "messageFilter": "Message filter",
+    "about": "About",
+    "help": "Help & documentation"
   },
   "device": {
     "title": "Device",
@@ -26,17 +48,17 @@
       "description": "Buzzer pin override",
       "label": "Buzzer GPIO"
     },
-    "disableTripleClick": {
-      "description": "Disable triple click",
-      "label": "Disable Triple Click"
+    "tripleClickAdHocPing": {
+      "label": "Triple Click Ad Hoc Ping",
+      "description": "Send a position on the primary channel when the user button is triple clicked."
     },
     "doubleTapAsButtonPress": {
       "description": "Treat double tap as button press",
-      "label": "Double Tap as Button Press"
+      "label": "Double Tap as Button"
     },
-    "ledHeartbeatDisabled": {
-      "description": "Disable default blinking LED",
-      "label": "LED Heartbeat Disabled"
+    "ledHeartbeat": {
+      "label": "LED Heartbeat",
+      "description": "Controls the blinking LED on the device. For most devices this controls one of up to 4 LEDs; the charger and GPS LEDs are not controllable."
     },
     "nodeInfoBroadcastInterval": {
       "description": "How often to broadcast node info",
@@ -136,15 +158,11 @@
     },
     "twelveHourClock": {
       "description": "Display time in 12h format",
-      "label": "Use 12h clock format"
+      "label": "12 Hour Clock"
     },
     "wakeOnTapOrMotion": {
       "description": "Wake the device on tap or motion",
-      "label": "Wake on tap or motion"
-    },
-    "enableMessageBubbles": {
-      "label": "Message Bubbles",
-      "description": "Display incoming messages as bubbles on the device screen"
+      "label": "Wake screen on tap or motion"
     },
     "deviceDisplay": {
       "label": "Device Display",
@@ -174,9 +192,12 @@
       "description": "The denominator of the coding rate",
       "label": "Coding Rate"
     },
-    "frequencyOffset": {
-      "description": "Frequency offset to correct for crystal calibration errors",
-      "label": "Frequency Offset"
+    "codingRateOverride": {
+      "label": "Coding Rate Override",
+      "description": "Adds error correction on top of the preset. A higher coding rate makes every packet longer on air and uses more of the duty cycle and channel utilization budget.",
+      "maxDescription": "This preset already uses the highest coding rate.",
+      "presetDefault": "Preset default ({{rate}})",
+      "fraction": "4/{{rate}}"
     },
     "frequencySlot": {
       "description": "Your node's operating frequency is calculated based on the region, modem preset, and this field. When 0, the slot is automatically calculated based on the primary channel name and will change from the default public slot.",
@@ -184,7 +205,7 @@
     },
     "hopLimit": {
       "description": "Sets the maximum number of hops, default is 3. Increasing hops also increases congestion and should be used carefully. 0 hop broadcast messages will not get ACKs.",
-      "label": "Number of Hops"
+      "label": "Hop Limit"
     },
     "ignoreMqtt": {
       "description": "Don't forward MQTT messages over the mesh",
@@ -192,6 +213,8 @@
     },
     "modemPreset": {
       "description": "Available modem presets, default is Long Fast.",
+      "descriptionForRegion": "Presets allowed in the selected region. The region's default is marked.",
+      "defaultSuffix": "(default)",
       "label": "Presets"
     },
     "okToMqtt": {
@@ -206,8 +229,13 @@
       "description": "Override frequency",
       "label": "Frequency Override"
     },
+    "paFanDisabled": {
+      "label": "PA Fan Disabled",
+      "description": "Turn off the power amplifier's cooling fan"
+    },
     "region": {
       "description": "The region where you will be using your radios.",
+      "licensedOnlySuffix": "(licensed operators only)",
       "label": "Region"
     },
     "spreadingFactor": {
@@ -238,14 +266,6 @@
       "label": "Radio Settings",
       "description": "Settings for the LoRa radio"
     },
-    "femLnaMode": {
-      "label": "FEM/LNA Mode",
-      "description": "Control an external RF front-end module / low-noise amplifier (only on boards that have one)"
-    },
-    "serialHalOnly": {
-      "label": "Serial HAL Only",
-      "description": "Communicate with the radio exclusively over the serial hardware abstraction layer"
-    },
     "optionsCard": {
       "label": "Options",
       "description": "LoRa core options"
@@ -261,7 +281,7 @@
     "note": "Note: Some devices (ESP32) cannot use both Bluetooth and WiFi at the same time.",
     "addressMode": {
       "description": "Address assignment selection",
-      "label": "IPv4 mode"
+      "label": "Address mode"
     },
     "dns": {
       "description": "DNS Server",
@@ -295,9 +315,9 @@
       "description": "Enable or disable the WiFi radio",
       "label": "WiFi enabled"
     },
-    "meshViaUdp": {
-      "label": "Enabled",
-      "description": "Forward mesh packets over UDP"
+    "udpBroadcast": {
+      "label": "UDP broadcasting",
+      "description": "Enable broadcasting packets via UDP over the local network."
     },
     "ntpServer": {
       "label": "NTP server"
@@ -367,11 +387,11 @@
     },
     "gpsMode": {
       "description": "Configure whether device GPS is Enabled, Disabled, or Not Present",
-      "label": "GPS Mode (Physical Hardware)"
+      "label": "GPS Mode"
     },
     "gpsUpdateInterval": {
       "description": "How often should we try to get a GPS position (<10sec keeps GPS on).",
-      "label": "GPS Polling Interval"
+      "label": "Update Interval"
     },
     "positionFlags": {
       "description": "Optional fields to include when assembling position messages. The more fields are included, the larger the message will be — leading to longer airtime and a higher risk of packet loss.",
@@ -387,11 +407,11 @@
     },
     "smartPositionMinDistance": {
       "description": "The minimum distance change in meters to be considered for a smart position broadcast.",
-      "label": "Smart Distance"
+      "label": "Minimum Distance"
     },
     "smartPositionMinInterval": {
       "description": "The fastest that position updates will be sent if the minimum distance has been satisfied.",
-      "label": "Smart Interval"
+      "label": "Minimum Interval"
     },
     "transmitPin": {
       "description": "GPS transmit GPIO pin override",
@@ -436,7 +456,11 @@
   "power": {
     "adcMultiplierOverride": {
       "description": "Used for tweaking battery voltage reading",
-      "label": "ADC multiplier override ratio"
+      "label": "ADC Override"
+    },
+    "adcOverrideEnabled": {
+      "label": "ADC multiplier override",
+      "description": "Override the battery voltage reading's ADC multiplier"
     },
     "ina219Address": {
       "description": "Address of the INA219 battery monitor",
@@ -456,7 +480,7 @@
     },
     "powerSavingEnabled": {
       "description": "Select if powered from a low-current source (i.e. solar), to minimize power consumption as much as possible.",
-      "label": "Enable power saving mode"
+      "label": "Power saving"
     },
     "shutdownOnBatteryDelay": {
       "description": "Automatically shutdown node after this long when on battery, 0 for indefinite",
@@ -482,11 +506,6 @@
   "security": {
     "description": "Settings for the Security configuration",
     "title": "Security",
-    "button_backupKey": "Backup Key",
-    "adminChannelEnabled": {
-      "description": "Allow incoming device control over the insecure legacy admin channel",
-      "label": "Legacy Admin channel"
-    },
     "enableDebugLogApi": {
       "description": "Output live debug logging over serial, view and export position-redacted device logs over Bluetooth",
       "label": "Debug log API enabled"
@@ -541,7 +560,44 @@
     },
     "administration": {
       "label": "Administration",
-      "description": "Managed-mode and legacy admin channel"
+      "description": "Managed mode and lockdown"
+    },
+    "packetSignaturesCard": {
+      "label": "Packet authenticity",
+      "description": "How the device treats signed and unsigned packets it receives (firmware 2.8+)"
+    },
+    "packetSignaturePolicy": {
+      "label": "Protection level",
+      "compatible": "Compatible — Accept unsigned",
+      "compatibleDescription": "Accept unsigned traffic for maximum compatibility. A signature that can be checked and is wrong still drops the packet.",
+      "balanced": "Balanced — Prefer authenticated",
+      "balancedDescription": "Reject unsigned downgrade attempts from nodes known to sign.",
+      "strict": "Strict — Require authentication",
+      "strictDescription": "Only show and process cryptographically authenticated mesh packets. Older nodes and oversized packets may disappear.",
+      "unsupported": "This connected device does not support packet signature verification.",
+      "strictConfirm": {
+        "title": "Enable Strict authentication?",
+        "description": "Strict ignores every remote mesh packet that is not cryptographically authenticated. Older firmware, licensed or ham nodes without PKI keys, and oversized packets may disappear. PKI-authenticated direct messages remain available.",
+        "confirm": "Enable Strict"
+      }
+    },
+    "lockdown": {
+      "label": "Lockdown mode",
+      "description": "Encrypts the radio's stored settings and withholds them from clients until they unlock it with a passphrase.",
+      "status": "Status",
+      "state": {
+        "off": "Off",
+        "unlocked": "Unlocked",
+        "locked": "Locked",
+        "needsProvision": "Not set up",
+        "unlockFailed": "Unlock failed"
+      },
+      "bootsRemaining": "Reboots remaining: {{count}}",
+      "expires": "Expires: {{date}}",
+      "lockNow": "Lock now",
+      "lockNowDescription": "Reboots the radio into the locked state. You'll need the passphrase to use it again.",
+      "disable": "Disable lockdown",
+      "disableDescription": "Turns lockdown off for good. Requires the passphrase."
     }
   },
   "user": {
@@ -549,7 +605,7 @@
     "description": "Configure your device name and identity settings",
     "longName": {
       "label": "Long Name",
-      "description": "Your full display name (1-40 characters)",
+      "description": "Your full display name, up to 24 bytes. Emoji and accented letters use more than one byte each.",
       "validation": {
         "min": "Long name must be at least 1 character",
         "max": "Long name must be at most 40 characters"
@@ -557,10 +613,10 @@
     },
     "shortName": {
       "label": "Short Name",
-      "description": "Your abbreviated name (2-4 characters)",
+      "description": "Your abbreviated name, up to 4 bytes (2–4 letters; one emoji fills it)",
       "validation": {
         "min": "Short name must be at least 2 characters",
-        "max": "Short name must be at most 4 characters"
+        "max": "Short name must be at most 4 bytes. Emoji and accented letters use more than one byte each."
       }
     },
     "isUnmessageable": {
@@ -582,6 +638,192 @@
     "hardwareModel": {
       "label": "Hardware model",
       "description": "Read-only — reported by the device"
+    },
+    "statusMessage": {
+      "label": "Status Message",
+      "description": "A public status message that is broadcast to the mesh on change and every 12 hours. Up to 80 bytes."
     }
+  },
+  "sections": {
+    "userDescription": "Identity and licensing.",
+    "loraDescription": "Radio settings. Radios only hear each other when they use the same region and preset.",
+    "channelsDescription": "Up to 8 channels. Only radios with the same name and key can read a channel.",
+    "securityDescription": "Keys used for direct messages and remote administration.",
+    "deviceDescription": "How this radio behaves on the mesh.",
+    "moduleDescription": "Optional features. Each module has its own settings.",
+    "administrationDescription": "Restart or reset the connected radio.",
+    "backupDescription": "Save this radio’s settings to a file, or restore them.",
+    "firmwareDescription": "Firmware is installed with the Meshtastic Web Flasher.",
+    "cleanNodesDescription": "Remove old nodes so your node list and map stay useful.",
+    "debugDescription": "Live logs from the radio, for troubleshooting.",
+    "appDescription": "Preferences for this client. They stay in this browser and don’t change the radio.",
+    "messageFilterDescription": "Hide incoming messages that contain words you choose. Each radio keeps its own list, in this browser.",
+    "aboutDescription": "Versions and legal information.",
+    "helpDescription": "Guides, troubleshooting and community.",
+    "positionDescription": "GPS, fixed position and how often to share it.",
+    "powerDescription": "Power saving and shutdown on low battery.",
+    "networkDescription": "Wi-Fi and Ethernet, on radios that have them.",
+    "displayDescription": "Screen timeout, units and layout.",
+    "bluetoothDescription": "Pairing mode and PIN.",
+    "deviceRoleDescription": "Role, rebroadcasting and other device behaviour."
+  },
+  "settingsLayout": {
+    "search": "Search settings",
+    "noResults": "No settings match “{{query}}”.",
+    "learnMore": "Learn more",
+    "learnMoreAbout": "Learn more about {{section}} (opens in a new tab)",
+    "thisRadio": "this radio",
+    "backToSettings": "Back to settings",
+    "backTo": "Back to {{section}}",
+    "open": "Open",
+    "otherDeviceSettings": "Other device settings",
+    "sameLayout": "Same layout inside each",
+    "modules": "Modules",
+    "moduleOn": "On · Configure",
+    "moduleOff": "Off · Configure",
+    "moduleConfigure": "Configure",
+    "unsavedTitle": "You have unsaved changes",
+    "restartNote": "Saving restarts {{device}}. It reconnects on its own in a few seconds.",
+    "savingTitle": "Saving changes",
+    "saveStage": {
+      "sending": "Sending your changes to {{device}}…",
+      "restarting": "{{device}} is restarting to apply them…",
+      "reconnecting": "Reconnecting to {{device}}…",
+      "loading": "Loading settings from {{device}}…"
+    },
+    "savedTitle": "Saved",
+    "savedBack": "{{device}} is back with your changes.",
+    "saveUnreachable": "Your changes are saved, but {{device}} hasn't reconnected yet. Check it in Connections.",
+    "savedManaged": "Managed mode is on. {{device}} now only accepts changes from its admin radios.",
+    "managedNotAloneTitle": "Save managed mode on its own",
+    "managedNotAloneDescription": "Once managed mode is on, {{device}} ignores changes from this app. Save or reset your other changes first, then turn on managed mode.",
+    "fixErrors": "Fix the highlighted fields before saving.",
+    "working": "Working…",
+    "opensInNewTab": "(opens in a new tab)"
+  },
+  "adminSection": {
+    "powerCard": "Power",
+    "dangerZone": "Danger zone",
+    "dangerZoneDescription": "These can’t be undone. Each one asks you to confirm first."
+  },
+  "firmwareSection": {
+    "installedCard": "Installed",
+    "firmware": "Firmware",
+    "firmwareHelp": "Reported by the radio.",
+    "hardware": "Hardware",
+    "notReported": "Not reported yet",
+    "updateCard": "Update",
+    "openFlasher": "Open Web Flasher",
+    "openFlasherHelp": "Opens flasher.meshtastic.org in a new tab.",
+    "openFlasherHelpPreselect": "Opens flasher.meshtastic.org in a new tab and selects this radio's hardware when it can.",
+    "openFlasherAction": "Open flasher",
+    "guide": "Flashing guide",
+    "guideHelp": "Step-by-step instructions for each kind of hardware.",
+    "dfuHelp": "nRF52 radios can be put into DFU mode from Administration before flashing."
+  },
+  "helpSection": {
+    "resourcesCard": "Resources",
+    "docs": "Documentation",
+    "docsHelp": "Setup guides and every setting explained.",
+    "webClient": "Web client guide",
+    "webClientHelp": "How this app works, from connecting to messaging.",
+    "gettingStarted": "Getting started",
+    "gettingStartedHelp": "Set up a new radio and join your local mesh.",
+    "issues": "Report a problem",
+    "issuesHelp": "Open an issue for this app on GitHub.",
+    "shortcutsCard": "Keyboard shortcuts",
+    "commandMenu": "Command menu",
+    "commandMenuHelp": "{{keys}} opens the command menu from anywhere.",
+    "goTo": "Go to {{page}}",
+    "show": "Show",
+    "openLink": "Open",
+    "walkthroughCard": "Getting started",
+    "walkthrough": "Replay the welcome walkthrough",
+    "walkthroughHelp": "Walk through connecting a radio, your name and channels again.",
+    "walkthroughAction": "Start",
+    "troubleshootingCard": "Troubleshooting",
+    "diagnostics": "Diagnostics",
+    "diagnosticsAction": "Download",
+    "traces": "Traces",
+    "tracesHelp": "Saves request timings to the radio as an OpenTelemetry (OTLP JSON) file, for tools like Jaeger or Grafana Tempo. Addresses are removed."
+  },
+  "appSection": {
+    "browserOnlyTitle": "Saved in this browser only",
+    "browserOnlyDescription": "Changes here apply straight away and don’t change the radio."
+  },
+  "aboutSection": {
+    "versionsCard": "Versions",
+    "webClient": "Web client",
+    "radioFirmware": "Radio firmware",
+    "hardware": "Hardware",
+    "legalCard": "Legal"
+  },
+  "securitySection": {
+    "keysCard": "Keys",
+    "keysCardDescription": "Used for direct messages and to prove messages came from this radio.",
+    "remoteAdminCard": "Remote admin",
+    "remoteAdminCardDescription": "Radios holding one of these keys can change this radio’s settings.",
+    "accessCard": "Access",
+    "accessCardDescription": "How apps can reach this radio and its logs.",
+    "publicKeyHelp": "Shared automatically so others can send you encrypted direct messages.",
+    "privateKeyHelp": "Never share this. If you regenerate it, others can’t send you direct messages until they hear your new key.",
+    "show": "Show",
+    "hide": "Hide",
+    "edit": "Edit",
+    "done": "Done",
+    "cancel": "Cancel",
+    "adminKeyLabel": "Admin key {{number}}",
+    "adminKeyHelp": "Radios with this key can change this radio’s settings remotely.",
+    "newAdminKey": "New admin key",
+    "newAdminKeyHelp": "Paste the other radio’s public key (base64), choose one of your radios, or generate a new key pair.",
+    "addAdminKey": "Add admin key",
+    "addAdminKeyHelp": "Up to 3.",
+    "addKey": "+ Add key",
+    "removeAdminKey": "Remove admin key {{number}}",
+    "noAdminKeys": "No admin keys. Add one before turning on managed mode.",
+    "removeAdminKeyTitle": "Remove admin key {{number}}?",
+    "removeAdminKeyDescription": "The radio holding this key will no longer be able to change this radio’s settings.",
+    "removeLastManagedKey": "Managed mode is on and this is the last admin key. You can’t save until you add another key or turn managed mode off.",
+    "pickRadio": "Choose radio",
+    "pickRadioTitle": "Choose a radio to manage this one",
+    "pickRadioDescription": "Uses the selected radio’s public key. Once saved, that radio can change this node’s settings remotely, even when managed mode blocks changes from this app.",
+    "pickRadioSearch": "Search radios by name or ID",
+    "pickRadioEmpty": "No other radios with a public key yet.",
+    "keyVerified": "Verified",
+    "generateKey": "Generate"
+  },
+  "remoteSettings": {
+    "banner": "Managing {{name}} remotely",
+    "bannerHelp": "Changes go to {{name}} over the mesh, one section at a time.",
+    "exit": "Exit",
+    "exitLabel": "Exit remote settings for {{name}}",
+    "loading": "Loading from {{name}}…",
+    "loadingHelp": "Answers over the mesh can take up to 30 seconds.",
+    "unreachableTitle": "No answer from {{name}}",
+    "unreachableDescription": "Try again or move closer. If the answer arrives late, it still shows up here.",
+    "unauthorizedTitle": "{{name}} refused this radio",
+    "unauthorizedDescription": "This radio’s public key is no longer an admin key on {{name}}. Check admin access again from the node’s details.",
+    "errorTitle": "Couldn’t load this from {{name}}",
+    "errorDescription": "Try again in a moment.",
+    "retry": "Try again",
+    "unavailableTitle": "Can’t manage this node remotely",
+    "notSetUp": "This radio isn’t set up to manage {{name}}. Check admin access from the node’s details first.",
+    "noRadio": "Connect to a radio to manage {{name}} remotely.",
+    "waiting": "Reading this radio’s keys…",
+    "openLocal": "Open this radio’s settings",
+    "restartNote": "Saving sends each changed section to {{name}} separately. It may restart to apply them.",
+    "savedDescription": "{{name}} may restart to apply the changes.",
+    "partialTitle": "Not everything was saved",
+    "partialDescription": "{{saved}} of {{total}} changed sections saved to {{name}}. The rest are still here to save again.",
+    "failedTitle": "Couldn’t save to {{name}}",
+    "failedUnreachable": "No answer from {{name}}. Your changes are still here; try again or move closer.",
+    "failedUnauthorized": "{{name}} refused the change: this radio is no longer one of its admins.",
+    "failedError": "{{name}} didn’t accept the change. Your changes are still here.",
+    "privateKeyRemote": "Kept as {{name}} sent it. The private key can’t be changed remotely.",
+    "securityLocked": "{{name}}’s firmware doesn’t share its private key over remote admin, so its security settings can’t be changed remotely without replacing its identity."
+  },
+  "managedMode": {
+    "bannerTitle": "This radio is managed",
+    "bannerDescription": "It only accepts settings changes from its admin radios. Changes made here are ignored, so its settings are shown read-only."
   }
 }

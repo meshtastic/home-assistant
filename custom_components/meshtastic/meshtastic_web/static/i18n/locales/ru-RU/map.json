@@ -1,40 +1,73 @@
 {
   "maplibre": {
-    "GeolocateControl.FindMyLocation": "Найти моё местоположение",
+    "GeolocateControl.FindMyLocation": "Найти мое местоположение",
     "NavigationControl.ZoomIn": "Увеличить",
     "NavigationControl.ZoomOut": "Уменьшить",
-    "CooperativeGesturesHandler.WindowsHelpText": "Используйте Ctrl + прокрутку, чтобы приблизить карту",
-    "CooperativeGesturesHandler.MacHelpText": "Используйте ⌘ + прокрутку, чтобы приблизить карту",
-    "CooperativeGesturesHandler.MobileHelpText": "Используйте два пальца, чтобы перемещать карту"
-  },
-  "layerTool": {
-    "nodeMarkers": "Показать ноды",
-    "directNeighbors": "Показать прямые соединения",
-    "remoteNeighbors": "Показать удалённые соединения",
-    "positionPrecision": "Показать точность позиции",
-    "traceroutes": "Показать трассировки",
-    "waypoints": "Показать путевые точки",
-    "heatmap": "Показать тепловую карту",
-    "density": "Плотность"
-  },
-  "mapMenu": {
-    "locateAria": "Найти мою ноду",
-    "layersAria": "Изменить стиль карты"
+    "CooperativeGesturesHandler.WindowsHelpText": "Используйте Ctrl + прокрутку, для изменения масштаба карты",
+    "CooperativeGesturesHandler.MacHelpText": "Используйте ⌘ + прокрутку, для изменения масштаба карты",
+    "CooperativeGesturesHandler.MobileHelpText": "Используйте два пальца для перемещения карты"
   },
   "waypointDetail": {
     "edit": "Редактировать",
+    "details": "Waypoint details",
     "description": "Описание:",
-    "createdBy": "Кем изменено:",
+    "createdBy": "Отредактировано:",
     "createdDate": "Создано:",
     "updated": "Обновлено:",
     "expires": "Истекает:",
     "distance": "Расстояние:",
-    "bearing": "Абсолютный азимут:",
-    "lockedTo": "Закреплено за:",
+    "bearing": "Азимут:",
+    "lockedTo": "Заблокировано:",
     "latitude": "Широта:",
     "longitude": "Долгота:"
   },
-  "myNode": {
-    "tooltip": "Это устройство"
+  "page": {
+    "title": "Карта",
+    "nodesWithPosition_one": "{{count}} node with position",
+    "nodesWithPosition_other": "{{count}} nodes with position",
+    "findLabel": "Find a node on the map",
+    "findPlaceholder": "Find a node",
+    "nodeListLabel": "Nodes on map",
+    "showNodes": "Ноды",
+    "noPositions": "No node has shared a position yet.",
+    "noMatches": "No nodes match."
+  },
+  "layers": {
+    "title": "Layers",
+    "open": "Map layers",
+    "nodeMarkers": "Ноды",
+    "directNeighbors": "Direct links",
+    "remoteNeighbors": "Neighbor links",
+    "waypoints": "Путевые точки",
+    "positionPrecision": "Precision circles",
+    "heatmap": "Heatmap",
+    "heatmapMode": "Heatmap mode",
+    "density": "Density",
+    "snr": "Сигнал/шум"
+  },
+  "controls": {
+    "label": "Map controls",
+    "center": "Center on my device",
+    "zoomIn": "Увеличить",
+    "zoomOut": "Уменьшить"
+  },
+  "selected": {
+    "close": "Закрыть",
+    "traceroute": "Трассировка маршрута",
+    "moreDetails": "Node details",
+    "altitude": "{{value}} m altitude"
+  },
+  "pins": {
+    "expandStack_one": "Show {{count}} more node here",
+    "expandStack_other": "Show {{count}} more nodes here"
+  },
+  "snrTooltip": {
+    "label": "SNR:",
+    "unit": "dB"
+  },
+  "loadError": {
+    "title": "The map couldn't load",
+    "description": "Its code failed to download. This can happen after an update or while offline. Reload to try again.",
+    "reload": "Обновить"
   }
 }

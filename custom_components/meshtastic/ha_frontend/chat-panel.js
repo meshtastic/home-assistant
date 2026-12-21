@@ -498,6 +498,31 @@ const saveState = (state) => {
   }
 };
 
+// orders of the node list, used in the favourites and in the other nodes; nodes that lack the value go last
+const lastHeard = (n) => n.last_heard || 0;
+const hopsAway = (n) => n.hops_away ?? Number.MAX_SAFE_INTEGER;
+const NODE_SORTS = {
+  activity: { label: "Latest message", short: "Latest", compare: (a, b, lastTs) => lastTs(b) - lastTs(a) || lastHeard(b) - lastHeard(a) },
+  heard: { label: "Recently heard", short: "Heard", compare: (a, b) => lastHeard(b) - lastHeard(a) },
+  hops: { label: "Fewest hops", short: "Hops", compare: (a, b) => hopsAway(a) - hopsAway(b) || lastHeard(b) - lastHeard(a) },
+  name: { label: "Name", short: "Name", compare: (a, b) => String(a.long_name).localeCompare(String(b.long_name)) },
+};
+
+// which nodes a section shows
+const heardWithin = (seconds) => (n) => lastHeard(n) >= Date.now() / 1000 - seconds;
+const NODE_FILTERS = {
+  all: { label: "All nodes", short: "All", test: () => true },
+  hour: { label: "Heard in the last hour", short: "Last hour", test: heardWithin(3600) },
+  day: { label: "Heard in the last 24 hours", short: "Last 24 h", test: heardWithin(86400) },
+  direct: { label: "Direct, no hops", short: "Direct", test: (n) => n.hops_away === 0 },
+  messages: { label: "With messages", short: "Messages", test: (n, lastTs) => lastTs(n) > 0 },
+};
+// the two choices of a section: what it lists and in which order
+const NODE_CHOICES = {
+  filter: { title: "Show", icon: "mdi:filter-variant", options: NODE_FILTERS, initial: "all" },
+  sort: { title: "Sort", icon: "mdi:sort", options: NODE_SORTS, initial: "activity" },
+};
+
 // avatars and map markers get one of 12 colours (hue-0 ... hue-11 in the style sheets), the same one for the same node
 const HUE_COUNT = 12;
 const avatarHue = (seed) => {
@@ -529,6 +554,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._conversation = null;
     this._messages = new Map(); // `${entryId}|${conversation}` -> message[]
     this._filter = "";
+    this._menu = null; // the open choices, as "section:kind"
     this._showThread = false;
     this._persisted = loadState();
     this._persisted.lastRead = this._persisted.lastRead || {};
@@ -1804,6 +1830,14 @@ class MeshtasticChatPanel extends HTMLElement {
       this._renderList();
     });
 
+    // a click anywhere else, or Escape, closes the open choices
+    root.addEventListener("click", (ev) => {
+      if (this._menu && !ev.target.closest(".node-menu, [data-action=node-menu]")) this._setMenu(null);
+    });
+    root.addEventListener("keydown", (ev) => {
+      if (this._menu && ev.key === "Escape") this._setMenu(null, this._menu);
+    });
+
     root.querySelector(".toolbar-button").addEventListener("click", () => {
       if (this._mapView) this._closeFullMap();
       else this._openFullMap();
@@ -1842,6 +1876,24 @@ class MeshtasticChatPanel extends HTMLElement {
         if (gateway && gateway.gateway.num !== null && gateway.gateway.num !== undefined) this._openDetails("node", gateway.gateway.num);
         return;
       }
+      const menuButton = ev.target.closest("[data-action=node-menu]");
+      if (menuButton) {
+        ev.preventDefault();
+        const { menu } = menuButton.dataset;
+        this._setMenu(this._menu === menu ? null : menu, menu);
+        return;
+      }
+      const choice = ev.target.closest("[data-action=node-choice]");
+      if (choice) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const { section, kind, value } = choice.dataset;
+        const saved = (this._persisted.nodeChoices = this._persisted.nodeChoices || {});
+        saved[`${section}:${kind}`] = value;
+        saveState(this._persisted);
+        this._setMenu(null, `${section}:${kind}`);
+        return;
+      }
       const star = ev.target.closest("[data-action=favorite]");
       if (star) {
         ev.preventDefault();
@@ -1858,6 +1910,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._listEl.addEventListener("click", activate);
     this._listEl.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter" || ev.key === " ") activate(ev);
+      else this._moveInMenu(ev);
     });
     this._listEl.addEventListener("mouseover", (ev) => {
       const item = ev.target.closest("[data-node]");
@@ -2011,6 +2064,64 @@ class MeshtasticChatPanel extends HTMLElement {
       .join("");
   }
 
+  _nodeChoice(section, kind) {
+    const value = (this._persisted.nodeChoices || {})[`${section}:${kind}`];
+    return Object.hasOwn(NODE_CHOICES[kind].options, value) ? value : NODE_CHOICES[kind].initial;
+  }
+
+  _setMenu(menu, focus = null) {
+    this._menu = menu;
+    this._menuOpening = menu !== null; // only a menu that has just been opened animates, not one that is redrawn
+    this._renderList();
+    this._menuOpening = false;
+    // an opened menu takes the focus on its current choice, a closed one gives it back to its button
+    if (menu) this._listEl.querySelector(".node-menu [aria-checked=true]")?.focus();
+    else if (focus) this._listEl.querySelector(`[data-action=node-menu][data-menu="${focus}"]`)?.focus();
+  }
+
+  // opens upwards when the list has no room below the button
+  _placeMenu() {
+    const menu = this._listEl.querySelector(".node-menu");
+    if (!menu) return;
+    const list = this._listEl.getBoundingClientRect();
+    const button = menu.previousElementSibling.getBoundingClientRect();
+    const height = menu.offsetHeight + 4;
+    menu.classList.toggle("up", button.bottom + height > list.bottom && button.top - height >= list.top);
+  }
+
+  // up and down move through the choices of an open menu
+  _moveInMenu(ev) {
+    const menu = ev.target.closest(".node-menu");
+    if (!menu || (ev.key !== "ArrowDown" && ev.key !== "ArrowUp")) return;
+    ev.preventDefault();
+    const choices = [...menu.querySelectorAll("button")];
+    const step = ev.key === "ArrowDown" ? 1 : -1;
+    choices[(choices.indexOf(ev.target) + step + choices.length) % choices.length].focus();
+  }
+
+  // a section heading with its count, and below it what the section shows and in which order
+  _nodeHeading(section, title, shown, total) {
+    const controls = Object.entries(NODE_CHOICES)
+      .map(([kind, { title: what, icon, options, initial }]) => {
+        const menu = `${section}:${kind}`;
+        const current = this._nodeChoice(section, kind);
+        const open = this._menu === menu;
+        const choices = Object.entries(options)
+          .map(
+            ([value, option]) =>
+              `<button role="menuitemradio" aria-checked="${value === current}" data-action="node-choice" data-section="${section}" data-kind="${kind}" data-value="${value}">${option.label}${value === current ? `<ha-icon icon="mdi:check"></ha-icon>` : ""}</button>`
+          )
+          .join("");
+        const narrowed = kind === "filter" && current !== initial;
+        return `<span class="node-control">
+          <button class="node-toggle ${narrowed ? "narrowed" : ""}" data-action="node-menu" data-menu="${menu}" aria-haspopup="menu" aria-expanded="${open}" aria-label="${what} ${title}: ${options[current].label}"><ha-icon icon="${icon}"></ha-icon>${what}: ${options[current].short}</button>
+          ${open ? `<div class="node-menu ${this._menuOpening ? "opening" : ""}" role="menu">${choices}</div>` : ""}
+        </span>`;
+      })
+      .join("");
+    return `<h2>${title} · ${shown === total ? total : `${shown} of ${total}`}</h2><div class="node-controls">${controls}</div>`;
+  }
+
   _renderList() {
     if (!this._listEl) return;
     this._hideTooltip();
@@ -2035,15 +2146,7 @@ class MeshtasticChatPanel extends HTMLElement {
       .join("");
 
     const lastTs = (n) => (gateway.conversations[n.conversation] || {}).ts || 0;
-    const nodes = gateway.nodes
-      .filter((n) => matches(n.long_name, n.short_name, n.user_id))
-      .sort(
-        (a, b) =>
-          (b.favorite === true) - (a.favorite === true) ||
-          lastTs(b) - lastTs(a) ||
-          (b.last_heard || 0) - (a.last_heard || 0)
-      );
-
+    const nodes = gateway.nodes.filter((n) => matches(n.long_name, n.short_name, n.user_id));
     // conversations with nodes that are no longer in the node database
     const knownNodes = new Set(gateway.nodes.map((n) => n.conversation));
     const orphaned = Object.keys(gateway.conversations)
@@ -2051,15 +2154,34 @@ class MeshtasticChatPanel extends HTMLElement {
       .map((c) => this._conversationInfo(gateway, c))
       .filter((n) => matches(n.long_name, n.user_id));
 
-    const nodeItems = [...nodes, ...orphaned]
-      .map((n) => this._listItem(gateway, n.conversation, {
+    const nodeItem = (n) =>
+      this._listItem(gateway, n.conversation, {
         avatar: this._avatar(n.num, n.short_name),
         title: n.long_name,
         trailing: n.stub ? "" : this._star(n, { canFavorite: gateway.can_favorite }),
         meta: n.last_heard ? `heard ${this._formatAgo(n.last_heard)} ago` : "",
         node: n.stub ? null : n.num,
-      }))
-      .join("");
+      });
+    const arranged = (section, list) => {
+      const { test } = NODE_FILTERS[this._nodeChoice(section, "filter")];
+      const { compare } = NODE_SORTS[this._nodeChoice(section, "sort")];
+      return list.filter((n) => test(n, lastTs)).sort((a, b) => compare(a, b, lastTs));
+    };
+    const allFavourites = nodes.filter((n) => n.favorite);
+    const allOthers = [...nodes.filter((n) => !n.favorite), ...orphaned];
+    const favourites = arranged("favourites", [...allFavourites]);
+    const others = arranged("others", [...allOthers]);
+    const nothing = (all) => `<p class="empty">${all.length ? "No nodes match this filter" : "No matching nodes"}</p>`;
+    // a section that the filter empties keeps its heading, so that the filter can be taken off again
+    const favouriteSection = allFavourites.length
+      ? this._nodeHeading("favourites", "Favourites", favourites.length, allFavourites.length) +
+        (favourites.map(nodeItem).join("") || nothing(allFavourites))
+      : "";
+    const otherSection =
+      allOthers.length || !allFavourites.length
+        ? this._nodeHeading("others", "Direct messages", others.length, allOthers.length) +
+          (others.map(nodeItem).join("") || nothing(allOthers))
+        : "";
 
     const unavailable = gateway.available
       ? ""
@@ -2079,18 +2201,27 @@ class MeshtasticChatPanel extends HTMLElement {
              <ha-icon icon="mdi:information-outline"></ha-icon>
            </div>`
         : "";
+    const active = this.shadowRoot.activeElement;
+    const focused = active && active.matches("[data-action=node-menu], [data-action=node-choice]") ? { ...active.dataset } : null;
     this._listEl.innerHTML = `
       ${unavailable}
       ${gatewayRow}
-      <h2>Channels${
+      <h2>Channels · ${gateway.channels.filter((c) => matches(c.name, `#${c.name}`)).length}${
         canCreate
           ? `<button class="h2-action" data-action="new-channel" aria-label="New channel" title="New channel"><ha-icon icon="mdi:plus"></ha-icon></button>`
           : ""
       }</h2>
       ${channelItems || `<p class="empty">No matching channels</p>`}
-      <h2>Direct messages</h2>
-      ${nodeItems || `<p class="empty">No matching nodes</p>`}
+      ${favouriteSection}
+      ${otherSection}
     `;
+    this._placeMenu();
+    if (focused) {
+      const selector = Object.entries(focused)
+        .map(([key, value]) => `[data-${key}="${value}"]`)
+        .join("");
+      this._listEl.querySelector(selector)?.focus({ preventScroll: true });
+    }
   }
 
   _listItem(gateway, conversation, { avatar, title, badge = "", trailing = "", meta = "", node = null }) {
