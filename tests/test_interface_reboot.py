@@ -363,3 +363,22 @@ async def test_reconnect_retries_an_incomplete_config_exchange_before_reporting_
     assert radio.connects == 2
     assert interface._connected_node_ready.is_set()
     assert states == [ConnectionState.RECONNECTING, ConnectionState.CONNECTED]
+
+
+async def test_config_packet_rebuilds_the_node_database() -> None:
+    """
+    A config exchange consumed in the callback must apply its node records.
+
+    The packet loop is not listening during reconnect recovery, so without this
+    CONNECTED can publish over a node database the exchange never rebuilt.
+    """
+    radio = FakeRadio()
+    interface = MeshInterface(radio)
+    packet = mesh_pb2.FromRadio()
+    packet.node_info.num = 0x12345678
+    packet.node_info.user.id = "!12345678"
+    packet.node_info.user.long_name = "Peer"
+
+    await interface._process_config_packet(packet)
+
+    assert interface._node_database[0x12345678]["user"]["longName"] == "Peer"

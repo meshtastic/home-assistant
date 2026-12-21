@@ -1004,7 +1004,15 @@ class MeshInterface:
         for listener in self._app_listeners[packet.port_num]:
             self._add_background_task(listener(node, packet), name=f"app-listener-{packet.port_num}")
 
-    async def _process_node_info(self, packet: mesh_pb2.FromRadio) -> None:
+    async def _process_config_packet(self, packet: mesh_pb2.FromRadio) -> None:
+        # a config exchange consumes its packets in the callback while the packet loop
+        # is not listening (reconnect) or may lag it (startup): apply node records here
+        # too, or CONNECTED/readiness can publish over a node database never rebuilt.
+        # App listeners are not notified again; the packet loop owns those.
+        await self._process_connected_node_packets(packet)
+        await self._process_node_info(packet, notify_listeners=False)
+
+    async def _process_node_info(self, packet: mesh_pb2.FromRadio, *, notify_listeners: bool = True) -> None:
         p: Packet[Any] = Packet(packet)
         if packet.HasField("node_info"):
             node_info = packet.node_info
@@ -1016,7 +1024,7 @@ class MeshInterface:
 
                 node = self.find_node(node_id) or MeshNode.stub_node(node_id)
                 node_info_packet = FullNodeInfoPacket(packet)
-                for listener in self._app_listeners[portnums_pb2.PortNum.NODEINFO_APP]:
+                for listener in self._app_listeners[portnums_pb2.PortNum.NODEINFO_APP] if notify_listeners else []:
                     self._add_background_task(
                         listener(node, node_info_packet), name=f"app-listener-{portnums_pb2.PortNum.NODEINFO_APP}"
                     )
@@ -1141,7 +1149,7 @@ class MeshInterface:
                 # The packet loop is not listening during recovery, so apply the bootstrap here.
                 configured = await asyncio.wait_for(
                     self._connection.request_config(
-                        minimal=self.no_nodes, on_packet=self._process_connected_node_packets
+                        minimal=self.no_nodes, on_packet=self._process_config_packet
                     ),
                     timeout=60,
                 )
@@ -1200,7 +1208,7 @@ class MeshInterface:
             self._connected_node_queue_status = None
             self._node_database = {}
 
-            if await self._connection.request_config(minimal=self.no_nodes):
+            if await self._connection.request_config(minimal=self.no_nodes, on_packet=self._process_config_packet):
                 self._connected_node_ready.set()
             else:
                 # the stream ended before the exchange completed, so the node database just cleared
