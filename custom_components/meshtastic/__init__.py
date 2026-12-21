@@ -51,6 +51,7 @@ from .const import (
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
     CONF_CONNECTION_TYPE,
+    CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_FILTER_NODES,
     CONF_OPTION_TCP_PROXY,
     CONF_OPTION_TCP_PROXY_ENABLE,
@@ -285,6 +286,15 @@ async def _async_follow_renumbered_nodes(
         updates["options"] = {**entry.options, CONF_OPTION_FILTER_NODES: new_filter_nodes}
     if old_gateway_num in renumbered and entry.unique_id == str(old_gateway_num):
         updates["unique_id"] = str(gateway_num)
+    # A gateway need not be selected for import. Keep its identity available while offline.
+    gateway_key = node_public_key(gateway_node)
+    if (
+        gateway_key
+        and entry.data.get(CONF_CONNECTION_TYPE) == ConnectionType.TCP.value
+        and updates.get("unique_id", entry.unique_id) == str(gateway_num)
+        and entry.data.get(CONF_GATEWAY_PUBLIC_KEY) != gateway_key
+    ):
+        updates["data"] = {**entry.data, CONF_GATEWAY_PUBLIC_KEY: gateway_key}
     if updates:
         hass.config_entries.async_update_entry(entry, **updates)
 
