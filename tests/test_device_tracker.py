@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import time
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -14,8 +15,13 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import async_fire_time_changed
 
+from custom_components.meshtastic import coordinator as coordinator_module
 from custom_components.meshtastic import device_tracker
-from custom_components.meshtastic.api import EVENT_MESHTASTIC_API_PACKET, EVENT_MESHTASTIC_API_POSITION
+from custom_components.meshtastic.api import (
+    EVENT_MESHTASTIC_API_NODE_UPDATED,
+    EVENT_MESHTASTIC_API_PACKET,
+    EVENT_MESHTASTIC_API_POSITION,
+)
 from custom_components.meshtastic.const import DOMAIN
 
 from .conftest import GATEWAY_NUM, PEER_NUM, make_node
@@ -295,3 +301,25 @@ async def test_replayed_telemetry_packet_does_not_refresh_but_live_repeat_does(
         )
         await hass.async_block_till_done()
         assert (_tracker_state(hass, entry, PEER_NUM) != STATE_UNKNOWN) is expected_known
+
+
+async def test_coordinator_preserves_local_receipt_across_snapshots(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    """A node snapshot with an older lastHeard must not undo a just-heard live packet."""
+    coordinator_instance = coordinator_module.MeshtasticDataUpdateCoordinator(hass=hass, config_entry=entry)
+    now = int(time.time())
+    coordinator_instance.data = {PEER_NUM: {"num": PEER_NUM, "lastHeard": now, "user": {"longName": "Peer"}}}
+    # node announcement republishing the radio DB's older lastHeard
+    hass.bus.async_fire(
+        EVENT_MESHTASTIC_API_NODE_UPDATED,
+        {
+            "config_entry_id": entry.entry_id,
+            "node": PEER_NUM,
+            "data": {"num": PEER_NUM, "lastHeard": now - 7200, "user": {"longName": "Peer2"}},
+        },
+    )
+    await hass.async_block_till_done()
+    assert coordinator_instance.data[PEER_NUM]["lastHeard"] == now
+    assert coordinator_instance.data[PEER_NUM]["user"]["longName"] == "Peer2"
+    await coordinator_instance.async_shutdown()
