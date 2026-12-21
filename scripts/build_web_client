@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # Rebuild the bundled web client from a meshtastic/web release tag.
-# Usage: scripts/build_web_client v2.8.2
+# Usage: scripts/build_web_client v2.8.3
 # Needs git, Node 24+, JDK 21 and pnpm (or corepack). Patches live in scripts/web-client/patches.
 
 set -euo pipefail
@@ -26,7 +26,11 @@ trap 'rm -rf "$work"' EXIT
 
 git clone --quiet --depth 1 --branch "$tag" https://github.com/meshtastic/web.git "$work/web"
 cd "$work/web"
-git submodule update --init --depth 1 -- packages/sdk-kmp/vendor/meshtastic-sdk
+# Web v2.8.3 switched from a Git submodule to Maven Central.
+sdk=packages/sdk-kmp/vendor/meshtastic-sdk
+if [[ $(git ls-tree HEAD -- "$sdk") == "160000 "* ]]; then
+  git submodule update --init --depth 1 -- "$sdk"
+fi
 
 for patch in "$root"/scripts/web-client/patches/*.patch; do
   echo "applying $(basename "$patch")"

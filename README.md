@@ -491,10 +491,10 @@ To open the web client:
 2. Open the "Meshtastic" sidebar item. If you don't see it, reload the Home Assistant interface.
 3. Press "Open" on the gateway. The web client connects to it on its own.
 
-Web v2.8.2 starts a new message history in each browser. Older messages stay in the previous browser database
-for rollback. They won't appear in the new client.
+When you upgrade from Web v2.7.2 to v2.8.3, each browser starts a new message history. Older messages stay
+in the previous browser database for rollback. They won't appear in the new client.
 
-This build includes [Meshtastic Web #1591](https://github.com/meshtastic/web/pull/1591) so direct messages
+Web v2.8.3 includes [Meshtastic Web #1591](https://github.com/meshtastic/web/pull/1591) so direct messages
 can match delivery acknowledgements even when the packet ID is above 2,147,483,647.
 
 ## What the integration does on its own
@@ -503,7 +503,9 @@ can match delivery acknowledgements even when the packet ID is above 2,147,483,6
 - **Fills in the gateway's time zone once**, from Home Assistant's time zone, when the radio has none. The radio restarts after that write. A time zone already set on the radio is never changed.
 - **Fetches hardware model names** from `api.meshtastic.org` during setup, to show a readable model for each device. Without internet access setup continues and devices show no model name.
 
-The bundled web client, once opened, loads its map style and map tiles from the internet in your browser, as the Meshtastic web client does everywhere.
+When you open the bundled web client, your browser loads map styles and tiles from the internet.
+To check for firmware updates, it fetches firmware and hardware lists from `api.meshtastic.org` and
+checks which devices a release supports using `meshtastic.github.io` or `release.meshtastic.org`.
 
 ## Known limitations
 
