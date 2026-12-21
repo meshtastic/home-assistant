@@ -29,6 +29,7 @@ Supported Features:
  * Various other service actions (e.g. request metrics, trace route)
  * Bundled meshtastic web client for manual interaction with gateway, opened by Home Assistant admins
  * MQTT client proxy support (forwards messages from radio to MQTT broker, and broker messages for channels with downlink enabled back to the radio; refreshes broker settings and subscriptions when radio configuration changes)
+ * TCP proxy zeroconf advertising, off by default
  * [Mesh Chat](#mesh-chat): a sidebar chat to read and send messages, with replies, emoji, node and channel details,
    a map of the mesh and optional channel management
  * Nodes with incomplete user metadata remain selectable using their node number as a fallback name.
@@ -513,7 +514,6 @@ checks which devices a release supports using `meshtastic.github.io` or `release
 - Messages are sent and received through the gateway radio only. Nodes the gateway does not hear are not reachable.
 - Waypoint geofence enter and exit are evaluated by the device and are not reported as events.
 - The TCP proxy has no authentication: anyone who can reach its port controls the gateway.
-- Advertising the TCP proxy over zeroconf is off by default and can be turned on in the integration options.
 - A TCP gateway sends nothing when it restarts. When Home Assistant, the web client or a TCP proxy client changes the gateway's settings or asks it to restart, Home Assistant checks the connection a few seconds after the restart is due instead of waiting for its five-minute heartbeat. While the gateway reconnects, Home Assistant skips these checks and heartbeats, including between retries. If reading the settings fails, the next attempt opens a fresh connection.
 
 ## Troubleshooting
