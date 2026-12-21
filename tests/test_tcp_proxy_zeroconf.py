@@ -62,6 +62,7 @@ def fake_proxy(monkeypatch: pytest.MonkeyPatch) -> tuple[AsyncMock, AsyncMock]:
     meshtastic_tcp._servers.clear()
     meshtastic_tcp._advertisements.clear()
     meshtastic_tcp._failed_proxies.clear()
+    meshtastic_tcp._announcements.clear()
     return server, aiozc
 
 
@@ -432,3 +433,69 @@ async def test_stale_advertisement_blocks_another_gateway_taking_its_port(
     aiozc.async_unregister_service.side_effect = lambda *_a, **_k: _announced()
     assert await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), second) is True  # type: ignore[arg-type]
     assert "entry1" not in meshtastic_tcp._advertisements
+
+
+async def test_failed_listener_stale_record_blocks_successor(
+    fake_proxy: tuple[AsyncMock, AsyncMock],
+) -> None:
+    """A failed listener still in _servers must not skip the stale guard."""
+    server, aiozc = fake_proxy
+    first = FakeEntry("entry1", _node(1, "AAAA"), port=4403)
+    await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), first)  # type: ignore[arg-type]
+    meshtastic_tcp._failed_proxies.add("entry1")
+    aiozc.async_unregister_service.side_effect = RuntimeError("goodbye failed")
+    server.start.reset_mock()
+
+    second = FakeEntry("entry2", _node(2, "BBBB"), port=4403)
+    assert await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), second) is False  # type: ignore[arg-type]
+    server.start.assert_not_awaited()
+
+
+async def test_unload_cancellation_still_stops_listener(
+    fake_proxy: tuple[AsyncMock, AsyncMock],
+) -> None:
+    server, _aiozc = fake_proxy
+    entry = FakeEntry("entry1", _node(1, "AAAA"), port=4403)
+    await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry)  # type: ignore[arg-type]
+
+    async def _hang(*_a: Any, **_k: Any) -> None:
+        await asyncio.Event().wait()
+
+    original_withdraw = meshtastic_tcp._async_withdraw_proxy
+    meshtastic_tcp._async_withdraw_proxy = _hang  # type: ignore[method-assign]
+    try:
+        unload = asyncio.create_task(meshtastic_tcp.async_unload_tcp_proxy(MagicMock(), entry))  # type: ignore[arg-type]
+        await asyncio.sleep(0)
+        unload.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await unload
+    finally:
+        meshtastic_tcp._async_withdraw_proxy = original_withdraw  # type: ignore[method-assign]
+    server.stop.assert_awaited_once()
+    assert "entry1" not in meshtastic_tcp._servers
+
+
+async def test_withdrawal_waits_for_pending_announcement(
+    fake_proxy: tuple[AsyncMock, AsyncMock],
+) -> None:
+    _server, aiozc = fake_proxy
+    entry = FakeEntry("entry1", _node(1, "AAAA"), port=4403)
+    await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry)  # type: ignore[arg-type]
+    order: list[str] = []
+
+    async def _announce() -> None:
+        await asyncio.sleep(0.01)
+        order.append("announced")
+
+    async def _goodbye(*_a: Any, **_k: Any) -> Any:
+        order.append("goodbye")
+
+        async def _done() -> None:
+            return None
+
+        return _done()
+
+    meshtastic_tcp._announcements["entry1"] = asyncio.create_task(_announce())
+    aiozc.async_unregister_service.side_effect = _goodbye
+    await meshtastic_tcp._async_withdraw_proxy(MagicMock(), "entry1")  # type: ignore[arg-type]
+    assert order == ["announced", "goodbye"]

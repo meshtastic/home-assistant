@@ -29,6 +29,7 @@ _LOGGER = LOGGER.getChild(__name__)
 
 _servers: dict[str, MeshtasticTcpProxy] = {}
 _advertisements: dict[str, AsyncServiceInfo] = {}
+_announcements: dict[str, asyncio.Task[None]] = {}
 # entries whose proxy listener died from a terminal forwarding failure.
 # Set synchronously by the failure callback, because registration may
 # still be in flight then: the withdrawal it schedules finds no stored
@@ -101,8 +102,9 @@ async def _async_advertise_proxy(hass: HomeAssistant, entry: MeshtasticConfigEnt
         # registration returns the announcement task; retain the handle
         # before awaiting it, so cancellation during the announcements
         # still has a record to withdraw instead of orphaning it
-        announcement = await aiozc.async_register_service(info, allow_name_change=True)
+        announcement = asyncio.ensure_future(await aiozc.async_register_service(info, allow_name_change=True))
         _advertisements[entry.entry_id] = info
+        _announcements[entry.entry_id] = announcement
         try:
             # await it so an immediate unload cannot goodbye before the
             # broadcasts land
@@ -111,6 +113,9 @@ async def _async_advertise_proxy(hass: HomeAssistant, entry: MeshtasticConfigEnt
             with contextlib.suppress(Exception):
                 await asyncio.shield(_async_withdraw_proxy(hass, entry.entry_id))
             raise
+        finally:
+            if _announcements.get(entry.entry_id) is announcement:
+                del _announcements[entry.entry_id]
     except Exception as e:  # noqa: BLE001 - discovery must never break the proxy
         _LOGGER.warning("Failed to advertise tcp proxy over zeroconf: %s", e)
         return
@@ -130,6 +135,13 @@ async def _async_withdraw_proxy(hass: HomeAssistant, entry_id: str) -> None:
     info = _advertisements.get(entry_id)
     if info is None:
         return
+    announcement = _announcements.get(entry_id)
+    if announcement is not None and not announcement.done():
+        # Serialize with pending announcements: a goodbye sent while the
+        # announcement broadcasts are still in flight can be followed by
+        # a late positive-TTL record re-advertising a dead listener.
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await asyncio.shield(announcement)
     try:
         aiozc = await zeroconf.async_get_async_instance(hass)
         # unregistration returns the goodbye task; await it so withdrawal
@@ -159,7 +171,11 @@ async def async_setup_tcp_proxy(
     # command) the successor. Retry the withdrawal, and refuse the
     # port while the stale record stands.
     for other_id, info in list(_advertisements.items()):
-        if other_id == entry.entry_id or other_id in _servers or info.port != tcp_proxy_port:
+        if (
+            other_id == entry.entry_id
+            or (other_id in _servers and other_id not in _failed_proxies)
+            or info.port != tcp_proxy_port
+        ):
             continue
         await _async_withdraw_proxy(hass, other_id)
         if other_id in _advertisements:
@@ -221,10 +237,12 @@ async def async_unload_tcp_proxy(
     hass: HomeAssistant,
     entry: MeshtasticConfigEntry,
 ) -> bool:
-    await _async_withdraw_proxy(hass, entry.entry_id)
-    server = _servers.pop(entry.entry_id, None)
-    if server:
-        await server.stop()
-        return True
-
-    return False
+    server = None
+    try:
+        await _async_withdraw_proxy(hass, entry.entry_id)
+    finally:
+        # cancellation during the goodbye must not leave the listener bound
+        server = _servers.pop(entry.entry_id, None)
+        if server:
+            await asyncio.shield(server.stop())
+    return server is not None
