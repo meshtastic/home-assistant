@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from homeassistant.util.hass_dict import HassKey
@@ -32,6 +32,11 @@ class MeshtasticData:
     coordinator: MeshtasticDataUpdateCoordinator
     integration: Integration
     gateway_node: Mapping[str, Any]
+    # renumber moves refused at setup (old -> new); notify setup keeps the old target live
+    refused_renumbers: Mapping[int, int] = field(default_factory=dict)
+    # this entry's live notify node keys, including ones still pending their batched save:
+    # another gateway authorizing a shared move must see them, not only the persisted store
+    notify_node_keys: dict[int, str] = field(default_factory=dict)
 
 
 DATA_COMPONENT: HassKey[EntityComponent[MeshtasticEntity]] = HassKey(DOMAIN)
