@@ -1,111 +1,90 @@
 {
   "navigation": {
-    "title": "Navigation",
+    "title": "Nawigacja",
     "messages": "Wiadomości",
     "map": "Mapa",
     "settings": "Ustawienia",
     "channels": "Kanały",
-    "radioConfig": "Radio Config",
+    "radioConfig": "Ustawienia radia",
     "deviceConfig": "Konfiguracja urządzenia",
-    "moduleConfig": "Module Config",
-    "manageConnections": "Manage Connections",
-    "nodes": "Nodes"
-  },
-  "app": {
-    "title": "Meshtastic",
-    "logo": "Meshtastic Logo"
+    "moduleConfig": "Ustawienia modułu",
+    "manageConnections": "Zarządzaj połączeniami",
+    "nodes": "Węzły"
   },
   "sidebar": {
-    "collapseToggle": {
-      "button": {
-        "open": "Open sidebar",
-        "close": "Close sidebar"
-      }
-    },
     "deviceInfo": {
-      "volts": "{{voltage}} volts",
+      "volts": "{{voltage}} V",
       "firmware": {
         "title": "Oprogramowanie",
         "version": "v{{version}}",
-        "buildDate": "Build date: {{date}}"
+        "buildDate": "Data kompilacji: {{date}}"
       }
     }
   },
   "batteryStatus": {
-    "charging": "{{level}}% charging",
-    "pluggedIn": "Plugged in",
-    "title": "Bateria"
+    "charging": "{{level}}% ładowanie",
+    "pluggedIn": "Podłączony"
   },
   "search": {
-    "nodes": "Search nodes...",
-    "channels": "Search channels...",
-    "commandPalette": "Search commands..."
+    "channels": "Wyszukaj kanały..."
   },
   "toast": {
     "positionRequestSent": {
-      "title": "Position request sent."
+      "title": "Wysłano żądanie lokalizacji."
     },
     "requestingPosition": {
-      "title": "Requesting position, please wait..."
+      "title": "Żądanie pozycji, proszę czekać..."
     },
     "sendingTraceroute": {
-      "title": "Sending Traceroute, please wait..."
+      "title": "Wysyłanie Traceroute, proszę czekać..."
     },
     "tracerouteSent": {
-      "title": "Traceroute sent."
+      "title": "Traceroute wysłany."
     },
     "savedChannel": {
-      "title": "Saved Channel: {{channelName}}"
-    },
-    "messages": {
-      "pkiEncryption": {
-        "title": "Chat is using PKI encryption."
-      },
-      "pskEncryption": {
-        "title": "Chat is using PSK encryption."
-      }
+      "title": "Zapisano kanał: {{channelName}}"
     },
     "configSaveError": {
-      "title": "Error Saving Config",
-      "description": "An error occurred while saving the configuration."
+      "title": "Błąd podczas zapisywania konfiguracji",
+      "description": "Wystąpił błąd podczas zapisywania tej konfiguracji."
     },
     "validationError": {
-      "title": "Config Errors Exist",
-      "description": "Please fix the configuration errors before saving."
+      "title": "Występują błędy w konfiguracji",
+      "description": "Proszę poprawić błędy konfiguracji przed zapisaniem."
     },
     "saveSuccess": {
-      "title": "Saving Config",
-      "description": "The configuration change {{case}} has been saved."
+      "title": "Zapisywanie konfiguracji",
+      "description": "Zmiana konfiguracji {{case}} została zapisana."
     },
-    "saveAllSuccess": {
-      "title": "Saved",
-      "description": "All configuration changes have been saved."
+    "savePending": {
+      "title": "Zapisano",
+      "description": "Changes made while saving haven't been sent yet. Save again to send them."
     },
     "favoriteNode": {
-      "title": "{{action}} {{nodeName}} {{direction}} favorites.",
+      "title": "{{action}} {{nodeName}} {{direction}} ulubione.",
       "action": {
         "added": "Dodano",
         "removed": "Usunięto",
-        "to": "to",
-        "from": "from"
+        "to": "do",
+        "from": "z"
       }
     },
     "ignoreNode": {
-      "title": "{{action}} {{nodeName}} {{direction}} ignore list",
+      "title": "Lista ignorowanych {{action}} {{nodeName}} {{direction}}",
       "action": {
         "added": "Dodano",
         "removed": "Usunięto",
-        "to": "to",
-        "from": "from"
+        "to": "do",
+        "from": "z"
       }
     }
   },
   "notifications": {
     "copied": {
-      "label": "Copied!"
+      "label": "Skopiowano!"
     },
     "copyToClipboard": {
-      "label": "Copy to clipboard"
+      "label": "Kopiuj do schowka"
     },
     "hidePassword": {
       "label": "Ukryj hasło"
@@ -114,117 +93,352 @@
       "label": "Pokaż hasło"
     },
     "deliveryStatus": {
-      "delivered": "Delivered",
-      "failed": "Delivery Failed",
+      "delivered": "Dostarczono",
+      "failed": "Dostarczenie nie powiodło się",
       "waiting": "Czekam. . .",
       "unknown": "Nieznany"
     }
   },
   "general": {
-    "label": "General"
+    "label": "Ogólne"
   },
   "hardware": {
-    "label": "Hardware"
+    "label": "Sprzęt"
   },
   "metrics": {
-    "label": "Metrics"
+    "label": "Metryka"
   },
   "role": {
     "label": "Rola"
   },
   "filter": {
-    "label": "Filtr"
+    "label": "Filtr",
+    "checkAll": "Check all",
+    "uncheckAll": "Uncheck all"
   },
   "advanced": {
-    "label": "Advanced"
+    "label": "Zaawansowane"
   },
   "clearInput": {
-    "label": "Clear input"
+    "label": "Wyczyść wprowadzone dane"
   },
   "resetFilters": {
-    "label": "Reset Filters"
+    "label": "Zresetuj filtry"
   },
   "nodeName": {
-    "label": "Node name/number",
+    "label": "Nazwa/numer węzła",
     "placeholder": "Meshtastic 1234"
   },
   "airtimeUtilization": {
-    "label": "Airtime Utilization (%)",
-    "short": "Airtime Util. (%)"
+    "label": "Wykorzystanie eteru (%)",
+    "short": "Użycie czasu ant. (%)"
   },
   "batteryLevel": {
-    "label": "Battery level (%)",
-    "labelText": "Battery level (%): {{value}}"
+    "label": "Poziom naładowania baterii (%)",
+    "labelText": "Poziom baterii (%): {{value}}"
   },
   "batteryVoltage": {
-    "label": "Battery voltage (V)",
+    "label": "Napięcie baterii (V)",
     "title": "Napięcie"
   },
   "channelUtilization": {
-    "label": "Channel Utilization (%)",
-    "short": "Channel Util. (%)"
+    "label": "Wykorzystanie kanału (%)",
+    "short": "Użycie kanału. (%)"
   },
   "hops": {
     "direct": "Bezpośrednio",
-    "label": "Number of hops",
-    "text": "Number of hops: {{value}}"
+    "label": "Liczba przeskoków",
+    "text": "Liczba przeskoków: {{value}}"
   },
   "lastHeard": {
     "label": "Aktywność",
-    "labelText": "Last heard: {{value}}",
-    "nowLabel": "Now"
+    "labelText": "Ostatnio widziany: {{value}}",
+    "nowLabel": "Teraz"
   },
   "snr": {
-    "label": "SNR (db)"
+    "label": "SNR (dB)"
   },
   "favorites": {
-    "label": "Favorites"
+    "label": "Ulubione"
   },
   "hide": {
-    "label": "Hide"
+    "label": "Ukryj"
   },
   "showOnly": {
-    "label": "Show Only"
+    "label": "Pokaż tylko"
   },
   "viaMqtt": {
-    "label": "Connected via MQTT"
+    "label": "Połączony przez MQTT"
   },
   "hopsUnknown": {
-    "label": "Unknown number of hops"
+    "label": "Nieznana liczba przeskoków"
   },
   "showUnheard": {
-    "label": "Never heard"
+    "label": "Nieznany status ostatniej widoczności"
   },
-  "language": {
+  "languagePicker": {
     "label": "Język",
-    "changeLanguage": "Change Language"
+    "changeLanguage": "Zmień język"
   },
   "theme": {
     "dark": "Ciemny",
     "light": "Jasny",
-    "system": "Automatic",
-    "changeTheme": "Change Color Scheme"
+    "system": "Automatyczny",
+    "changeTheme": "Zmień schemat kolorów"
   },
   "errorPage": {
-    "title": "This is a little embarrassing...",
-    "description1": "We are really sorry but an error occurred in the web client that caused it to crash. <br /> This is not supposed to happen, and we are working hard to fix it.",
-    "description2": "The best way to prevent this from happening again to you or anyone else is to report the issue to us.",
-    "reportInstructions": "Please include the following information in your report:",
+    "title": "To trochę żenujące...",
+    "description1": "Bardzo nam przykro, ale wystąpił błąd w kliencie web'owym, który spowodował jego awarię. <br /> To nie powinno się wydarzyć i ciężko pracujemy, aby to naprawić.",
+    "description2": "Najlepszą drogą do naprawy tego typu problemów jest zgłoszenie ich do nas.",
+    "reportInstructions": "W swoim raporcie proszę podać następujące informacje:",
     "reportSteps": {
-      "step1": "What you were doing when the error occurred",
-      "step2": "What you expected to happen",
-      "step3": "What actually happened",
-      "step4": "Any other relevant information"
+      "step1": "Co robiłeś/aś gdy wystąpił błąd",
+      "step2": "Czego się spodziewałeś",
+      "step3": "Co faktycznie się stało",
+      "step4": "Wszelkie inne istotne informacje"
     },
-    "reportLink": "You can report the issue to our <0>GitHub</0>",
-    "connectionsLink": "Return to the <0>connections</0>",
-    "detailsSummary": "Error Details",
-    "errorMessageLabel": "Error message:",
-    "stackTraceLabel": "Stack trace:",
+    "reportLink": "Możesz zgłosić problem do naszego <0>GitHub</0>",
+    "connectionsLink": "Wróć do <0>połączeń</0>",
+    "detailsSummary": "Szczegóły błędu",
+    "errorMessageLabel": "Komunikat błędu:",
+    "stackTraceLabel": "Zrzut stosu:",
     "fallbackError": "{{error}}"
   },
-  "footer": {
-    "text": "Powered by <0>▲ Vercel</0> | Meshtastic® is a registered trademark of Meshtastic LLC. | <1>Legal Information</1>",
-    "commitSha": "Commit SHA: {{sha}}"
+  "settingsPages": {
+    "notConnected": "Connect a node to use these actions.",
+    "administration": {
+      "reboot": {
+        "label": "Uruchom ponownie",
+        "description": "Restart the node now or after a delay, optionally into OTA mode.",
+        "action": "Reboot…"
+      },
+      "dfu": {
+        "label": "Reboot into DFU mode",
+        "description": "nRF52 boards only. The node stays in its bootloader and off the mesh until new firmware is flashed or it is reset.",
+        "action": "Enter DFU mode…",
+        "confirmTitle": "Reboot into DFU mode?",
+        "confirm": "Enter DFU mode",
+        "sent": "DFU request sent",
+        "failed": "Couldn't send the DFU request"
+      },
+      "shutdown": {
+        "label": "Wyłącz",
+        "description": "Turn the node off, now or after a delay.",
+        "action": "Shut down…"
+      },
+      "factoryResetDevice": {
+        "label": "Ustawienia fabryczne",
+        "description": "Return all device state and configuration to factory defaults and clear Bluetooth pairings. Nodes and messages saved in this app are erased too.",
+        "action": "Factory reset…"
+      },
+      "factoryResetConfig": {
+        "label": "Factory reset configuration",
+        "description": "Return all device state and configuration to factory defaults, keeping Bluetooth pairings.",
+        "action": "Reset configuration…"
+      },
+      "resetNodeDb": {
+        "label": "Zresetuj NodeDB",
+        "description": "Clear the device's node database and the message history saved in this app.",
+        "action": "Reset NodeDB…"
+      }
+    },
+    "backup": {
+      "title": "Device profile",
+      "description": "A profile (.cfg file) holds the node's names, channels, configuration and module configuration. The same format is used by the Android, Apple and command-line clients.",
+      "export": {
+        "label": "Eksport konfiguracji",
+        "description": "Choose what to include, then save a .cfg file of this node's current settings.",
+        "action": "Export…",
+        "dialogTitle": "Eksport konfiguracji",
+        "dialogDescription": "Choose which parts of this node's settings go into the file.",
+        "confirm": "Eksportuj",
+        "pendingChanges": "Save or reset your unsaved changes before exporting, so the file matches what's on the node.",
+        "failed": "Couldn't export the profile"
+      },
+      "import": {
+        "label": "Import konfiguracji",
+        "description": "Pick a .cfg file and choose which of its parts to apply. Nothing is sent to the node yet: the changes are staged like any other edit, so you can review them in the configuration pages and then press Save, or Reset to discard them.",
+        "action": "Choose file…",
+        "dialogTitle": "Import konfiguracji",
+        "dialogDescription": "Only the parts this file contains can be selected.",
+        "confirm": "Stage changes",
+        "staged": "Profile staged",
+        "stagedDescription": "Review the changes, then press Save to write them to the node.",
+        "failed": "Import failed",
+        "invalidFile": "This file isn't a valid device profile.",
+        "invalidChannels": "The profile's channel URL is invalid; nothing was staged.",
+        "notConnected": "Connect a node before importing."
+      },
+      "fields": {
+        "longName": "Długa nazwa",
+        "shortName": "Skrócona nazwa",
+        "channelUrl": "Channels (channel URL)",
+        "config": "Konfiguracja",
+        "moduleConfig": "Ustawienia modułu",
+        "fixedPosition": "Fixed position",
+        "isUnmessagable": "Nie przyjmuje wiadomości",
+        "isLicensed": "Praca na licencji radioamatorskiej",
+        "privateKey": "Private key"
+      },
+      "privateKeyWarning": "The private key is your node's identity. Anyone with this file could impersonate the node and read its direct messages. Include it only for your own backup, and keep the file safe.",
+      "privateKeyExcludedNote": "Without the private key, this app keeps the importing node's own keys, but other clients may give that node a new key pair when they install the security settings.",
+      "privateKeyImportWarning": "Importing a private key replaces this node's identity. Other nodes will see it as the node the file came from.",
+      "notApplied": "Not applied on import",
+      "skipped": {
+        "title": "Not applied:",
+        "owner": "names (the node's user info hasn't loaded)",
+        "isLicensed": "licensed flag (use the User page to change ham mode)",
+        "security": "security (the node's current keys haven't loaded)",
+        "trafficManagement": "traffic management",
+        "ringtone": "ringtone",
+        "cannedMessages": "canned messages"
+      }
+    },
+    "cleanNodes": {
+      "title": "Clean node database",
+      "description": "Caution: this removes nodes from both the app and the node's database. Selections are additive.",
+      "olderThan": "Clean up nodes last seen older than {{count}} days",
+      "olderThanDescription": "Nodes never heard count as old. Your own node, favourites and ignored nodes are always kept.",
+      "onlyUnknown": "Wyczyść tylko nieznane węzły",
+      "onlyUnknownDescription": "Unknown nodes are ones that never sent their user info (no long name).",
+      "queued": "{{count}} nodes queued for deletion",
+      "queued_one": "{{count}} node queued for deletion",
+      "queued_other": "{{count}} nodes queued for deletion",
+      "none": "No nodes match.",
+      "cleanNow": "Clean now",
+      "confirmTitle": "Clean node database?",
+      "confirmDescription": "Remove {{count}} nodes from the app and the node's database. This can't be undone.",
+      "confirmDescription_one": "Remove {{count}} node from the app and the node's database. This can't be undone.",
+      "confirmDescription_other": "Remove {{count}} nodes from the app and the node's database. This can't be undone.",
+      "done": "Removed {{count}} nodes",
+      "done_one": "Removed {{count}} node",
+      "done_other": "Removed {{count}} nodes",
+      "failed": "{{count}} could not be removed"
+    },
+    "debug": {
+      "title": "Device logs",
+      "description": "Log records the node has sent since this page was opened. The node only sends them when \"Debug log API\" is enabled on the Security page; they aren't stored, so leaving this page clears them.",
+      "securityLink": "Open Security settings",
+      "search": "Filter logs",
+      "clear": "Czyść",
+      "export": "Eksportuj",
+      "empty": "No log records yet.",
+      "noMatch": "No log records match the filter.",
+      "count": "{{shown}} of {{total}} records",
+      "capped": "Only the latest {{max}} records are kept."
+    },
+    "app": {
+      "appearance": "Appearance",
+      "appearanceDescription": "These settings are stored in this browser only.",
+      "theme": "Motyw",
+      "themeDescription": "Light, dark, or follow the system setting.",
+      "language": "Język",
+      "languageDescription": "The language of the app.",
+      "navigation": "Nawigacja",
+      "navigationDescription": "How the app brings you back to where you were.",
+      "reopenLastConversation": "Reopen the last conversation",
+      "reopenLastConversationDescription": "Messages opens the conversation you last had open on this radio, including after a reload. Turn off to start at the chat list; this also forgets the saved conversations.",
+      "build": "Build",
+      "buildDescription": "This web client's version and the commit it was built from. Include them when you report a problem.",
+      "version": "Wersja",
+      "commit": "Commit",
+      "notAvailable": "Not available"
+    },
+    "about": {
+      "whatIs": "What is Meshtastic?",
+      "whatIsDescription": "An open source, off-grid, decentralized mesh network that runs on affordable, low-power radios.",
+      "github": "GitHub repository",
+      "githubDescription": "Source code, issues and releases of this app.",
+      "website": "Website",
+      "documentation": "Documentation",
+      "license": "License",
+      "licenseDescription": "GNU General Public License v3.0",
+      "needHardware": "Need hardware?",
+      "needHardwareDescription": "Meshtastic needs a compatible device. See the supported devices to find one.",
+      "devices": "Supported devices",
+      "copyright": "Meshtastic® Copyright Meshtastic LLC",
+      "licenseNotice": "Free software under the GNU General Public License v3, with no warranty. You may redistribute it under the same license.",
+      "poweredBy": "Hosting by <0>▲ Vercel</0>. Meshtastic® is a registered trademark of Meshtastic LLC.",
+      "cookies": "Cookies",
+      "cookiesDescription": "Review or change which cookies this site may use.",
+      "cookiesAction": "Cookie settings"
+    }
+  },
+  "tabLock": {
+    "title": "Meshtastic is open in another tab",
+    "description": "Only one tab can use your radio and saved data at a time. Use it here to move Meshtastic to this tab and disconnect the other one.",
+    "useHere": "Use here",
+    "claiming": "Switching to this tab…"
+  },
+  "primitives": {
+    "bytesUsed": "{{used}} of {{limit}} bytes used",
+    "charsUsed": "{{used}} of {{limit}} characters used",
+    "overLimit": "Over the limit",
+    "online": "Online",
+    "offline": "Offline",
+    "connecting": "Łączenie",
+    "error": "Błąd",
+    "unread_one": "{{count}} unread message",
+    "unread_other": "{{count}} unread messages",
+    "breadcrumb": "Breadcrumb",
+    "stepOf": "Step {{current}} of {{total}}",
+    "stepOfNamed": "Step {{current}} of {{total}} · {{name}}",
+    "progress": "Progress",
+    "unsavedChanges": "Niezapisane zmiany",
+    "typeToConfirm": "Type {{text}} to confirm",
+    "shortcut": "Keyboard shortcut: {{keys}}",
+    "share": "Udostępnij",
+    "shareFailed": "Couldn't open the share sheet: {{message}}"
+  },
+  "shell": {
+    "appNavigation": "Aplikacja",
+    "messagesUnread_one": "Messages, {{count}} unread",
+    "messagesUnread_other": "Messages, {{count}} unread",
+    "nodesCount_one": "Nodes ({{count}})",
+    "nodesCount_other": "Nodes ({{count}})",
+    "chats": "Chats",
+    "commandMenu": "Command menu",
+    "cookieSettings": "Cookie settings",
+    "deviceWithStatus": "Device {{name}}, {{status}}",
+    "statusConnected": "Połączony",
+    "statusConnecting": "Connecting…",
+    "statusConfiguring": "Syncing with device…",
+    "statusError": "Connection error",
+    "transportSerial": "Seryjny",
+    "transportBluetooth": "Bluetooth",
+    "transportHttp": "HTTP",
+    "connectedVia": "Connected via {{transport}}",
+    "notConnected": "Rozłączony",
+    "power": "Zasilanie",
+    "batteryLevel": "{{level}}% battery",
+    "volts": "{{value}} V",
+    "firmwareShort": "fw {{version}}",
+    "channelUtilization": "Channel util.",
+    "airUtilTx": "Air time TX",
+    "percent": "{{value}}%",
+    "deviceSettings": "Ustawienia urządzenia",
+    "reboot": "Uruchom ponownie",
+    "managedUnavailable": "Radio is managed",
+    "directlyConnected": "Directly connected devices",
+    "remotelyManaged": "Remotely managed",
+    "manageRemotely": "Manage {{name}} remotely",
+    "checkAccess": "Check access",
+    "checkingAccess": "Checking…",
+    "checkAccessOn": "Check admin access on {{name}}",
+    "checkingAccessOn": "Checking admin access on {{name}}",
+    "activeDevice": "Aktywny",
+    "managingDevice": "Managing",
+    "managingVia": "{{name}}, remotely managed via {{radio}}",
+    "viaRadio": "Remotely managed via {{radio}}",
+    "switchToDevice": "Switch to {{name}}",
+    "connectAnother": "Connect another device",
+    "connectAnotherHint": "Bluetooth, Serial or HTTP. Each device keeps its own chats and nodes.",
+    "details": "Szczegóły",
+    "resizeDetails": "Resize {{name}}",
+    "footer": {
+      "poweredBy": "Powered by <0>▲ Vercel</0>",
+      "trademark": "Meshtastic® is a registered trademark of Meshtastic LLC.",
+      "legal": "Legal Information"
+    }
   }
 }

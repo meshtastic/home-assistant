@@ -1,38 +1,73 @@
 {
   "maplibre": {
-    "GeolocateControl.FindMyLocation": "Find my location",
-    "NavigationControl.ZoomIn": "Zoom in",
-    "NavigationControl.ZoomOut": "Zoom out",
-    "CooperativeGesturesHandler.WindowsHelpText": "Use Ctrl + scroll to zoom the map",
-    "CooperativeGesturesHandler.MacHelpText": "Use ⌘ + scroll to zoom the map",
-    "CooperativeGesturesHandler.MobileHelpText": "Use two fingers to move the map"
-  },
-  "layerTool": {
-    "nodeMarkers": "Show nodes",
-    "directNeighbors": "Show direct connections",
-    "remoteNeighbors": "Show remote connections",
-    "positionPrecision": "Show position precision",
-    "traceroutes": "Show traceroutes",
-    "waypoints": "Show waypoints"
-  },
-  "mapMenu": {
-    "locateAria": "Locate my node",
-    "layersAria": "Change map style"
+    "GeolocateControl.FindMyLocation": "Znajdź moją lokalizację",
+    "NavigationControl.ZoomIn": "Powiększ",
+    "NavigationControl.ZoomOut": "Oddal",
+    "CooperativeGesturesHandler.WindowsHelpText": "Użyj Ctrl + przewijania, aby powiększyć mapę",
+    "CooperativeGesturesHandler.MacHelpText": "Użyj ⌘ + przewiń, aby powiększyć mapę",
+    "CooperativeGesturesHandler.MobileHelpText": "Użyj dwóch palców, aby przesunąć mapę"
   },
   "waypointDetail": {
     "edit": "Edytuj",
-    "description": "Description:",
-    "createdBy": "Edited by:",
-    "createdDate": "Created:",
-    "updated": "Updated:",
-    "expires": "Expires:",
-    "distance": "Distance:",
-    "bearing": "Absolute bearing:",
-    "lockedTo": "Locked by:",
-    "latitude": "Latitude:",
-    "longitude": "Longitude:"
+    "details": "Waypoint details",
+    "description": "Opis:",
+    "createdBy": "Edytowany przez:",
+    "createdDate": "Utworzono:",
+    "updated": "Zaktualizowane:",
+    "expires": "Wygasa:",
+    "distance": "Odległość: ",
+    "bearing": "Bezwzględny kierunek:",
+    "lockedTo": "Zablokowany przez:",
+    "latitude": "Szerokość geograficzna:",
+    "longitude": "Długość geograficzna:"
   },
-  "myNode": {
-    "tooltip": "This device"
+  "page": {
+    "title": "Mapa",
+    "nodesWithPosition_one": "{{count}} node with position",
+    "nodesWithPosition_other": "{{count}} nodes with position",
+    "findLabel": "Find a node on the map",
+    "findPlaceholder": "Find a node",
+    "nodeListLabel": "Nodes on map",
+    "showNodes": "Węzeł",
+    "noPositions": "No node has shared a position yet.",
+    "noMatches": "No nodes match."
+  },
+  "layers": {
+    "title": "Layers",
+    "open": "Map layers",
+    "nodeMarkers": "Węzeł",
+    "directNeighbors": "Direct links",
+    "remoteNeighbors": "Neighbor links",
+    "waypoints": "Waypoints",
+    "positionPrecision": "Precision circles",
+    "heatmap": "Heatmap",
+    "heatmapMode": "Heatmap mode",
+    "density": "Density",
+    "snr": "SNR:"
+  },
+  "controls": {
+    "label": "Map controls",
+    "center": "Center on my device",
+    "zoomIn": "Powiększ",
+    "zoomOut": "Oddal"
+  },
+  "selected": {
+    "close": "Zamknij",
+    "traceroute": "Pokaż trasę",
+    "moreDetails": "Node details",
+    "altitude": "{{value}} m altitude"
+  },
+  "pins": {
+    "expandStack_one": "Show {{count}} more node here",
+    "expandStack_other": "Show {{count}} more nodes here"
+  },
+  "snrTooltip": {
+    "label": "SNR:",
+    "unit": "dB"
+  },
+  "loadError": {
+    "title": "The map couldn't load",
+    "description": "Its code failed to download. This can happen after an update or while offline. Reload to try again.",
+    "reload": "Odśwież"
   }
 }
