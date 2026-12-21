@@ -15,11 +15,7 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import async_fire_time_changed
 
 from custom_components.meshtastic import device_tracker
-from custom_components.meshtastic.api import (
-    EVENT_MESHTASTIC_API_PACKET,
-    EVENT_MESHTASTIC_API_POSITION,
-    EVENT_MESHTASTIC_API_TEXT_MESSAGE,
-)
+from custom_components.meshtastic.api import EVENT_MESHTASTIC_API_PACKET, EVENT_MESHTASTIC_API_POSITION
 from custom_components.meshtastic.const import DOMAIN
 
 from .conftest import GATEWAY_NUM, PEER_NUM, make_node
@@ -150,19 +146,17 @@ async def test_tracker_recovers_on_live_text_from_peer(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert _tracker_state(hass, entry, PEER_NUM) == STATE_UNKNOWN
+    # a live text packet, as the generic packet event reports it
     hass.bus.async_fire(
-        EVENT_MESHTASTIC_API_TEXT_MESSAGE,
+        EVENT_MESHTASTIC_API_PACKET,
         {
             "config_entry_id": entry.entry_id,
             "node": PEER_NUM,
             "data": {
                 "from": PEER_NUM,
-                "store_forward": False,
-                "gateway": GATEWAY_NUM,
-                "to": {"node": None, "channel": 0},
-                "message": "hi",
+                "rxTime": int(dt_util.utcnow().timestamp()),
+                "decoded": {"portnum": "TEXT_MESSAGE_APP"},
             },
-            "message_id": 1,
         },
     )
     await hass.async_block_till_done()
@@ -272,3 +266,32 @@ async def test_replayed_stored_position_does_not_refresh_last_heard(
     )
     await hass.async_block_till_done()
     assert _tracker_state(hass, entry, PEER_NUM) not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+
+
+async def test_replayed_telemetry_packet_does_not_refresh_but_live_repeat_does(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    """
+    Packet rxTime, not payload equality, tells a replay from a live repeat.
+
+    Firmware replays stored telemetry after a reconnect with its original
+    rxTime; a live repeat of identical metrics carries a current one and
+    must keep the tracker known.
+    """
+    heard_at = dt_util.utcnow() - timedelta(hours=3)
+    fake_client.nodes[PEER_NUM] = make_node(PEER_NUM, "Peer", position=POSITION, lastHeard=int(heard_at.timestamp()))
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _tracker_state(hass, entry, PEER_NUM) == STATE_UNKNOWN
+
+    for rx_time, expected_known in ((int(heard_at.timestamp()), False), (int(dt_util.utcnow().timestamp()), True)):
+        hass.bus.async_fire(
+            EVENT_MESHTASTIC_API_PACKET,
+            {
+                "config_entry_id": entry.entry_id,
+                "node": PEER_NUM,
+                "data": {"from": PEER_NUM, "rxTime": rx_time, "decoded": {"portnum": "TELEMETRY_APP"}},
+            },
+        )
+        await hass.async_block_till_done()
+        assert (_tracker_state(hass, entry, PEER_NUM) != STATE_UNKNOWN) is expected_known

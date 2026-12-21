@@ -23,7 +23,6 @@ from .api import (
     EVENT_MESHTASTIC_API_PACKET,
     EVENT_MESHTASTIC_API_POSITION,
     EVENT_MESHTASTIC_API_TELEMETRY,
-    EVENT_MESHTASTIC_API_TEXT_MESSAGE,
     EventMeshtasticApiTelemetryType,
     MeshtasticApiClientError,
 )
@@ -116,9 +115,6 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         )
         self._remove_event_listeners.append(hass.bus.async_listen(EVENT_MESHTASTIC_API_TELEMETRY, self._api_telemetry))
         self._remove_event_listeners.append(hass.bus.async_listen(EVENT_MESHTASTIC_API_POSITION, self._api_position))
-        self._remove_event_listeners.append(
-            hass.bus.async_listen(EVENT_MESHTASTIC_API_TEXT_MESSAGE, self._api_text_message)
-        )
         self._remove_event_listeners.append(hass.bus.async_listen(EVENT_MESHTASTIC_API_PACKET, self._api_packet))
 
     async def async_shutdown(self) -> None:
@@ -215,23 +211,11 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             incoming["lastHeard"] = known
 
     @meshtastic_api_event_callback
-    async def _api_text_message(self, node_id: int, data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
-        # a Store & Forward replay is history, not evidence the sender is in range now
-        if data.get("store_forward"):
-            return
-        sender = data.get("from")
-        if not isinstance(sender, int) or sender not in self.data:
-            return
-        updated = deepcopy(self.data)
-        if self._touch_last_heard(updated, sender):
-            self.async_set_updated_data(updated)
-
-    @meshtastic_api_event_callback
     async def _api_packet(self, node_id: int, data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
         """
         Record receipt of any live packet, whatever its type.
 
-        The typed handlers above cover text/telemetry/position, but a peer can
+        The typed handlers above cover telemetry/position, but a peer can
         stay active on other traffic (detection sensor, waypoint, beacon, ...)
         whose packets may carry rx_time=0, so the radio DB never advances
         lastHeard for them. The generic packet event is the receipt evidence
@@ -241,21 +225,29 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         decoded = data.get("decoded") or {}
         if decoded.get("portnum") in ("STORE_FORWARD_APP", 65):
             return
-        if decoded.get("portnum") in ("POSITION_APP", "TELEMETRY_APP", 3, 67):
-            # the typed handlers judge these by their own timestamps; firmware
-            # replays stored copies after a reconnect, and receipt here would
-            # mark a long-gone node fresh
+        # rxTime is when the gateway actually received the packet. Firmware
+        # 2.8 replays stored position/telemetry packets after a reconnect;
+        # those keep their original rxTime, so touching lastHeard with it
+        # never marks a long-gone node fresh, while a live packet -- even one
+        # whose payload is identical to the last -- advances it to now.
+        rx_time = data.get("rxTime")
+        if isinstance(rx_time, int) and rx_time > 0:
+            heard_at: int | None = rx_time
+        elif decoded.get("portnum") in ("POSITION_APP", "TELEMETRY_APP", 3, 67):
+            # no rxTime to tell a live packet from a replayed stored copy;
+            # the typed handlers judge these by their payload timestamps
             return
+        else:
+            # the gateway could not timestamp this packet (rx_time=0), so
+            # receipt itself is the evidence the node was heard now
+            heard_at = None
         # a busy mesh delivers packets constantly; freshness only needs
         # minute-level resolution against a two-hour deadline, and every touch
         # republishes coordinator data to all entities
         if (self.data[node_id].get("lastHeard") or 0) >= int(time.time()) - 60:
             return
         updated = deepcopy(self.data)
-        # rxTime is when the gateway actually received the packet; a replayed
-        # packet keeps its original time and must not refresh lastHeard
-        rx_time = data.get("rxTime")
-        if self._touch_last_heard(updated, node_id, rx_time if isinstance(rx_time, int) else None):
+        if self._touch_last_heard(updated, node_id, heard_at):
             self.async_set_updated_data(updated)
 
     @meshtastic_api_event_callback
@@ -292,16 +284,17 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             self._logger.warning("Unsupported telemetry type %s", telemetry_type)
             return
 
+        # lastHeard is not stamped here: firmware replays stored telemetry
+        # after a reconnect, and payload equality cannot tell that from a
+        # live repeat. The packet handler touches lastHeard with the
+        # packet's rxTime, which can.
         new_metrics = data
         existing_metrics = self.data[node_id].get(metric_type, None)
-        updated = deepcopy(self.data)
-        # identical metrics are the stored copy firmware replays after a
-        # reconnect, not evidence the node was heard now
-        touched = existing_metrics != new_metrics and self._touch_last_heard(updated, node_id)
-        if existing_metrics == new_metrics and not touched:
+        if existing_metrics == new_metrics:
             self._logger.debug("Received telemetry identical to existing metrics, ignoring event")
             return
 
+        updated = deepcopy(self.data)
         updated[node_id][metric_type] = new_metrics
         self.async_set_updated_data(updated)
 
@@ -316,13 +309,16 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         existing_position = self.data[node_id].get("position", {})
         updated = deepcopy(self.data)
         # judge by the position's own timestamp: a stored position replayed
-        # after a reconnect carries its original time. Without one, only a
-        # changed position counts as heard now; an identical copy is a replay.
+        # after a reconnect carries its original time. Without one, receipt
+        # alone cannot tell live from replay, so lastHeard is left to the
+        # packet handler's rxTime; payload equality must not decide it,
+        # or a stationary node repeating its position would go stale.
         position_time = data.get("time")
-        if isinstance(position_time, int) and position_time > 0:
-            touched = self._touch_last_heard(updated, node_id, position_time)
-        else:
-            touched = existing_position != new_position and self._touch_last_heard(updated, node_id)
+        touched = (
+            isinstance(position_time, int)
+            and position_time > 0
+            and self._touch_last_heard(updated, node_id, position_time)
+        )
         if existing_position == new_position and not touched:
             self._logger.debug("Received position identical to existing position, ignoring event")
             return
