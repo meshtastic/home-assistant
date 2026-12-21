@@ -384,8 +384,12 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
     new_filter_nodes = []
     for el in filter_nodes:
         num = followed.get(el["id"], el["id"])
+        # a different key at an unmoved number is a different radio: keep the recorded
+        # identity instead of linking the selection to the replacement
         key = (
-            node_public_key(nodes.get(num))
+            el.get("public_key")
+            if num == el["id"] and el.get("public_key")
+            else node_public_key(nodes.get(num))
             or node_public_key(nodes.get(renumbered.get(el["id"], el["id"])))
             or el.get("public_key")
         )
@@ -446,20 +450,24 @@ async def _async_keep_notify_node_keys(  # noqa: PLR0912, PLR0913
     keys: dict[int, str] = {}
     for num, key in stored_keys.items():
         mapped = followed.get(num, num)
-        keys[mapped] = node_public_key(nodes.get(mapped)) or node_public_key(nodes.get(num)) or key
+        # an unmoved number keeps its recorded key: a different key there is a
+        # different radio, and recording it would link it to the existing entity
+        keys[mapped] = (
+            key if mapped == num else node_public_key(nodes.get(mapped)) or node_public_key(nodes.get(num)) or key
+        )
     for num in notify_entity_nums:
-        if entity_key := node_public_key(nodes.get(num)):
+        if num not in keys and (entity_key := node_public_key(nodes.get(num))):
             keys[num] = entity_key
     stale_nums = stale_renumbered_nums(nodes)
     if notify_mode == ConfigOptionNotifyPlatformNodes.ALL:
         # every node in the DB gets a notify entity from the platform setup that follows,
         # except a stale pre-renumber entry the DB still holds next to its canonical twin
         for num, node in nodes.items():
-            if num not in stale_nums and (node_key := node_public_key(node)):
+            if num not in keys and num not in stale_nums and (node_key := node_public_key(node)):
                 keys[num] = node_key
     elif notify_mode == ConfigOptionNotifyPlatformNodes.SELECTED:
         for num in selected_nums:
-            if selected_key := node_public_key(nodes.get(num)):
+            if num not in keys and (selected_key := node_public_key(nodes.get(num))):
                 keys[num] = selected_key
 
     # a key is only worth keeping while its notify entity exists, or the platform will recreate

@@ -108,7 +108,9 @@ async def async_setup_entry(  # noqa: C901, PLR0915
     @callback
     def record_notify_node_keys(new_keys: Mapping[int, str]) -> None:
         nonlocal notify_node_keys_dirty
-        changed = {num: key for num, key in new_keys.items() if notify_node_keys.get(num) != key}
+        # a different key at a known number is a different radio, not this entity's peer:
+        # recording it would carry the existing automation to the replacement on renumber
+        changed = {num: key for num, key in new_keys.items() if num not in notify_node_keys}
         if changed:
             notify_node_keys.update(changed)
             notify_node_keys_dirty = True
@@ -172,6 +174,17 @@ async def async_setup_entry(  # noqa: C901, PLR0915
             ):
                 return False
         entity_registry.async_update_entity(entity_id, new_unique_id=f"meshtastic_node_{node_id}")
+        # the selection follows a live move too, or the next setup instantiates neither number
+        filter_nodes = config_entry.options.get(CONF_OPTION_FILTER_NODES, [])
+        moved_key = notify_node_keys.get(old_num)
+        new_filter_nodes = [
+            {**el, "id": node_id} if el["id"] == old_num and el.get("public_key") in (None, moved_key) else el
+            for el in filter_nodes
+        ]
+        if new_filter_nodes != filter_nodes:
+            hass.config_entries.async_update_entry(
+                config_entry, options={**config_entry.options, CONF_OPTION_FILTER_NODES: new_filter_nodes}
+            )
         # the kept key follows the move, so the next setup does not try to move it again
         if key := notify_node_keys.pop(old_num, None):
             notify_node_keys.pop(node_id, None)
@@ -195,9 +208,40 @@ async def async_setup_entry(  # noqa: C901, PLR0915
         # that exact record, so an overlapping change cannot redirect it onto a successor.
         # The loaded owner's pending keys count, not only its persisted store
         owner_keys = await async_owner_notify_node_keys(hass, owner_id) if owner_id else {}
-        if owner_keys.get(old_num) == key and _move_notify_entity(
-            old_num, node_id, long_name, expected_entity_id=entity_id, expected_owner_id=owner_id
+        owner = hass.config_entries.async_get_entry(owner_id) if owner_id else None
+        owner_refused = getattr(getattr(owner, "runtime_data", None), "refused_renumbers", {}) if owner else {}
+        owner_collision = owner is not None and (
+            owner_refused.get(old_num) == node_id
+            or dr.async_get(hass).async_get_device_by_identifier((DOMAIN, str(node_id)), owner.entry_id) is not None
+        )
+        if (
+            not owner_collision
+            and owner_keys.get(old_num) == key
+            and _move_notify_entity(
+                old_num, node_id, long_name, expected_entity_id=entity_id, expected_owner_id=owner_id
+            )
         ):
+            # the owner's recovery record follows its entity, or its next reload can
+            # discard the old-number key and lose the evidence for the moved entity
+            if owner is not None:
+                live_keys = getattr(getattr(owner, "runtime_data", None), "notify_node_keys", None)
+                if isinstance(live_keys, dict):
+                    live_keys.pop(old_num, None)
+                    live_keys[node_id] = key
+                    delay_save_notify_node_keys(notify_node_key_store(hass, owner.entry_id), live_keys)
+                else:
+                    owner_keys.pop(old_num, None)
+                    owner_keys[node_id] = key
+                    await async_save_notify_node_keys(hass, owner.entry_id, owner_keys)
+                owner_filter = owner.options.get(CONF_OPTION_FILTER_NODES, [])
+                new_owner_filter = [
+                    {**el, "id": node_id} if el["id"] == old_num and el.get("public_key") in (None, key) else el
+                    for el in owner_filter
+                ]
+                if new_owner_filter != owner_filter:
+                    hass.config_entries.async_update_entry(
+                        owner, options={**owner.options, CONF_OPTION_FILTER_NODES: new_owner_filter}
+                    )
             if should_create_node(node_id):
                 _add_or_update_node_entity(node_id, long_name)
         elif should_create_node(node_id):

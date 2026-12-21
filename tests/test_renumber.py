@@ -1011,3 +1011,38 @@ async def test_a_shared_move_uses_the_loaded_owners_pending_keys(hass: HomeAssis
 
     assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}") is None
     assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{NEW_PEER}") == entity_id
+
+
+@pytest.mark.usefixtures("fake_client")
+async def test_a_replacement_radio_at_the_same_number_does_not_inherit_the_notify_entity(
+    hass: HomeAssistant,
+) -> None:
+    # a different key at a known number is a different radio: recording it would carry the
+    # existing automation to the replacement when the replacement later renumbers
+    entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": GATEWAY_NUM, "name": "Gateway"}]})
+    entry.add_to_hass(hass)
+    entity_registry = er.async_get(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}")
+    assert entity_id is not None
+
+    replacement_key = base64.b64encode(bytes(range(200, 232))).decode()
+    replacement_num = canonical(replacement_key)
+    for num in (PEER_NUM, replacement_num):
+        hass.bus.async_fire(
+            EVENT_MESHTASTIC_API_NODE_UPDATED,
+            {
+                ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID: entry.entry_id,
+                ATTR_EVENT_MESHTASTIC_API_NODE: num,
+                ATTR_EVENT_MESHTASTIC_API_DATA: make_node(num, "Replacement", replacement_key),
+            },
+        )
+        await hass.async_block_till_done()
+
+    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}") == entity_id
+    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{replacement_num}") != entity_id
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    keys = await async_load_notify_node_keys(hass, entry.entry_id)
+    assert keys.get(PEER_NUM) == PEER_KEY
