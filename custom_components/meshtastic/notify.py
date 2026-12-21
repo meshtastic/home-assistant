@@ -370,7 +370,8 @@ def _async_name_node_entities(
             entity.async_write_ha_state()
 
 
-async def _add_node_entities(  # noqa: PLR0913
+@callback
+async def _add_node_entities( # noqa: PLR0913
     hass: HomeAssistant,
     config_entry: MeshtasticConfigEntry,
     platform: EntityPlatform,

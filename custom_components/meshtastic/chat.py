@@ -1058,6 +1058,9 @@ class MeshtasticChat:
             "entity_id": entity_id,
             "device_id": device.id if device else None,
             "from_name": from_name,
+            "from_id": message["from_user_id"],
+            "from_short_name": message.get("from_short"),
+            "from_long_name": message["from_name"],
             "pki": channel_index is None,
             "message": message["text"],
         }
