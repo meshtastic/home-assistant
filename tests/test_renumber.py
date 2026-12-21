@@ -197,7 +197,8 @@ async def test_another_radio_behind_the_same_connection_is_not_taken_for_a_renum
 
 
 async def test_an_unselected_gateway_keeps_its_named_device_across_setups(
-    hass: HomeAssistant, fake_client: FakeClient  # noqa: ARG001
+    hass: HomeAssistant,
+    fake_client: FakeClient,  # noqa: ARG001
 ) -> None:
     entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer"}]})
     entry.add_to_hass(hass)
@@ -224,5 +225,3 @@ async def test_an_unselected_gateway_keeps_its_named_device_across_setups(
     assert again.name == "Gateway"
     assert again.serial_number == gateway.serial_number
     assert again.sw_version == gateway.sw_version
-
-
