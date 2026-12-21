@@ -512,7 +512,8 @@ checks which devices a release supports using `meshtastic.github.io` or `release
 - A radio serves one phone-API client at a time. The Meshtastic phone apps and other tools can only connect while this integration is not using the radio, unless you enable the [web client](#meshtastic-web-client) or the TCP proxy and connect through it.
 - Messages are sent and received through the gateway radio only. Nodes the gateway does not hear are not reachable.
 - Waypoint geofence enter and exit are evaluated by the device and are not reported as events.
-- The TCP proxy has no authentication: anyone who can reach its port controls the gateway. Advertising the proxy over zeroconf is off by default and can be turned on in the integration options.
+- The TCP proxy has no authentication: anyone who can reach its port controls the gateway.
+- Advertising the TCP proxy over zeroconf is off by default and can be turned on in the integration options.
 - A TCP gateway sends nothing when it restarts. When Home Assistant, the web client or a TCP proxy client changes the gateway's settings or asks it to restart, Home Assistant checks the connection a few seconds after the restart is due instead of waiting for its five-minute heartbeat. While the gateway reconnects, Home Assistant skips these checks and heartbeats, including between retries. If reading the settings fails, the next attempt opens a fresh connection.
 
 ## Troubleshooting
