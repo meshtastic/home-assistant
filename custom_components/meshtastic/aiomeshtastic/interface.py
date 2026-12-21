@@ -1148,9 +1148,7 @@ class MeshInterface:
                 force_reconnect = True
                 # The packet loop is not listening during recovery, so apply the bootstrap here.
                 configured = await asyncio.wait_for(
-                    self._connection.request_config(
-                        minimal=self.no_nodes, on_packet=self._process_config_packet
-                    ),
+                    self._connection.request_config(minimal=self.no_nodes, on_packet=self._process_config_packet),
                     timeout=60,
                 )
             except asyncio.CancelledError:
