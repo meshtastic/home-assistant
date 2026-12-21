@@ -367,8 +367,7 @@ class MeshtasticChat:
 
         from_id = data.get("from")
         to = data.get("to") or {}
-        # a live copy after its replay is already in history as the replay;
-        # it is the live occurrence for automations, not a second chat message
+        # a live copy after its replay is already in history as the replay
         if from_id is None or data.get("live_after_replay"):
             return
 
@@ -381,45 +380,36 @@ class MeshtasticChat:
         else:
             return
 
-        packet_id = event.data.get("message_id") or None  # 0 is no id, as with reply_id
+        packet_id = event.data.get("message_id")
         if packet_id is not None:
             recent = self._conversations.get(conversation, [])[-CHAT_DEDUPLICATE_WINDOW:]
-            if any(
-                m.get("packet_id") == packet_id
-                and m.get("from") == from_id
-                and m.get("text") == data.get("message", "")
-                for m in recent
-            ):
+            if any(m.get("packet_id") == packet_id and m.get("from") == from_id for m in recent):
                 return
 
         long_name, short_name, user_id = self._node_names(from_id)
         reply_id = data.get("reply_id")
         quoted = self._find_message(conversation, packet_id=reply_id) if reply_id else None
-        message: dict[str, Any] = {
-            "id": uuid.uuid4().hex,
-            "packet_id": packet_id,
-            "reply_to": reply_id,
-            "reply_preview": self._reply_preview(quoted),
-            "ts": time.time(),
-            "direction": "in",
-            "from": from_id,
-            "from_user_id": user_id,
-            "from_name": long_name,
-            "from_short": short_name,
-            "text": data.get("message", ""),
-            "status": MessageStatus.RECEIVED,
-            # the event reports 0 for a packet without signal info (e.g. relayed through MQTT)
-            "snr": data.get("rx_snr") or None,
-            "rssi": data.get("rx_rssi") or None,
-            "hops": data.get("hops_away"),
-        }
-        if data.get("store_forward"):
-            # replayed by a Store & Forward server after the gateway missed it;
-            # ts stays the arrival time so history order holds; rx_time is unknown
-            # for a replay (the original receive time is not transmitted)
-            message["store_forward"] = True
-            message["rx_time"] = data.get("rx_time")
-        self._append(conversation, message)
+        self._append(
+            conversation,
+            {
+                "id": uuid.uuid4().hex,
+                "packet_id": packet_id,
+                "reply_to": reply_id,
+                "reply_preview": self._reply_preview(quoted),
+                "ts": time.time(),
+                "direction": "in",
+                "from": from_id,
+                "from_user_id": user_id,
+                "from_name": long_name,
+                "from_short": short_name,
+                "text": data.get("message", ""),
+                "status": MessageStatus.RECEIVED,
+                # the event reports 0 for a packet without signal info (e.g. relayed through MQTT)
+                "snr": data.get("rx_snr") or None,
+                "rssi": data.get("rx_rssi") or None,
+                "hops": data.get("hops_away"),
+            },
+        )
 
     def _find_message(
         self, conversation: str, *, message_id: str | None = None, packet_id: int | None = None
@@ -1069,6 +1059,9 @@ class MeshtasticChat:
             "entity_id": entity_id,
             "device_id": device.id if device else None,
             "from_name": from_name,
+            "from_id": message["from_user_id"],
+            "from_short_name": message.get("from_short"),
+            "from_long_name": message["from_name"],
             "pki": channel_index is None,
             "message": message["text"],
         }

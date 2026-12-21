@@ -79,6 +79,10 @@ A gateway is any Meshtastic radio the integration can reach with the phone API, 
 | Bluetooth LE | Any radio with Bluetooth, directly or through a [Bluetooth Proxy](https://esphome.io/components/bluetooth_proxy.html) |
 | Serial (USB) | Radios on a USB port of the Home Assistant host, including nRF52 boards that have no TCP |
 
+On Home Assistant OS, an app running `meshtasticd` can announce its TCP gateway through Supervisor. Install the Meshtastic integration, then open **Settings > Devices & services** and confirm the discovered gateway. The integration waits for confirmation before connecting, since a second client can disconnect the first. Confirming a moved TCP gateway updates its host and port when the node number matches and any known public key is present and unchanged. If its number also changed, a matching key directs you to **Reconfigure** on the existing entry. Existing Bluetooth and serial connections are kept. If the app does not announce itself, use manual TCP setup.
+
+App authors can list `meshtastic` under `discovery` in the app's `config.yaml` and [send a discovery message](https://contributors.home-assistant.io/apps/guides/services-discovery/#send-a-discovery-message) when the gateway is ready. Send `{"service":"meshtastic","config":{"port":4403}}` to `POST /discovery`. The port defaults to 4403. The integration uses the app's internal hostname from Supervisor, so no host port mapping is needed.
+
 A Bluetooth connection never starts by pairing. When the radio rejects the first read, write or notification subscription with a GATT authentication or encryption error, the integration asks the Bluetooth backend to pair once and retries that operation once. If pairing fails, or the retry still reports an authentication or encryption error, the connection error names pairing as the cause. Radios without a PIN never see a pairing request. Home Assistant has no screen to enter a PIN, so pairing completes only where the backend already holds the key or the proxy supplies it:
 
 - **No PIN:** works on a local adapter and through a Bluetooth Proxy.
@@ -142,10 +146,7 @@ Gateway nodes offer more triggers than other nodes. You can further refine the t
 sent/received on a particular channel or as direct message.
 
 In the automation, `trigger.event.data` holds the message's `message`, `message_id`, `reply_id` (empty unless it
-is a reply) and `is_reaction`, so an action can reply or react to it. It also holds `store_forward`, `live_after_replay`,
-`original_id` and `rx_time`. Device triggers are live-only: a message replayed by a Store &
-Forward server does not fire them, so existing automations never act on history they did not opt
-into. Replays still appear in Mesh Chat and the logbook, and on the text message event below.
+is a reply) and `is_reaction`, so an action can reply or react to it.
 
 For anything the device triggers don't cover, use the [events](#events) below with a "Manual Events" trigger.
 
@@ -168,30 +169,21 @@ node: 1127918844          # node number the event is about (the sender for packe
 data: {...}               # event specific, see below
 ```
 
-Packet based events also carry `message_id`, the mesh packet id. A message replayed by a
-Store & Forward server fires the same text message event with `store_forward` true, `original_id`
-the original packet id; `rx_time` is null, because the original receive time is not transmitted
-with a replay. `message_id` is that original id. A replay of a message already delivered live is
-not fired again, and neither is a repeated replay, including after a restart, for as long as the
-message is still in the deduplication cache (the last 4096 delivered messages per gateway; once
-evicted, a replay fires again). If the replay arrives first and the live copy follows, the live
-copy still fires with `store_forward` false and `live_after_replay` true, so live-only automations
-and device triggers see the live occurrence; it is not logged or added to Mesh Chat a second time.
-Event automations that should only act on live messages must exclude `store_forward` true. On an
-ordinary live message `store_forward` and `live_after_replay` are false and `original_id` is null. Inside `data`, `to` is
+Packet based events also carry `message_id`, the mesh packet id. Inside `data`, `to` is
 `{node: <number>, channel: null}` for a direct message and `{node: null, channel: <index>}` for a
 channel broadcast; the channel index is the gateway's own.
 
 | Event | Fired when | `data` |
 | --- | --- | --- |
-| `meshtastic_api_text_message` | a text message is received | `from`, `from_id` (`!xxxxxxxx`), `to`, `gateway`, `message`, `hops_away` (null when unknown), `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi`, `via_mqtt`, `xeddsa_signed`, `reply_id`, `is_reaction`, `rx_time`, `store_forward`, `original_id`, `live_after_replay` |
-| `meshtastic_api_text_message_out` | the gateway sends a text message | `from` (the gateway), `to`, `gateway`, `message`, `reply_id`, `is_reaction` |
+| `meshtastic_api_text_message` | a text message is received | `from`, `from_id` (`!xxxxxxxx`), `from_short_name`, `from_long_name` (both null when the node database does not know the sender), `to`, `gateway`, `message`, `hops_away` (null when unknown), `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi`, `via_mqtt`, `xeddsa_signed`, `reply_id`, `is_reaction`, `store_forward`, `original_id`, `rx_time`, `live_after_replay` |
+| `meshtastic_api_text_message_out` | the gateway sends a text message | `from` (the gateway), `from_id`, `from_short_name`, `from_long_name`, `to`, `gateway`, `message`, `reply_id`, `is_reaction` |
 | `meshtastic_api_detection_sensor` | a detection sensor packet is received | `from`, `to`, `gateway`, `message` (the sensor text) |
 | `meshtastic_api_mesh_beacon` | a Mesh Beacon is received | `from`, `to`, `gateway`, `beacon`, `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi` |
 | `meshtastic_api_waypoint` | a waypoint is received | `from`, `to`, `gateway`, `waypoint` |
 | `meshtastic_api_position` | a position is received | the decoded `Position`, plus `latitude` and `longitude` in degrees |
 | `meshtastic_api_telemetry` | telemetry is received | the metrics group; the envelope adds `telemetry_type` (`device_metrics`, `local_stats`, `environment_metrics`, `air_quality_metrics`, `power_metrics` or `host_metrics`) |
-| `meshtastic_api_node_updated` | a node announces itself (NodeInfo) | `num` and `user` (`id`, `longName`, `shortName`, `hwModel`, `publicKey` and so on) |
+| `meshtastic_api_node_updated` | a node announces itself (NodeInfo); the envelope adds `is_new`, true only the first time this gateway entry sees the node after connecting | `num` and `user` (`id`, `longName`, `shortName`, `hwModel`, `publicKey` and so on) |
+| `meshtastic_api_node_discovered` | a node first seen by this gateway entry after connecting announces itself, once per node; nodes already in the gateway's database when it connects are not reported | same as `meshtastic_api_node_updated`, with `is_new: true` |
 | `meshtastic_api_packet` | any packet reaches the gateway | the whole decoded `MeshPacket`; admin packets without their payload |
 
 `position` and `telemetry` events also put `node_info: {name: <long name>}` in the envelope.
@@ -499,13 +491,21 @@ To open the web client:
 2. Open the "Meshtastic" sidebar item. If you don't see it, reload the Home Assistant interface.
 3. Press "Open" on the gateway. The web client connects to it on its own.
 
+When you upgrade from Web v2.7.2 to v2.8.3, each browser starts a new message history. Older messages stay
+in the previous browser database for rollback. They won't appear in the new client.
+
+Web v2.8.3 includes [Meshtastic Web #1591](https://github.com/meshtastic/web/pull/1591) so direct messages
+can match delivery acknowledgements even when the packet ID is above 2,147,483,647.
+
 ## What the integration does on its own
 
 - **Sets the gateway's clock** each time it connects, as the Meshtastic apps do.
 - **Fills in the gateway's time zone once**, from Home Assistant's time zone, when the radio has none. The radio restarts after that write. A time zone already set on the radio is never changed.
 - **Fetches hardware model names** from `api.meshtastic.org` during setup, to show a readable model for each device. Without internet access setup continues and devices show no model name.
 
-The bundled web client, once opened, loads its map style and map tiles from the internet in your browser, as the Meshtastic web client does everywhere.
+When you open the bundled web client, your browser loads map styles and tiles from the internet.
+To check for firmware updates, it fetches firmware and hardware lists from `api.meshtastic.org` and
+checks which devices a release supports using `meshtastic.github.io` or `release.meshtastic.org`.
 
 ## Known limitations
 
@@ -513,7 +513,7 @@ The bundled web client, once opened, loads its map style and map tiles from the 
 - Messages are sent and received through the gateway radio only. Nodes the gateway does not hear are not reachable.
 - Waypoint geofence enter and exit are evaluated by the device and are not reported as events.
 - The TCP proxy has no authentication: anyone who can reach its port controls the gateway.
-- A TCP gateway sends nothing when it restarts. When Home Assistant, the web client or a TCP proxy client changes the gateway's settings or asks it to restart, Home Assistant checks the connection a few seconds after the restart is due instead of waiting for its five-minute heartbeat.
+- A TCP gateway sends nothing when it restarts. When Home Assistant, the web client or a TCP proxy client changes the gateway's settings or asks it to restart, Home Assistant checks the connection a few seconds after the restart is due instead of waiting for its five-minute heartbeat. While the gateway reconnects, Home Assistant skips these checks and heartbeats, including between retries. If reading the settings fails, the next attempt opens a fresh connection.
 
 ## Troubleshooting
 

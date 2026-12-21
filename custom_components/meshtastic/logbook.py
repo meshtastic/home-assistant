@@ -29,6 +29,9 @@ from .api import (
 from .const import (
     DOMAIN,
     EVENT_MESHTASTIC_DOMAIN_EVENT,
+    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_ID,
+    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_LONG_NAME,
+    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_SHORT_NAME,
     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION,
     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_LIVE_AFTER_REPLAY,
     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE,
@@ -111,12 +114,19 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
     ) -> None:
         if (node_info := entry.runtime_data.client.get_node_info(int(from_node_id))) is not None:
             from_name = f"{node_info.long_name} ({node_info.user_id})"
+            from_short_name = node_info.short_name or None
+            from_long_name = node_info.long_name or None
         else:
-            from_name = f"!{from_node_id:08x}"
+            from_name = f"!{int(from_node_id):08x}"
+            from_short_name = None
+            from_long_name = None
         message_log_event_data: MeshtasticDomainMessageLogEventData = {
             "entity_id": cast("str", to_dm_entity_id or to_channel_entity_id),  # caller guards non-empty
             "device_id": from_device_id,
             "from_name": from_name,
+            "from_id": f"!{int(from_node_id):08x}",
+            "from_short_name": from_short_name,
+            "from_long_name": from_long_name,
             "pki": bool(to_dm_entity_id),
             "message": message,
         }
@@ -145,18 +155,12 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
         )
         message = data["message"]
 
-        # Device triggers are live-only: a Store & Forward replay is history, and
-        # existing automations never opted into acting on old messages. Replays
-        # still reach Mesh Chat, the logbook and the flagged API text event.
+        # device triggers are live-only: a replay is history, not a live message
         if produce_domain_event and not data.get("store_forward", False):
             # the same message fields as meshtastic_api_text_message, so a device trigger can reply or react
             message_id = event_data.get("message_id")
             reply_id = data.get("reply_id")
             is_reaction = bool(data.get("is_reaction", False))
-            store_forward = bool(data.get("store_forward", False))
-            live_after_replay = bool(data.get("live_after_replay", False))
-            original_id = data.get("original_id")
-            rx_time = data.get("rx_time")
 
             if from_device:
                 domain_event_data: MeshtasticDomainEventData = {
@@ -165,10 +169,15 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE: message,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID: reply_id,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION: is_reaction,
-                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_STORE_FORWARD: store_forward,
-                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_LIVE_AFTER_REPLAY: live_after_replay,
-                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_ORIGINAL_ID: original_id,
-                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_RX_TIME: rx_time,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_STORE_FORWARD: bool(data.get("store_forward", False)),
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_LIVE_AFTER_REPLAY: bool(
+                        data.get("live_after_replay", False)
+                    ),
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_ORIGINAL_ID: data.get("original_id"),
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_RX_TIME: data.get("rx_time"),
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_ID: data.get("from_id"),
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_SHORT_NAME: data.get("from_short_name"),
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_LONG_NAME: data.get("from_long_name"),
                 }
                 if message_id is not None:
                     domain_event_data[EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID] = message_id
@@ -185,10 +194,15 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE: message,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID: reply_id,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION: is_reaction,
-                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_STORE_FORWARD: store_forward,
-                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_LIVE_AFTER_REPLAY: live_after_replay,
-                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_ORIGINAL_ID: original_id,
-                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_RX_TIME: rx_time,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_STORE_FORWARD: bool(data.get("store_forward", False)),
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_LIVE_AFTER_REPLAY: bool(
+                        data.get("live_after_replay", False)
+                    ),
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_ORIGINAL_ID: data.get("original_id"),
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_RX_TIME: data.get("rx_time"),
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_ID: data.get("from_id"),
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_SHORT_NAME: data.get("from_short_name"),
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_LONG_NAME: data.get("from_long_name"),
                 }
                 if message_id is not None:
                     domain_event_data[EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID] = message_id
@@ -200,8 +214,7 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
 
                 hass.bus.async_fire(event_type=EVENT_MESHTASTIC_DOMAIN_EVENT, event_data=domain_event_data)
 
-        # a live copy after its replay already reached the logbook as history;
-        # the domain event above is its live occurrence, not a second log entry
+        # a live copy after its replay already reached the logbook as history
         if produce_log_event and not data.get("live_after_replay", False) and (to_dm_entity_id or to_channel_entity_id):
             _publish_message_log_event(
                 hass,

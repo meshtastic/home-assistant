@@ -44,6 +44,9 @@ class FakeApiClient(FakeClient):
     def add_connection_state_listener(self, listener: Any) -> Callable[[], None]:  # noqa: ARG002
         return lambda: None
 
+    def mark_text_consumers_ready(self) -> None:
+        return None
+
     async def connect(self) -> None:
         return
 

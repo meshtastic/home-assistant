@@ -84,9 +84,6 @@ class FakeClient:
             settings["moduleSettings"] = module_settings
         return {"index": index, "role": role, "settings": settings}
 
-    def mark_text_consumers_ready(self) -> None:
-        return None
-
     def get_node_info(self, node_id: int) -> MeshNode | None:
         if node_id == ANNA:
             return MeshNode(id=ANNA, user_id="!a1b2c3d4", short_name="ANNA", long_name="Anna Hiking")
@@ -1083,9 +1080,12 @@ async def test_api_text_message_event_carries_the_signal() -> None:
     client = MeshtasticApiClient.__new__(MeshtasticApiClient)
     client._hass = MagicMock()
     client._config_entry_id = "e1"
-    client._store_forward_seen = {}
-    client._interface = SimpleNamespace(connected_node=lambda: {"num": GATEWAY})
     node = MeshNode(id=ANNA, user_id="!a1b2c3d4", short_name="ANNA", long_name="Anna Hiking")
+    client._interface = SimpleNamespace(connected_node=lambda: {"num": GATEWAY}, find_node=lambda **_kwargs: node)
+    client._store_forward_seen = {}
+    client._text_consumers_ready = True
+    client._pending_text_events = []
+    client._pending_text_keys = {}
 
     def packet(reply_id: int = 0, **mesh: Any) -> SimpleNamespace:
         return SimpleNamespace(
@@ -1099,7 +1099,6 @@ async def test_api_text_message_event_carries_the_signal() -> None:
                     "id": 42,
                     "rx_snr": 0.0,
                     "rx_rssi": 0,
-                    "rx_time": 0,
                     "hop_start": 0,
                     "hop_limit": 0,
                     "via_mqtt": False,
@@ -1284,31 +1283,3 @@ async def test_api_client_telemetry_failure_names_the_routing_error() -> None:
     assert raised.value.translation_placeholders == {"telemetry_type": str(TelemetryType.DEVICE_METRICS)}
     # the chat shows what went wrong, not the translation key
     assert _error_text(raised.value).startswith("Routing error: MAX_RETRANSMIT")
-
-
-async def test_store_forward_replay_is_flagged_with_original_time(hass: HomeAssistant, chat_setup: ChatSetup) -> None:
-    entry, chat, _ = chat_setup
-
-    _fire_text(
-        hass,
-        entry,
-        channel=1,
-        message_id=20,
-        text="replayed",
-        signal={"store_forward": True, "rx_time": 1_760_000_000},
-    )
-    await hass.async_block_till_done()
-
-    message = chat.history("channel:1")[-1]
-    assert message["store_forward"] is True
-    assert message["rx_time"] == 1_760_000_000
-
-
-async def test_live_after_replay_is_not_added_to_chat_again(hass: HomeAssistant, chat_setup: ChatSetup) -> None:
-    entry, chat, _ = chat_setup
-    _fire_text(hass, entry, channel=1, message_id=21, text="replayed", signal={"store_forward": True})
-    await hass.async_block_till_done()
-    before = len(chat.history("channel:1"))
-    _fire_text(hass, entry, channel=1, message_id=21, text="replayed", signal={"live_after_replay": True})
-    await hass.async_block_till_done()
-    assert len(chat.history("channel:1")) == before
