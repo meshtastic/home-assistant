@@ -43,7 +43,6 @@ from .const import (
 )
 from .renumber import (
     async_load_notify_node_keys,
-    async_owner_notify_node_keys,
     async_save_notify_node_keys,
     canonical_node_num,
     delay_save_notify_node_keys,
@@ -98,10 +97,6 @@ async def async_setup_entry(  # noqa: C901, PLR0915
     # store per node; unloading flushes what is still pending, and Home Assistant's final write
     # covers a stop inside the delay
     notify_node_keys = await async_load_notify_node_keys(hass, config_entry.entry_id)
-    if config_entry.runtime_data is not None:
-        # the same dict, so another gateway authorizing a shared move sees keys still
-        # pending their batched save, not only what has reached the store
-        config_entry.runtime_data.notify_node_keys = notify_node_keys
     notify_node_key_store_instance = notify_node_key_store(hass, config_entry.entry_id)
     notify_node_keys_dirty = False
 
@@ -149,30 +144,11 @@ async def async_setup_entry(  # noqa: C901, PLR0915
                 _async_name_node_entities(entity_registry, platform, [], {node_id: previous})
 
     @callback
-    def _move_notify_entity(
-        old_num: int,
-        node_id: int,
-        long_name: str,
-        *,
-        expected_entity_id: str | None = None,
-        expected_owner_id: str | None = None,
-    ) -> bool:
-        """Move the notify entity at a renumbered peer's old number onto its new one, in place."""
+    def _move_notify_entity(old_num: int, node_id: int, long_name: str) -> bool:
+        """Move this entry's notify entity at a renumbered peer's old number onto its new one."""
         entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{old_num}")
         if entity_id is None or entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{node_id}"):
             return False
-        if expected_entity_id is not None:
-            # a deferred move was authorized for one exact registry record: if that record
-            # is gone and a different peer's entity now occupies the old number, the
-            # authorization must not rewrite its successor
-            registry_entry = entity_registry.async_get(entity_id)
-            if (
-                entity_id != expected_entity_id
-                or registry_entry is None
-                or registry_entry.unique_id != f"meshtastic_node_{old_num}"
-                or registry_entry.config_entry_id != expected_owner_id
-            ):
-                return False
         entity_registry.async_update_entity(entity_id, new_unique_id=f"meshtastic_node_{node_id}")
         # the selection follows a live move too, or the next setup instantiates neither number
         filter_nodes = config_entry.options.get(CONF_OPTION_FILTER_NODES, [])
@@ -198,54 +174,6 @@ async def async_setup_entry(  # noqa: C901, PLR0915
                 entity_registry, platform, [], {node_id: previous} if previous != live_entity.base_name else {}
             )
         return True
-
-    async def _async_move_shared_notify_entity(  # noqa: PLR0913
-        old_num: int, node_id: int, long_name: str, key: str, entity_id: str, owner_id: str | None
-    ) -> None:
-        # another gateway's entity moves only when its own entry recorded the same key for the
-        # old number: that is the shared peer, not a different peer at the same number. The
-        # record and owner were captured when the update arrived; the write below revalidates
-        # that exact record, so an overlapping change cannot redirect it onto a successor.
-        # The loaded owner's pending keys count, not only its persisted store
-        owner_keys = await async_owner_notify_node_keys(hass, owner_id) if owner_id else {}
-        owner = hass.config_entries.async_get_entry(owner_id) if owner_id else None
-        owner_refused = getattr(getattr(owner, "runtime_data", None), "refused_renumbers", {}) if owner else {}
-        owner_collision = owner is not None and (
-            owner_refused.get(old_num) == node_id
-            or dr.async_get(hass).async_get_device_by_identifier((DOMAIN, str(node_id)), owner.entry_id) is not None
-        )
-        if (
-            not owner_collision
-            and owner_keys.get(old_num) == key
-            and _move_notify_entity(
-                old_num, node_id, long_name, expected_entity_id=entity_id, expected_owner_id=owner_id
-            )
-        ):
-            # the owner's recovery record follows its entity, or its next reload can
-            # discard the old-number key and lose the evidence for the moved entity
-            if owner is not None:
-                live_keys = getattr(getattr(owner, "runtime_data", None), "notify_node_keys", None)
-                if isinstance(live_keys, dict):
-                    live_keys.pop(old_num, None)
-                    live_keys[node_id] = key
-                    delay_save_notify_node_keys(notify_node_key_store(hass, owner.entry_id), live_keys)
-                else:
-                    owner_keys.pop(old_num, None)
-                    owner_keys[node_id] = key
-                    await async_save_notify_node_keys(hass, owner.entry_id, owner_keys)
-                owner_filter = owner.options.get(CONF_OPTION_FILTER_NODES, [])
-                new_owner_filter = [
-                    {**el, "id": node_id} if el["id"] == old_num and el.get("public_key") in (None, key) else el
-                    for el in owner_filter
-                ]
-                if new_owner_filter != owner_filter:
-                    hass.config_entries.async_update_entry(
-                        owner, options={**owner.options, CONF_OPTION_FILTER_NODES: new_owner_filter}
-                    )
-            if should_create_node(node_id):
-                _add_or_update_node_entity(node_id, long_name)
-        elif should_create_node(node_id):
-            _add_or_update_node_entity(node_id, long_name)
 
     @callback
     def _api_node_updated(event: Event) -> None:  # noqa: PLR0912
@@ -288,21 +216,10 @@ async def async_setup_entry(  # noqa: C901, PLR0915
                 ):
                     cast("dict[int, int]", refused_renumbers)[old_num] = node_id
                     continue
+                # another gateway's entity is never moved by this entry: a peer shared by
+                # two gateways is a known gap, not followed across gateways
                 if _notify_owned_by_other(hass, config_entry, entity_registry, old_num):
-                    registry_entry = entity_registry.async_get(old_entity_id)
-                    config_entry.async_create_background_task(
-                        hass,
-                        _async_move_shared_notify_entity(
-                            old_num,
-                            node_id,
-                            long_name,
-                            key,
-                            old_entity_id,
-                            registry_entry.config_entry_id if registry_entry else None,
-                        ),
-                        name="meshtastic notify renumber move",
-                    )
-                    return
+                    continue
                 if _move_notify_entity(old_num, node_id, long_name):
                     if should_create_node(node_id):
                         _add_or_update_node_entity(node_id, long_name)

@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
@@ -400,63 +399,6 @@ async def test_a_newly_selected_node_without_a_filter_key_follows_by_its_saved_n
     assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{NEW_PEER}") == entity_id
 
 
-async def test_a_shared_peers_live_notify_entity_is_retargeted_when_another_gateway_follows_it(
-    hass: HomeAssistant,
-) -> None:
-    # the same peer is known to both gateways and its notify entity (created through A) is live;
-    # when B's setup follows the renumber, the live entity must send to the new number at once,
-    # not keep sending to the old one until A reloads
-    entry_a = make_entry({CONF_OPTION_FILTER_NODES: [{"id": GATEWAY_NUM, "name": "Gateway"}]})
-    entry_a.add_to_hass(hass)
-    entry_b = _make_other_entry(
-        {
-            CONF_OPTION_FILTER_NODES: [
-                {"id": OTHER_GATEWAY_NUM, "name": "Gateway B"},
-                {"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY},
-            ]
-        }
-    )
-    client_a = FakeClient(
-        {
-            GATEWAY_NUM: make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY),
-            PEER_NUM: make_node(PEER_NUM, "Peer", PEER_KEY),
-        },
-        GATEWAY_NUM,
-    )
-    client_b = FakeClient(
-        {
-            OTHER_GATEWAY_NUM: make_node(OTHER_GATEWAY_NUM, "Gateway B", OTHER_GATEWAY_KEY),
-            NEW_PEER: make_node(NEW_PEER, "Peer", PEER_KEY),
-        },
-        OTHER_GATEWAY_NUM,
-    )
-    patch_client, patch_names = _two_clients(client_a, client_b)
-    with patch_client, patch_names:
-        assert await hass.config_entries.async_setup(entry_a.entry_id)
-        await hass.async_block_till_done()
-        entity_registry = er.async_get(hass)
-        entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}")
-        assert entity_id is not None
-
-        entry_b.add_to_hass(hass)
-        assert await hass.config_entries.async_setup(entry_b.entry_id)
-        await hass.async_block_till_done()
-
-    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{NEW_PEER}") == entity_id
-    live = [
-        entity
-        for platform in entity_platform.async_get_platforms(hass, DOMAIN)
-        if platform.domain == "notify"
-        for entity in platform.domain_entities.values()
-        if entity.entity_id == entity_id
-    ]
-    assert len({id(entity) for entity in live}) == 1
-    assert live[0]._node_id == NEW_PEER
-    state = hass.states.get(entity_id)
-    assert state is not None
-    assert state.attributes["node_id"] == NEW_PEER
-
-
 @pytest.mark.usefixtures("fake_client")
 async def test_live_renumber_moves_the_notify_entity_instead_of_adding_a_second(hass: HomeAssistant) -> None:
     # the peer renumbers while HA is running: the live update at the new number carries the key
@@ -727,131 +669,6 @@ async def test_startup_keeps_the_old_target_when_the_rewrite_was_blocked(
     assert state is not None
     assert state.state != "unavailable"
     assert state.attributes["node_id"] == PEER_NUM
-
-
-async def test_a_deferred_shared_move_does_not_rewrite_a_successor_entity(hass: HomeAssistant) -> None:
-    # B authorizes moving A's entity, but before the deferred worker runs that record is
-    # gone and a different peer's entity occupies the old number: the authorization was
-    # for the exact record checked and must not rewrite its successor. B selects the
-    # peer, so B keeps its key even though the entity belongs to A
-    entry_a = make_entry({CONF_OPTION_FILTER_NODES: [{"id": GATEWAY_NUM, "name": "Gateway"}]})
-    entry_a.add_to_hass(hass)
-    entry_b = _make_other_entry(
-        {
-            CONF_OPTION_FILTER_NODES: [
-                {"id": OTHER_GATEWAY_NUM, "name": "Gateway B"},
-                {"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY},
-            ],
-            CONF_OPTION_NOTIFY_PLATFORM: {CONF_OPTION_NOTIFY_PLATFORM_NODES: ConfigOptionNotifyPlatformNodes.SELECTED},
-        }
-    )
-    client_a = FakeClient(
-        {
-            GATEWAY_NUM: make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY),
-            PEER_NUM: make_node(PEER_NUM, "Peer", PEER_KEY),
-        },
-        GATEWAY_NUM,
-    )
-    client_b = FakeClient(
-        {
-            OTHER_GATEWAY_NUM: make_node(OTHER_GATEWAY_NUM, "Gateway B", OTHER_GATEWAY_KEY),
-            PEER_NUM: make_node(PEER_NUM, "Peer", PEER_KEY),
-        },
-        OTHER_GATEWAY_NUM,
-    )
-    patch_client, patch_names = _two_clients(client_a, client_b)
-    with patch_client, patch_names:
-        assert await hass.config_entries.async_setup(entry_a.entry_id)
-        await hass.async_block_till_done()
-        entry_b.add_to_hass(hass)
-        assert await hass.config_entries.async_setup(entry_b.entry_id)
-        await hass.async_block_till_done()
-        entity_registry = er.async_get(hass)
-        entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}")
-        assert entity_id is not None
-        assert entity_registry.async_get(entity_id).config_entry_id == entry_a.entry_id
-
-        # hold the deferred worker at its owner-key load, so the overlapping change below
-        # really lands while it is suspended (background tasks start eagerly, and a cached
-        # store load might otherwise complete before the mutation)
-        gate = asyncio.Event()
-        real_load = Store.async_load
-        entry_a.runtime_data.notify_node_keys = {}
-
-        async def gated_load(store):  # noqa: ANN001, ANN202
-            if store.key == f"{DOMAIN}.notify_node_keys.{entry_a.entry_id}":
-                await gate.wait()
-            return await real_load(store)
-
-        with patch.object(Store, "async_load", gated_load):
-            hass.bus.async_fire(
-                EVENT_MESHTASTIC_API_NODE_UPDATED,
-                {
-                    ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID: entry_b.entry_id,
-                    ATTR_EVENT_MESHTASTIC_API_NODE: NEW_PEER,
-                    ATTR_EVENT_MESHTASTIC_API_DATA: make_node(NEW_PEER, "Peer", PEER_KEY),
-                },
-            )
-            # overlapping change before the deferred worker resumes: A's record is removed
-            # and a successor entity for a different peer registers at the old number
-            entity_registry.async_remove(entity_id)
-            successor = entity_registry.async_get_or_create(
-                "notify", DOMAIN, f"meshtastic_node_{PEER_NUM}", suggested_object_id="successor", config_entry=entry_b
-            )
-            gate.set()
-            await hass.async_block_till_done(wait_background_tasks=True)
-
-    assert entity_registry.async_get(successor.entity_id).unique_id == f"meshtastic_node_{PEER_NUM}"
-    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}") == successor.entity_id
-
-
-async def test_a_shared_move_uses_the_loaded_owners_pending_keys(hass: HomeAssistant) -> None:
-    # A discovers the peer live, so its key is still pending the batched save when B's
-    # setup follows the renumber: authorization must consult A's live keys, not only
-    # its persisted store, or B creates a second entity and blocks the move for good
-    entry_a = make_entry({CONF_OPTION_FILTER_NODES: [{"id": GATEWAY_NUM, "name": "Gateway"}]})
-    entry_a.add_to_hass(hass)
-    entry_b = _make_other_entry(
-        {
-            CONF_OPTION_FILTER_NODES: [
-                {"id": OTHER_GATEWAY_NUM, "name": "Gateway B"},
-                {"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY},
-            ]
-        }
-    )
-    client_a = FakeClient({GATEWAY_NUM: make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY)}, GATEWAY_NUM)
-    client_b = FakeClient(
-        {
-            OTHER_GATEWAY_NUM: make_node(OTHER_GATEWAY_NUM, "Gateway B", OTHER_GATEWAY_KEY),
-            NEW_PEER: make_node(NEW_PEER, "Peer", PEER_KEY),
-        },
-        OTHER_GATEWAY_NUM,
-    )
-    patch_client, patch_names = _two_clients(client_a, client_b)
-    with patch_client, patch_names:
-        assert await hass.config_entries.async_setup(entry_a.entry_id)
-        await hass.async_block_till_done()
-        hass.bus.async_fire(
-            EVENT_MESHTASTIC_API_NODE_UPDATED,
-            {
-                ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID: entry_a.entry_id,
-                ATTR_EVENT_MESHTASTIC_API_NODE: PEER_NUM,
-                ATTR_EVENT_MESHTASTIC_API_DATA: make_node(PEER_NUM, "Peer", PEER_KEY),
-            },
-        )
-        await hass.async_block_till_done()
-        entity_registry = er.async_get(hass)
-        entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}")
-        assert entity_id is not None
-        # still pending: the persisted store does not hold the peer key yet
-        assert PEER_NUM not in await async_load_notify_node_keys(hass, entry_a.entry_id)
-
-        entry_b.add_to_hass(hass)
-        assert await hass.config_entries.async_setup(entry_b.entry_id)
-        await hass.async_block_till_done()
-
-    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}") is None
-    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{NEW_PEER}") == entity_id
 
 
 @pytest.mark.usefixtures("fake_client")

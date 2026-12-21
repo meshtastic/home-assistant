@@ -85,7 +85,6 @@ from .meshtastic_tcp import async_setup_tcp_proxy, async_unload_tcp_proxy
 from .renumber import (
     RenumberOutcome,
     async_load_notify_node_keys,
-    async_owner_notify_node_keys,
     async_remove_notify_node_keys,
     async_save_notify_node_keys,
     canonical_node_num,
@@ -242,9 +241,9 @@ def _notify_entities_by_num(
     Return the global notify entities by node number, and the numbers this entry may move.
 
     A notify entity belongs to the entry that created it. Another entry may only move it when
-    that entry is gone, or when the creating entry recorded the same public key for the number
-    (the shared-peer case, checked at rewrite time): two gateways can hold different peers at
-    the same number, and one gateway's evidence must not retarget the other's entity.
+    that entry is gone: two gateways can hold different peers at the same number, and one
+    gateway's evidence must not retarget the other's entity. A peer shared by two gateways is
+    a known gap; its notify entity is not followed across gateways.
     """
     entity_registry = er.async_get(hass)
     by_num = {
@@ -276,8 +275,8 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
 
     # notify entities are global and default to every node, selected or not, so their nodes are
     # followed too: by the key kept for them, or, for entities from before keys were kept, by the
-    # old node DB entry the radio may still hold. Only this entry's own notify entities start a
-    # follow here; another gateway's entity is moved only on shared-key evidence, below
+    # old node DB entry the radio may still hold. Only this entry's own notify entities start
+    # a follow here; another gateway's entity is never moved by this entry
     stored_notify_keys = await async_load_notify_node_keys(hass, entry.entry_id)
     notify_by_num, owned_notify_nums = _notify_entities_by_num(hass, entry)
     known_keys: dict[int, str | None] = {el["id"]: el.get("public_key") for el in filter_nodes}
@@ -337,25 +336,6 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
     if followed:
         node_unique_ids = {f"meshtastic_node_{old}": f"meshtastic_node_{new}" for old, new in followed.items()}
 
-        # another gateway's notify entity moves only when its own entry recorded the same key
-        # for the old number: that is the shared peer, not a different peer at the same number
-        owner_keys: dict[str, dict[int, str]] = {}
-
-        async def notify_move_authorized(old_num: int, new_num: int) -> bool:
-            if old_num in owned_notify_nums:
-                return True
-            owner_id = notify_by_num[old_num].config_entry_id
-            if owner_id is None:
-                return True
-            if owner_id not in owner_keys:
-                # the loaded owner's pending keys count too: a peer it just discovered may
-                # not have reached its persisted store yet
-                owner_keys[owner_id] = await async_owner_notify_node_keys(hass, owner_id)
-            evidence_key = (
-                known_keys.get(old_num) or node_public_key(nodes.get(old_num)) or node_public_key(nodes.get(new_num))
-            )
-            return evidence_key is not None and owner_keys[owner_id].get(old_num) == evidence_key
-
         candidates = {
             e.entity_id: e
             for e in list(entries)
@@ -365,7 +345,7 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
             notify_num = notify_node_num(registry_entry.unique_id)
             if notify_num is None or registry_entry.unique_id not in node_unique_ids:
                 notify_num = None
-            if notify_num is not None and not await notify_move_authorized(notify_num, followed[notify_num]):
+            if notify_num is not None and notify_num not in owned_notify_nums:
                 continue
             new_unique_id = node_unique_ids.get(registry_entry.unique_id) or rewrite_unique_id(
                 registry_entry.unique_id, followed
@@ -376,8 +356,8 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
                 continue
             entity_registry.async_update_entity(registry_entry.entity_id, new_unique_id=new_unique_id)
             if notify_num is not None:
-                # the entity may be live under another gateway; retarget it now instead of
-                # leaving it sending to the old number until that entry reloads
+                # the entity may still be live from before this setup; retarget it now
+                # instead of leaving it sending to the old number until it is re-added
                 _retarget_live_notify_entity(hass, registry_entry.entity_id, followed[notify_num])
 
     # keep each selected node's key so a later renumber is followed even after the radio forgets the old entry
