@@ -1,32 +1,30 @@
 diff --git a/apps/web/src/components/HomeAssistantAutoConnect.tsx b/apps/web/src/components/HomeAssistantAutoConnect.tsx
 new file mode 100644
-index 0000000..afe2eec
+index 0000000..57cadcc
 --- /dev/null
 +++ b/apps/web/src/components/HomeAssistantAutoConnect.tsx
-@@ -0,0 +1,37 @@
-+import {
-+  getProxyUrlFromQuery,
-+  HA_CONNECTION_NAME,
-+  isProxyConnection,
-+} from "@core/connections/haAutoConnect.ts";
+@@ -0,0 +1,35 @@
++import { useDeviceStoreHydrated } from "@components/Onboarding/useWelcomeRedirect.ts";
++import { homeAssistantProxy } from "@core/connections/haAutoConnect.ts";
 +import { useDeviceStore } from "@core/stores";
 +import { useConnections } from "@pages/Connections/useConnections.ts";
-+import { useEffect } from "react";
++import { useEffect, useRef } from "react";
 +
-+let started = false;
-+
-+/** Connects to the Home Assistant proxy named by `?path=` once per page load. */
 +export function HomeAssistantAutoConnect() {
 +  const { connect, addConnectionAndConnect } = useConnections();
++  const hydrated = useDeviceStoreHydrated();
++  const started = useRef(false);
 +
 +  useEffect(() => {
-+    const url = getProxyUrlFromQuery();
-+    if (!url || started) return;
-+    started = true;
++    const proxy = homeAssistantProxy();
++    if (!hydrated || !proxy || started.current) return;
++    started.current = true;
 +
 +    const { savedConnections, updateSavedConnection } =
 +      useDeviceStore.getState();
-+    const existing = savedConnections.find((c) => isProxyConnection(c, url));
++    const existing = savedConnections.find(
++      (c) => c.type === "http" && c.url === proxy.gateway,
++    );
 +    if (existing) {
 +      updateSavedConnection(existing.id, { isDefault: true });
 +      void connect(existing.id);
@@ -34,71 +32,161 @@ index 0000000..afe2eec
 +    }
 +    void addConnectionAndConnect({
 +      type: "http",
-+      name: HA_CONNECTION_NAME,
-+      url,
++      name: "Home Assistant",
++      url: proxy.gateway,
 +    }).then((conn) => updateSavedConnection(conn.id, { isDefault: true }));
-+  }, [connect, addConnectionAndConnect]);
++  }, [hydrated, connect, addConnectionAndConnect]);
 +
 +  return null;
 +}
+diff --git a/apps/web/src/components/Onboarding/useWelcomeRedirect.ts b/apps/web/src/components/Onboarding/useWelcomeRedirect.ts
+index 453519f..3cf712a 100644
+--- a/apps/web/src/components/Onboarding/useWelcomeRedirect.ts
++++ b/apps/web/src/components/Onboarding/useWelcomeRedirect.ts
+@@ -1,3 +1,4 @@
++import { homeAssistantProxy } from "@core/connections/haAutoConnect.ts";
+ import {
+   isWelcomeDismissed,
+   shouldShowWelcome,
+@@ -10,7 +11,7 @@ const subscribeHydration = (onChange: () => void): (() => void) =>
+ const hasHydrated = (): boolean => useDeviceStore.persist.hasHydrated();
+
+ /** True once the saved connections have loaded from IndexedDB. */
+-const useDeviceStoreHydrated = (): boolean =>
++export const useDeviceStoreHydrated = (): boolean =>
+   useSyncExternalStore(subscribeHydration, hasHydrated, hasHydrated);
+
+ /**
+@@ -28,7 +29,7 @@ export function useWelcomeRedirect(
+   useEffect(() => {
+     if (!hydrated || decided.current) return;
+     decided.current = true;
+-    if (onWelcome) return;
++    if (onWelcome || homeAssistantProxy()) return;
+     const { savedConnections, devices } = useDeviceStore.getState();
+     const history = {
+       savedConnections,
+diff --git a/apps/web/src/core/connections/haAutoConnect.test.ts b/apps/web/src/core/connections/haAutoConnect.test.ts
+new file mode 100644
+index 0000000..5b6d4e7
+--- /dev/null
++++ b/apps/web/src/core/connections/haAutoConnect.test.ts
+@@ -0,0 +1,48 @@
++import { describe, expect, it } from "vitest";
++import { homeAssistantProxy, migrateLegacyProxies } from "./haAutoConnect.ts";
++
++describe("Home Assistant proxy", () => {
++  const gateway = "/meshtastic/web/01HA_GATEWAY";
++  const token = "a".repeat(43);
++
++  it("keeps the grant out of the saved gateway URL across launches", () => {
++    for (const grant of [token, "B".repeat(43)]) {
++      const path = gateway + "/" + grant;
++      expect(homeAssistantProxy("?path=" + encodeURIComponent(path))).toEqual({
++        gateway: location.origin + gateway,
++        endpoint: location.origin + path,
++      });
++    }
++  });
++
++  it("collapses old grants on this instance and leaves other radios alone", () => {
++    const url = location.origin + gateway;
++    const remote = "https://other.test" + gateway + "/" + token;
++    const connections = [
++      url + "/" + token,
++      url + "/" + "b".repeat(43),
++      remote,
++    ].map((url, id) => ({
++      type: "http" as const,
++      name: "Home Assistant",
++      url,
++      id,
++      status: "disconnected" as const,
++      createdAt: 0,
++      isDefault: true,
++    }));
++    expect(migrateLegacyProxies(connections).map((c) => c.id)).toEqual([0, 2]);
++    expect(connections[0]?.url).toBe(url);
++    expect(connections[2]?.url).toBe(remote);
++  });
++
++  it.each([
++    "",
++    "//other.host/",
++    "/api/",
++    "/meshtastic/web/../",
++    gateway + "/extra/",
++  ])("ignores an invalid gateway %s", (prefix) => {
++    expect(homeAssistantProxy("?path=" + prefix + token)).toBeUndefined();
++  });
++});
 diff --git a/apps/web/src/core/connections/haAutoConnect.ts b/apps/web/src/core/connections/haAutoConnect.ts
 new file mode 100644
-index 0000000..fff4d92
+index 0000000..f70ad95
 --- /dev/null
 +++ b/apps/web/src/core/connections/haAutoConnect.ts
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,27 @@
 +import type { Connection } from "@core/stores/deviceStore/types.ts";
 +
-+const HA_CONNECTION_NAME = "Home Assistant";
++const grantPath = /^(\/meshtastic\/web\/[\w-]+)\/[\w-]{43}$/;
 +
-+/**
-+ * The Home Assistant integration serves this app with `?path=<proxy path>`.
-+ * Returns the absolute URL of that proxy, or undefined when the app was
-+ * opened without it.
-+ */
-+export function getProxyUrlFromQuery(): string | undefined {
-+  const path = new URLSearchParams(globalThis.location.search).get("path");
-+  if (!path?.startsWith("/") || path.startsWith("//")) return undefined;
-+  return `${globalThis.location.origin}${path.replace(/\/+$/, "")}`;
++// HA grants a fresh token on every Open. Only persist the stable gateway URL.
++export function homeAssistantProxy(search = globalThis.location.search) {
++  const path = new URLSearchParams(search).get("path");
++  const match = path?.match(grantPath);
++  if (!match) return;
++  const origin = globalThis.location.origin;
++  return { gateway: origin + match[1], endpoint: origin + path };
 +}
 +
-+export function isProxyConnection(
-+  conn: Connection,
-+  url: string,
-+): conn is Connection & { type: "http"; url: string } {
-+  return conn.type === "http" && conn.url === url;
++// v2.7.2 saved the full proxy URL for every launch.
++export function migrateLegacyProxies(connections: Connection[]): Connection[] {
++  const origin = globalThis.location.origin;
++  const seen = new Set<string>();
++  return connections.filter((conn) => {
++    if (conn.type !== "http" || !conn.url.startsWith(origin)) return true;
++    const match = conn.url.slice(origin.length).match(grantPath);
++    if (!match) return true;
++    conn.url = origin + match[1];
++    if (seen.has(conn.url)) return false;
++    seen.add(conn.url);
++    return true;
++  });
 +}
-+
-+export { HA_CONNECTION_NAME };
-diff --git a/apps/web/src/core/connections/transports.ts b/apps/web/src/core/connections/transports.ts
-index 9dfc815..eca06ca 100644
---- a/apps/web/src/core/connections/transports.ts
-+++ b/apps/web/src/core/connections/transports.ts
-@@ -74,7 +74,10 @@ async function openHttp(
-   }
-   const url = new URL(conn.url);
-   const isTLS = url.protocol === "https:";
--  const transport = await TransportHTTP.create(url.host, isTLS);
-+  const transport = await TransportHTTP.create(
-+    url.host + url.pathname.replace(/\/+$/, ""),
-+    isTLS,
-+  );
-   return { transport };
- }
- 
+diff --git a/apps/web/src/core/stores/deviceStore/index.ts b/apps/web/src/core/stores/deviceStore/index.ts
+index 7fd7325..04d86c9 100644
+--- a/apps/web/src/core/stores/deviceStore/index.ts
++++ b/apps/web/src/core/stores/deviceStore/index.ts
+@@ -1,4 +1,5 @@
+ import { create } from "@bufbuild/protobuf";
++import { migrateLegacyProxies } from "@core/connections/haAutoConnect.ts";
+ import { pruneAtStartup } from "@core/connections/status.ts";
+ import { meshRegistry } from "@core/kmp/registry.ts";
+ import { evictOldestEntries } from "@core/stores/utils/evictOldestEntries.ts";
+@@ -878,7 +879,9 @@ const persistOptions: PersistOptions<PrivateDeviceState, DevicePersisted> = {
+         // still pending now was cut off by a reload and can't finish, and
+         // a never-connected duplicate of a radio another entry reached is
+         // left over from one.
+-        draft.savedConnections = pruneAtStartup(draft.savedConnections);
++        draft.savedConnections = pruneAtStartup(
++          migrateLegacyProxies(draft.savedConnections),
++        );
+       }),
+     );
+   },
 diff --git a/apps/web/src/index.tsx b/apps/web/src/index.tsx
-index e296ab4..06361b2 100644
+index 9d97ae0..08c2a68 100644
 --- a/apps/web/src/index.tsx
 +++ b/apps/web/src/index.tsx
-@@ -9,6 +9,7 @@ import { Suspense } from "react";
+@@ -8,6 +8,7 @@ import { Suspense } from "react";
  import { createRoot } from "react-dom/client";
  import "./i18n-config.ts";
  import { router } from "@app/routes.tsx";
 +import { HomeAssistantAutoConnect } from "@components/HomeAssistantAutoConnect.tsx";
- import { meshRegistry } from "@core/meshRegistry.ts";
+ import { TabLockGate } from "@components/TabLockGate.tsx";
+ import { meshRegistry } from "@core/kmp/registry.ts";
  import { useAppStore } from "@core/stores";
- import { MeshRegistryProvider } from "@meshtastic/sdk-react";
-@@ -43,6 +44,7 @@ function IndexPage() {
+@@ -62,6 +63,7 @@ function IndexPage() {
        <Suspense fallback={null}>
          <MeshRegistryProvider registry={meshRegistry}>
            <RouterProvider router={router} context={context} />
@@ -106,3 +194,135 @@ index e296ab4..06361b2 100644
          </MeshRegistryProvider>
        </Suspense>
      </React.StrictMode>
+diff --git a/apps/web/src/pages/Connections/useConnections.ts b/apps/web/src/pages/Connections/useConnections.ts
+index b46c4e0..3515c64 100644
+--- a/apps/web/src/pages/Connections/useConnections.ts
++++ b/apps/web/src/pages/Connections/useConnections.ts
+@@ -1,3 +1,4 @@
++import { homeAssistantProxy } from "@core/connections/haAutoConnect.ts";
+ import {
+   type BluetoothConnection,
+   type ConnectionHandle,
+@@ -130,8 +131,11 @@ async function clientFactory(
+   allowPrompt: boolean,
+ ): Promise<ClientFactory> {
+   switch (conn.type) {
+-    case "http":
+-      return (storage) => createHttpClient(conn.url, allowPrompt, storage);
++    case "http": {
++      const proxy = homeAssistantProxy();
++      const url = proxy?.gateway === conn.url ? proxy.endpoint : conn.url;
++      return (storage) => createHttpClient(url, allowPrompt, storage);
++    }
+     case "serial": {
+       const target = await serialTarget(conn, allowPrompt);
+       return (storage) => createSerialClient(target, storage);
+diff --git a/packages/sdk-kmp/src/jsMain/kotlin/org/meshtastic/sdk/js/HttpTransport.kt b/packages/sdk-kmp/src/jsMain/kotlin/org/meshtastic/sdk/js/HttpTransport.kt
+index 052e434..039bcc1 100644
+--- a/packages/sdk-kmp/src/jsMain/kotlin/org/meshtastic/sdk/js/HttpTransport.kt
++++ b/packages/sdk-kmp/src/jsMain/kotlin/org/meshtastic/sdk/js/HttpTransport.kt
+@@ -1,5 +1,6 @@
+ package org.meshtastic.sdk.js
+
++import kotlinx.browser.window
+ import kotlinx.coroutines.CancellationException
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.SupervisorJob
+@@ -26,7 +27,9 @@ internal class HttpTransport(
+     private var allowPrompt: Boolean,
+     private val pollMillis: Long = 3_000,
+ ) : BrowserTransport() {
+-    override val identity: TransportIdentity = TransportIdentity("http:${baseUrl.lowercase()}")
++    private val haProxy = baseUrl.startsWith("${window.location.origin}/meshtastic/web/")
++    private val gateway = if (haProxy) baseUrl.substringBeforeLast('/') else baseUrl
++    override val identity: TransportIdentity = TransportIdentity("http:${gateway.lowercase()}")
+     private val _state = MutableStateFlow<TransportState>(TransportState.Disconnected)
+     override val state: StateFlow<TransportState> = _state.asStateFlow()
+     private val inbound = Channel<Frame>(Channel.UNLIMITED)
+@@ -37,7 +40,12 @@ internal class HttpTransport(
+         _state.value = TransportState.Connecting
+         try {
+             Lna.check(baseUrl, allowPrompt)
+-            request("$baseUrl/api/v1/toradio", "OPTIONS")
++            if (haProxy) {
++                // The proxy only accepts PUT. Discard any wake-up from the previous session.
++                wake.tryReceive()
++            } else {
++                request("$baseUrl/api/v1/toradio", "OPTIONS")
++            }
+         } catch (e: CancellationException) {
+             throw e
+         } catch (e: Throwable) {
+@@ -50,6 +58,8 @@ internal class HttpTransport(
+         _state.value = TransportState.Connected
+         scope = CoroutineScope(SupervisorJob()).also { s ->
+             s.launch {
++                // HA sets the session cookie on the initial configuration PUT.
++                if (haProxy) wake.receive()
+                 while (isActive) {
+                     try {
+                         drain()
+@@ -85,8 +95,12 @@ internal class HttpTransport(
+     }
+
+     override suspend fun send(frame: Frame) {
++        val payload = payloadOf(frame)
++        // The SDK sends serial wake bytes before want_config_id. They have no HTTP payload.
++        if (haProxy && payload.isEmpty()) return
+         val init = Lna.requestInit(baseUrl, "PUT")
+-        init.body = payloadOf(frame).toUint8Array()
++        if (haProxy) init.headers = js("({'Content-Type':'application/x-protobuf'})")
++        init.body = payload.toUint8Array()
+         val response = fetch("$baseUrl/api/v1/toradio", init).await()
+         if (response.ok != true) throw ClientException("transport", "toradio ${response.status}")
+         wake.trySend(Unit)
+diff --git a/packages/sdk-kmp/src/jsTest/kotlin/org/meshtastic/sdk/js/HttpTransportTest.kt b/packages/sdk-kmp/src/jsTest/kotlin/org/meshtastic/sdk/js/HttpTransportTest.kt
+index 55c5b08..3e91f2f 100644
+--- a/packages/sdk-kmp/src/jsTest/kotlin/org/meshtastic/sdk/js/HttpTransportTest.kt
++++ b/packages/sdk-kmp/src/jsTest/kotlin/org/meshtastic/sdk/js/HttpTransportTest.kt
+@@ -52,10 +52,16 @@ class HttpTransportTest {
+
+     private class RecordingFetch(var bodies: List<ByteArray>) {
+         val urls = mutableListOf<String>()
++        val methods = mutableListOf<String>()
++        var contentType: String? = null
+     }
+
+     private fun installRecordingFetch(recording: RecordingFetch) {
+         val fetch: (String, dynamic) -> Promise<dynamic> = { url, init ->
++            recording.methods.add(init.method as String)
++            if (init.method == "PUT" && init.headers != null) {
++                recording.contentType = init.headers["Content-Type"] as String
++            }
+             if (init.method == "GET") recording.urls.add(url)
+             val body = if (init.method == "GET" && recording.bodies.isNotEmpty()) {
+                 recording.bodies.first().also { recording.bodies = recording.bodies.drop(1) }
+@@ -69,6 +75,28 @@ class HttpTransportTest {
+         js("globalThis.fetch = fetch")
+     }
+
++    @Test
++    fun home_assistant_waits_for_the_configuration_put_before_polling() = GlobalScope.promise {
++        installPage { "granted" }
++        js("globalThis.window.location.origin = 'https://ha.test'")
++        val proxy = "https://ha.test/meshtastic/web/gateway/grant"
++        val recording = RecordingFetch(listOf(byteArrayOf(0x38, 0x05)))
++        installRecordingFetch(recording)
++        val transport = HttpTransport(proxy, allowPrompt = false)
++        transport.connect()
++        transport.send(Frame(framed(byteArrayOf()))) // serial wake, no HTTP payload
++        delay(10)
++        assertTrue(recording.methods.isEmpty())
++        transport.send(Frame(framed(byteArrayOf(0x18, 0x05))))
++        withTimeout(1_000) { transport.frames().first() }
++        transport.disconnect()
++
++        assertEquals(listOf("PUT", "GET"), recording.methods.take(2))
++        assertEquals("application/x-protobuf", recording.contentType)
++        assertEquals("$proxy/api/v1/fromradio?all=true", recording.urls.first())
++        assertFalse(transport.identity.raw.contains("grant"))
++    }
++
+     @Test
+     fun one_poll_delivers_every_queued_message_as_its_own_frame() = GlobalScope.promise {
+         installPage { "granted" }

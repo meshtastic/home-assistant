@@ -5,95 +5,140 @@
     "tabChannels": "Каналы",
     "tabBluetooth": "Bluetooth",
     "tabDevice": "Устройство",
-    "tabDisplay": "Экран",
+    "tabDisplay": "Дисплей",
     "tabLora": "LoRa",
     "tabNetwork": "Сеть",
-    "tabPosition": "Позиция",
+    "tabPosition": "Местоположение",
     "tabPower": "Питание",
     "tabSecurity": "Безопасность"
   },
   "sidebar": {
-    "label": "Конфигурация"
+    "label": "Настройки",
+    "configuration": "Настройки",
+    "backupRestore": "Бэкап & Восстановление",
+    "advanced": "Расширенные",
+    "app": "Приложение",
+    "information": "Информация"
+  },
+  "navigation": {
+    "user": "Пользователь",
+    "lora": "LoRa",
+    "channels": "Каналы",
+    "security": "Безопасность",
+    "deviceConfiguration": "Настройки устройства",
+    "moduleConfiguration": "Настройки модуля",
+    "administration": "Администрирование",
+    "deviceProfile": "Import / export configuration",
+    "firmwareUpdate": "Firmware update",
+    "cleanNodeDb": "Clean node database",
+    "debugPanel": "Debug panel",
+    "appSettings": "App settings",
+    "messageFilter": "Message filter",
+    "about": "О приложении",
+    "help": "Help & documentation"
   },
   "device": {
-    "title": "Настройки устройства",
-    "description": "Настройки устройства",
+    "title": "Устройство",
+    "description": "Конфигурация этого устройства",
     "buttonPin": {
-      "description": "Переопределение пина кнопки",
-      "label": "Пин кнопки"
+      "description": "Переназначить GPIO кнопки",
+      "label": "Кнопка GPIO"
     },
     "buzzerPin": {
-      "description": "Переопределение пина зуммера",
-      "label": "Пин зуммера"
+      "description": "Переназначить GPIO динамика",
+      "label": "Зуммер GPIO"
     },
-    "disableTripleClick": {
-      "description": "Отключить тройное нажатие",
-      "label": "Отключить тройное нажатие"
+    "tripleClickAdHocPing": {
+      "label": "Маякнуть при тройном нажатии",
+      "description": "Отправлять позицию на основной канал по тройному нажатию кнопки."
     },
     "doubleTapAsButtonPress": {
-      "description": "Считать двойной тап нажатием кнопки",
-      "label": "Двойной тап как нажатие"
+      "description": "Двойное нажатие как одинарное",
+      "label": "Двойное нажатие как кнопка"
     },
-    "ledHeartbeatDisabled": {
-      "description": "Отключить стандартный мигающий LED",
-      "label": "Отключить индикатор"
+    "ledHeartbeat": {
+      "label": "Сердцебиение светодиодом",
+      "description": "Controls the blinking LED on the device. For most devices this controls one of up to 4 LEDs; the charger and GPS LEDs are not controllable."
     },
     "nodeInfoBroadcastInterval": {
-      "description": "Как часто рассылать информацию о ноде",
-      "label": "Интервал рассылки информации о ноде"
+      "description": "Как часто транслировать информацию о ноде",
+      "label": "Интервал вещания передачи информации об узле"
     },
     "posixTimezone": {
-      "description": "Строка POSIX часового пояса устройства",
-      "label": "Часовой пояс POSIX"
+      "description": "Часовой пояс дат на экране и журнале устройства.",
+      "label": "Time zone"
     },
     "rebroadcastMode": {
       "description": "Как обрабатывать ретрансляцию",
       "label": "Режим ретрансляции"
     },
     "role": {
-      "description": "Какую роль устройство выполняет в mesh-сети",
-      "label": "Роль"
+      "description": "Какую роль выполняет устройство в Mesh-сети",
+      "label": "Роль устройства"
+    },
+    "options": {
+      "label": "Опции",
+      "description": "Device role, rebroadcast mode, and node-info broadcast cadence"
+    },
+    "hardware": {
+      "label": "Оборудование",
+      "description": "Hardware-related toggles"
+    },
+    "timeZone": {
+      "label": "Часовой пояс",
+      "description": "POSIX time zone for dates on the device screen and log"
+    },
+    "gpio": {
+      "label": "GPIO",
+      "description": "GPIO pin overrides"
+    },
+    "useBrowserTimeZone": {
+      "label": "Use browser time zone"
     }
   },
   "bluetooth": {
-    "title": "Настройки Bluetooth",
-    "description": "Настройки модуля Bluetooth",
-    "note": "Примечание: некоторые устройства (ESP32) не могут использовать Bluetooth и WiFi одновременно.",
+    "title": "Bluetooth",
+    "description": "Конфигурация Bluetooth-модуля",
+    "note": "Примечание: Некоторые устройства (ESP32) не могут использовать Bluetooth и WiFi одновременно",
     "enabled": {
-      "description": "Включить или отключить Bluetooth",
-      "label": "Включено"
+      "description": "Включение или отключение Bluetooth",
+      "label": "Bluetooth включен"
     },
     "pairingMode": {
-      "description": "Поведение выбора PIN.",
+      "description": "Выбора типа PIN-кода",
       "label": "Режим сопряжения"
     },
     "pin": {
-      "description": "PIN для сопряжения",
-      "label": "PIN"
+      "description": "PIN to use when pairing in fixed-PIN mode",
+      "label": "Фиксированный PIN-код"
+    },
+    "bluetoothConfig": {
+      "label": "Настройка Bluetooth",
+      "description": "Bluetooth configuration"
     }
   },
   "display": {
-    "description": "Настройки экрана устройства",
-    "title": "Настройки экрана",
+    "description": "Конфигурация дисплея устройства",
+    "title": "Дисплей",
     "headingBold": {
-      "description": "Сделать заголовок жирным",
-      "label": "Жирный заголовок"
+      "description": "Жирный текст заголовка",
+      "label": "Выделять жирным заголовок"
     },
     "carouselDelay": {
-      "description": "Скорость переключения окон",
-      "label": "Задержка карусели"
+      "description": "Частота переключения окон на дисплее",
+      "label": "Интервал карусели"
     },
     "compassNorthTop": {
-      "description": "Зафиксировать север вверху компаса",
-      "label": "Север сверху"
+      "description": "Зафиксировать северную точку компаса",
+      "label": "Всегда указывать на север"
     },
     "displayMode": {
-      "description": "Вариант компоновки экрана",
-      "label": "Режим отображения"
+      "description": "Цветовая схема дисплея",
+      "label": "Режим экрана"
     },
     "displayUnits": {
-      "description": "Показывать метрические или имперские единицы",
-      "label": "Единицы измерения"
+      "description": "Отображение метрических или имперских единиц измерения",
+      "label": "Система измерения"
     },
     "flipScreen": {
       "description": "Повернуть экран на 180 градусов",
@@ -101,120 +146,150 @@
     },
     "gpsDisplayUnits": {
       "description": "Формат отображения координат",
-      "label": "Единицы GPS"
+      "label": "Формат GPS"
     },
     "oledType": {
-      "description": "Тип OLED-экрана, подключённого к устройству",
+      "description": "Тип OLED-дисплея, установленного на устройстве",
       "label": "Тип OLED"
     },
     "screenTimeout": {
-      "description": "Выключать экран через это время",
-      "label": "Тайм-аут экрана"
+      "description": "Отключить дисплей по истечению времени",
+      "label": "Включать экран на"
     },
     "twelveHourClock": {
-      "description": "Использовать 12-часовой формат времени",
-      "label": "12-часовой формат"
+      "description": "Display time in 12h format",
+      "label": "Использовать 12-часовой формат времени"
     },
     "wakeOnTapOrMotion": {
-      "description": "Пробуждать устройство по касанию или движению",
-      "label": "Пробуждать по касанию или движению"
+      "description": "Включить дисплей при нажатии или движении",
+      "label": "Включать экран при касании или движении"
+    },
+    "deviceDisplay": {
+      "label": "Дисплей устройства",
+      "description": "Display orientation and clock"
+    },
+    "advanced": {
+      "label": "Расширенные",
+      "description": "Advanced display settings"
+    },
+    "compassOrientation": {
+      "label": "Направление компаса",
+      "description": "Compass orientation relative to the screen"
     }
   },
   "lora": {
-    "title": "Настройки mesh-сети",
-    "description": "Настройки LoRa для mesh-сети",
+    "title": "LoRa",
+    "description": "LoRa radio configuration",
     "bandwidth": {
-      "description": "Ширина канала в кГц",
-      "label": "Ширина полосы"
+      "description": "Channel bandwidth in kHz",
+      "label": "Ширина канала"
     },
     "boostedRxGain": {
-      "description": "Усиленный RX Gain",
-      "label": "Усиленный RX Gain"
+      "description": "Усиление сигнала приёма",
+      "label": "Усиление RX"
     },
     "codingRate": {
-      "description": "Знаменатель скорости кодирования",
-      "label": "Скорость кодирования"
+      "description": "Уровень помехоустойчивости связи",
+      "label": "Частота кодирования"
     },
-    "frequencyOffset": {
-      "description": "Смещение частоты для компенсации ошибок калибровки кварца",
-      "label": "Смещение частоты"
+    "codingRateOverride": {
+      "label": "Переопределение скорости кодирования",
+      "description": "Добавляет коррекцию ошибок поверх пресета. Более высокая скорость кодирования увеличивает длительность передачи каждого пакета и расходует больше рабочего цикла и ресурсов канала.",
+      "maxDescription": "В этом пресете уже используется максимальная скорость кодирования.",
+      "presetDefault": "Preset default ({{rate}})",
+      "fraction": "4/{{rate}}"
     },
     "frequencySlot": {
-      "description": "Номер частотного канала LoRa",
-      "label": "Частотный слот"
+      "description": "Your node's operating frequency is calculated based on the region, modem preset, and this field. When 0, the slot is automatically calculated based on the primary channel name and will change from the default public slot.",
+      "label": "Частота слота"
     },
     "hopLimit": {
-      "description": "Максимальное число прыжков",
-      "label": "Лимит прыжков"
+      "description": "Задает максимальное количество прыжков, по умолчанию - 3. Увеличение количества также увеличивает перегрузку и должно использоваться с осторожностью. Сообщения с 0 прыжков не будут получать подтверждения.",
+      "label": "Лимит хопов"
     },
     "ignoreMqtt": {
-      "description": "Не пересылать сообщения MQTT по mesh-сети",
+      "description": "Не пересылать сообщения из MQTT по Mesh-сети",
       "label": "Игнорировать MQTT"
     },
     "modemPreset": {
-      "description": "Используемый пресет модема",
-      "label": "Пресет модема"
+      "description": "Доступные пресеты модема, по умолчанию - Long Fast.",
+      "descriptionForRegion": "Presets allowed in the selected region. The region's default is marked.",
+      "defaultSuffix": "(default)",
+      "label": "Шаблоны"
     },
     "okToMqtt": {
-      "description": "Если установлено значение true, эта конфигурация указывает, что пользователь разрешает выгрузку пакета в MQTT. Если установлено значение false, удалённым нодам предлагается не пересылать пакеты в MQTT",
-      "label": "Разрешено в MQTT"
+      "description": "Если включено, пользователь разрешает загрузку пакетов в MQTT. Если выключено, удалённые ноды получают запрос не пересылать пакеты в MQTT.",
+      "label": "ОК в MQTT"
     },
     "overrideDutyCycle": {
       "description": "Переопределить рабочий цикл",
       "label": "Переопределить рабочий цикл"
     },
     "overrideFrequency": {
-      "description": "Переопределить частоту",
+      "description": "Ручная настройка частоты",
       "label": "Переопределить частоту"
     },
+    "paFanDisabled": {
+      "label": "PA вентилятор выключен",
+      "description": "Turn off the power amplifier's cooling fan"
+    },
     "region": {
-      "description": "Задаёт регион для вашей ноды",
-      "label": "Регион"
+      "description": "Регион, в котором вы будете использовать ваше радио.",
+      "licensedOnlySuffix": "(licensed operators only)",
+      "label": "Регион / Страна"
     },
     "spreadingFactor": {
-      "description": "Количество чирпов на символ",
-      "label": "Фактор расширения"
+      "description": "Определяет компромисс между скоростью и дальностью связи (чирпов на символ)",
+      "label": "Коэффициент распространения"
     },
     "transmitEnabled": {
-      "description": "Включить/выключить передачу (TX) для LoRa",
+      "description": "Включить/отключить передачу с радио LoRa",
       "label": "Передача включена"
     },
     "transmitPower": {
       "description": "Максимальная мощность передачи",
-      "label": "Мощность передачи"
+      "label": "Мощность передатчика"
     },
     "usePreset": {
-      "description": "Использовать один из предопределённых пресетов модема",
-      "label": "Использовать пресет"
+      "description": "Использовать один из предустановленных пресетов",
+      "label": "Использовать шаблон"
     },
     "meshSettings": {
-      "description": "Настройки LoRa для mesh-сети",
-      "label": "Настройки mesh-сети"
+      "description": "Конфигурация LoRa-радиосвязи",
+      "label": "Настройка Mesh-сети"
     },
     "waveformSettings": {
-      "description": "Настройки формы сигнала LoRa",
+      "description": "Конфигурация LoRa-сигнала",
       "label": "Настройки формы сигнала"
     },
     "radioSettings": {
       "label": "Настройки радио",
-      "description": "Настройки LoRa-радиомодуля"
+      "description": "Конфигурация LoRa-радио"
+    },
+    "optionsCard": {
+      "label": "Опции",
+      "description": "LoRa core options"
+    },
+    "advancedCard": {
+      "label": "Расширенные",
+      "description": "Advanced LoRa parameters"
     }
   },
   "network": {
-    "title": "Настройки WiFi",
-    "description": "Конфигурация WiFi-радио",
-    "note": "Примечание: некоторые устройства (ESP32) не могут использовать Bluetooth и WiFi одновременно.",
+    "title": "Сеть",
+    "description": "Network configuration",
+    "note": "Примечание: Некоторые устройства (ESP32) не могут использовать Bluetooth и WiFi одновременно",
     "addressMode": {
-      "description": "Выбор способа назначения адреса",
-      "label": "Режим адресации"
+      "description": "Выбор режима IP-адресации ",
+      "label": "Address mode"
     },
     "dns": {
       "description": "DNS-сервер",
-      "label": "DNS"
+      "label": "Служба доменных имен (DNS)"
     },
     "ethernetEnabled": {
       "description": "Включить или отключить Ethernet-порт",
-      "label": "Включено"
+      "label": "Ethernet включен"
     },
     "gateway": {
       "description": "Шлюз по умолчанию",
@@ -222,249 +297,533 @@
     },
     "ip": {
       "description": "IP-адрес",
-      "label": "IP"
+      "label": "IP-адрес"
     },
     "psk": {
       "description": "Пароль сети",
-      "label": "PSK"
+      "label": "Пароль"
     },
     "ssid": {
       "description": "Имя сети",
-      "label": "SSID"
+      "label": "Название сети"
     },
     "subnet": {
       "description": "Маска подсети",
       "label": "Подсеть"
     },
     "wifiEnabled": {
-      "description": "Включить или отключить WiFi-радио",
-      "label": "Включено"
+      "description": "Включение или отключение WiFi-модуля",
+      "label": "WiFi включен"
     },
-    "meshViaUdp": {
-      "label": "Mesh-сеть через UDP"
+    "udpBroadcast": {
+      "label": "UDP трансляция",
+      "description": "Включить вещание пакетов через UDP в локальной сети."
     },
     "ntpServer": {
       "label": "NTP-сервер"
     },
     "rsyslogServer": {
-      "label": "Rsyslog-сервер"
+      "label": "Сервер rsyslog"
     },
     "ethernetConfigSettings": {
       "description": "Конфигурация Ethernet-порта",
-      "label": "Настройки Ethernet"
+      "label": "Настройка Ethernet"
     },
     "ipConfigSettings": {
-      "description": "IP-конфигурация",
-      "label": "Настройки IP"
+      "description": "Настройка IP",
+      "label": "Конфигурация IP-адресации"
     },
     "ntpConfigSettings": {
-      "description": "Конфигурация NTP",
-      "label": "Настройки NTP"
+      "description": "Конфигурация NTP-сервера",
+      "label": "Настройка NTP"
     },
     "rsyslogConfigSettings": {
-      "description": "Конфигурация Rsyslog",
-      "label": "Настройки Rsyslog"
+      "description": "Конфигурация Rsyslog-логирования",
+      "label": "Настройка Rsyslog"
     },
     "udpConfigSettings": {
-      "description": "Конфигурация UDP поверх mesh-сети",
-      "label": "Настройки UDP"
+      "description": "Конфигурация Mesh-сети по LAN (UDP)",
+      "label": "UDP Config"
+    },
+    "wifiOptions": {
+      "label": "Настройки WiFi",
+      "description": "WiFi configuration"
+    },
+    "ethernetOptionsCard": {
+      "label": "Настройки Ethernet",
+      "description": "Ethernet configuration"
+    },
+    "advancedCard": {
+      "label": "Расширенные",
+      "description": "NTP, rsyslog, IPv4 mode and address overrides"
     }
   },
   "position": {
-    "title": "Настройки позиции",
-    "description": "Настройки модуля позиционирования",
+    "title": "Местоположение",
+    "description": "Position settings",
     "broadcastInterval": {
-      "description": "Как часто ваша позиция отправляется по mesh-сети",
-      "label": "Интервал рассылки"
+      "description": "Максимальное время между передачами позиции нодой.",
+      "label": "Период трансляции"
     },
     "enablePin": {
-      "description": "Переопределение пина включения GPS-модуля",
-      "label": "Пин включения"
+      "description": "GPS enable GPIO pin override",
+      "label": "GPIO EN GPS"
     },
     "fixedPosition": {
-      "description": "Не передавать GPS-позицию, а использовать указанную вручную",
-      "label": "Фиксированная позиция",
+      "description": "Задать фиксированное местоположение вручную",
+      "label": "Фиксированное положение",
       "latitude": {
         "label": "Широта",
-        "description": "Десятичные градусы между -90 и 90 (например, 37.7749)"
+        "description": "Decimal degrees between -90 and 90 (e.g., 37.7749)"
       },
       "longitude": {
         "label": "Долгота",
-        "description": "Десятичные градусы между -180 и 180 (например, -122.4194)"
+        "description": "Decimal degrees between -180 and 180 (e.g., -122.4194)"
       },
       "altitude": {
         "label": "Высота",
-        "description": "Необязательно — введите высоту в {{unit}} над уровнем моря (например, 100). Оставьте пустым, если неизвестно, или добавьте высоту для антенн/мачт."
+        "description": "Optional — enter the altitude in {{unit}} above sea level (e.g., 100). Leave blank if unknown or add extra height for antennas/masts."
       }
     },
     "gpsMode": {
-      "description": "Настройте, включён ли GPS устройства, выключен или отсутствует",
-      "label": "Режим GPS"
+      "description": "Режим передачи местоположения",
+      "label": "Режим передачи GPS"
     },
     "gpsUpdateInterval": {
-      "description": "Как часто следует получать GPS-фикс",
-      "label": "Интервал обновления GPS"
+      "description": "How often should we try to get a GPS position (<10sec keeps GPS on).",
+      "label": "Интервал опроса GPS"
     },
     "positionFlags": {
-      "description": "Необязательные поля для включения в сообщения о позиции. Чем больше полей выбрано, тем больше будет сообщение, что приводит к увеличению времени в эфире и риску потери пакетов.",
+      "description": "Optional fields to include when assembling position messages. The more fields are included, the larger the message will be — leading to longer airtime and a higher risk of packet loss.",
       "label": "Флаги позиции"
     },
     "receivePin": {
-      "description": "Переопределение RX-пина GPS-модуля",
-      "label": "Пин приёма"
+      "description": "GPS receive GPIO pin override",
+      "label": "GPIO приёма GPS"
     },
     "smartPositionEnabled": {
-      "description": "Отправлять позицию только при значимом изменении",
-      "label": "Включить умную позицию"
+      "description": "Отправлять позицию только при значимом изменении местоположения",
+      "label": "Умная позиция"
     },
     "smartPositionMinDistance": {
-      "description": "Минимальная дистанция (в метрах), которую нужно пройти перед отправкой обновления",
-      "label": "Мин. дистанция умной позиции"
+      "description": "Минимальное расстояние для умной рассылки координаты.",
+      "label": "Умное расстояние"
     },
     "smartPositionMinInterval": {
-      "description": "Минимальный интервал (в секундах), который должен пройти перед отправкой обновления",
-      "label": "Мин. интервал умной позиции"
+      "description": "Чем меньше расстояние, тем быстрее будет отправляться обновление позицию.",
+      "label": "Умный интервал"
     },
     "transmitPin": {
-      "description": "Переопределение TX-пина GPS-модуля",
-      "label": "Пин передачи"
+      "description": "GPS transmit GPIO pin override",
+      "label": "GPIO передачи GPS"
     },
     "intervalsSettings": {
-      "description": "Как часто отправлять обновления позиции",
-      "label": "Интервалы"
+      "description": "Как часто отправлять обновления местоположения",
+      "label": "Интервалы обновления местоположения"
     },
     "flags": {
-      "placeholder": "Выберите флаги позиции...",
+      "placeholder": "Передаваемые параметры местоположения",
       "altitude": "Высота",
-      "altitudeGeoidalSeparation": "Геоидальная разность высот",
-      "altitudeMsl": "Высота — средний уровень моря",
-      "dop": "Размытость точности (DOP), по умолчанию используется PDOP",
-      "hdopVdop": "Если DOP задан, использовать значения HDOP/VDOP вместо PDOP",
+      "altitudeGeoidalSeparation": "Геоидная поправка высоты",
+      "altitudeMsl": "Высота относительно уровня моря ",
+      "dop": "Коэффициент снижения точности (DOP, по умолчанию PDOP)",
+      "hdopVdop": "Использовать HDOP / VDOP вместо PDOP",
       "numSatellites": "Количество спутников",
-      "sequenceNumber": "Порядковый номер",
-      "timestamp": "Временная метка",
-      "unset": "Не задано",
-      "vehicleHeading": "Курс",
-      "vehicleSpeed": "Скорость"
+      "sequenceNumber": "Порядковый номер пакета",
+      "timestamp": "Отметка времени",
+      "unset": "Не установлена",
+      "vehicleHeading": "Направление движения",
+      "vehicleSpeed": "Скорость транспорта"
+    },
+    "positionPacket": {
+      "label": "Пакет позиции",
+      "description": "Position broadcast configuration"
+    },
+    "deviceGps": {
+      "label": "GPS устройства",
+      "description": "Device GPS configuration"
+    },
+    "advancedDeviceGps": {
+      "label": "Расширенное GPS устройство",
+      "description": "GPIO pin overrides for the GPS hardware"
+    },
+    "useBrowserLocation": {
+      "label": "Use browser location",
+      "busy": "Reading location…",
+      "failed": "Could not read browser location"
     }
   },
   "power": {
     "adcMultiplierOverride": {
-      "description": "Используется для коррекции показаний напряжения батареи",
-      "label": "Переопределение коэффициента ADC"
+      "description": "Калибровочный множитель для показаний напряжения батареи",
+      "label": "Коэффициент переопределения ADC"
+    },
+    "adcOverrideEnabled": {
+      "label": "Коэффициент переопределения ADC",
+      "description": "Override the battery voltage reading's ADC multiplier"
     },
     "ina219Address": {
-      "description": "Адрес монитора батареи INA219",
-      "label": "Адрес INA219"
+      "description": "Адрес датчика тока/напряжения INA219 на шине I²C",
+      "label": "I2C-адрес INA_2XX батареи"
     },
     "lightSleepDuration": {
-      "description": "Сколько устройство будет в лёгком сне",
+      "description": "Как долго устройство (ESP32/NRF52) будет в лёгком сне до пробуждения (макс. 2³²)",
       "label": "Длительность лёгкого сна"
     },
     "minimumWakeTime": {
-      "description": "Минимальное время бодрствования после получения пакета",
+      "description": "Минимальное время бодрствования устройства после получения пакета",
       "label": "Минимальное время бодрствования"
     },
     "noConnectionBluetoothDisabled": {
-      "description": "Если устройство не получает Bluetooth-подключение, BLE-радио будет отключено через это время",
-      "label": "Отключение Bluetooth при отсутствии подключения"
+      "description": "Если устройство не получает Bluetooth-пакеты, BLE модуль будет отключен по истечению этого времени",
+      "label": "Длительность ожидания Bluetooth"
     },
     "powerSavingEnabled": {
-      "description": "Выберите, если питание от источника с малым током (например, солнечного), чтобы максимально снизить потребление.",
-      "label": "Включить режим энергосбережения"
+      "description": "Выберите, если устройство питается от слабого источника (напр. солнечной панели), чтобы сократить потребление энергии ",
+      "label": "Power saving"
     },
     "shutdownOnBatteryDelay": {
-      "description": "Автоматически выключать ноду через это время при питании от батареи, 0 — без ограничения",
-      "label": "Задержка выключения от батареи"
+      "description": "Автоматически выключать ноду по истечению этого времени при питании от батареи. 0 для отключения функции.",
+      "label": "Выключение при потере мощности"
     },
     "superDeepSleepDuration": {
-      "description": "Сколько устройство будет в сверхглубоком сне",
-      "label": "Длительность сверхглубокого сна"
+      "description": "Как долго устройство (ESP32) будет в супер глубоком сне до пробуждения (макс. 2³²)",
+      "label": "Длительность супер-глубокого сна"
     },
     "powerConfigSettings": {
-      "description": "Настройки модуля питания",
-      "label": "Настройки питания"
+      "description": "Настройка модуля питания",
+      "label": "Настройка питания"
     },
     "sleepSettings": {
-      "description": "Настройки сна модуля питания",
+      "description": "Параметры сна ноды",
       "label": "Настройки сна"
+    },
+    "powerConfig": {
+      "label": "Настройка питания",
+      "description": "Power and sleep configuration"
     }
   },
   "security": {
-    "description": "Параметры безопасности",
-    "title": "Настройки безопасности",
-    "button_backupKey": "Резервная копия ключа",
-    "adminChannelEnabled": {
-      "description": "Разрешить входящее управление устройством через небезопасный устаревший админ-канал",
-      "label": "Разрешить устаревший админ"
-    },
+    "description": "Параметры безопасности соединения",
+    "title": "Безопасность",
     "enableDebugLogApi": {
-      "description": "Выводить живой отладочный лог по COM-порту, просматривать и экспортировать логи устройства с удалением координат по Bluetooth",
-      "label": "Включить API отладочных логов"
+      "description": "Продолжить вывод журнала отладки (без данных о местоположении) в реальном времени по COM-порту или Bluetooth, при включенном API-клиенте",
+      "label": "API журнала отладки включен"
     },
     "managed": {
-      "description": "Если включено, параметры устройства можно менять удалённо только через ноду Remote Admin с помощью админ-сообщений. Не включайте эту опцию, если не настроена хотя бы одна подходящая нода Remote Admin и её публичный ключ не сохранён в одном из полей выше.",
+      "description": "Если включено, параметры конфигурации устройства можно будет изменять удалённо только с помощью админ-сообщений от ноды-администратора. НЕ ВКЛЮЧАЙТЕ эту опцию до тех пор, пока не будет настроена хотя бы одна подходящая удалённая нода-администратор и её открытый ключ (или исп. небезопасный канал) не будет сохранён в одном из полей выше. Локальная запись будет заблокирована (только чтение).",
       "label": "Управляемый режим"
     },
     "privateKey": {
-      "description": "Используется для создания общего ключа с удалённым устройством",
+      "description": "Используется для создания открытого ключа с удаленным устройством",
       "label": "Приватный ключ"
     },
     "publicKey": {
-      "description": "Отправляется другим нодам в mesh-сети, чтобы они могли вычислить общий секретный ключ",
+      "description": "Передаётся другим нодам в сети для вычисления общего секретного ключа",
       "label": "Публичный ключ"
     },
     "primaryAdminKey": {
-      "description": "Первичный публичный ключ, которому разрешено отправлять админ-сообщения этой ноде",
-      "label": "Первичный админ-ключ"
+      "description": "Первичный открытый ключ, уполномоченный отправлять административные сообщения на эту ноду",
+      "label": "Первичный ключ администратора"
     },
     "secondaryAdminKey": {
-      "description": "Вторичный публичный ключ, которому разрешено отправлять админ-сообщения этой ноде",
-      "label": "Вторичный админ-ключ"
+      "description": "Вторичный публичный ключ, уполномоченный отправлять административные сообщения на эту ноду",
+      "label": "Вторичный ключ администратора"
     },
     "serialOutputEnabled": {
-      "description": "Консоль COM-порта через Stream API",
-      "label": "Вывод через COM-порт включён"
+      "description": "Включить серийную консоль и работу API-клиента",
+      "label": "Консоль COM-порта"
     },
     "tertiaryAdminKey": {
-      "description": "Третичный публичный ключ, которому разрешено отправлять админ-сообщения этой ноде",
-      "label": "Третичный админ-ключ"
+      "description": "Третичный публичный ключ, уполномоченный отправлять административные сообщения на эту ноду",
+      "label": "Третичный ключ администратора"
     },
     "adminSettings": {
-      "description": "Настройки администратора",
+      "description": "Конфигурация администрирования",
       "label": "Настройки администратора"
     },
     "loggingSettings": {
-      "description": "Настройки логирования",
-      "label": "Настройки логирования"
+      "description": "Конфигурация логирования",
+      "label": "Настройки журнала отладки"
+    },
+    "directMessageKey": {
+      "label": "Ключ прямого сообщения",
+      "description": "Public + private direct-message keys"
+    },
+    "adminKeysCard": {
+      "label": "Ключи администратора",
+      "description": "Admin authentication keys"
+    },
+    "logsCard": {
+      "label": "Журналы",
+      "description": "Logging configuration"
+    },
+    "administration": {
+      "label": "Администрирование",
+      "description": "Managed mode and lockdown"
+    },
+    "packetSignaturesCard": {
+      "label": "Подлинность пакета",
+      "description": "How the device treats signed and unsigned packets it receives (firmware 2.8+)"
+    },
+    "packetSignaturePolicy": {
+      "label": "Уровень защиты",
+      "compatible": "Совместимо — принять не подписано",
+      "compatibleDescription": "Для максимальной совместимости принимать трафик без цифровой подписи. Пакет все равно будет отброшен, если подпись неверна и ее возможно проверить.",
+      "balanced": "Сбалансировано — предпочтительно аутентифицировать",
+      "balancedDescription": "Отклонять неподписанные попытки понижения рейтинга от нод, которые, как известно, подписаны.",
+      "strict": "Строгий — требуется аутентификация",
+      "strictDescription": "Показывать и обрабатывать только криптографически аутентифицированные mesh-пакеты. Старые ноды и слишком большие пакеты могут исчезнуть.",
+      "unsupported": "Это подключенное устройство не поддерживает верификацию подписи пакетов.",
+      "strictConfirm": {
+        "title": "Включить строгую аутентификацию?",
+        "description": "Строгий игнорирует любые удалённые mesh-пакеты, которые не прошли криптографическую аутентификацию. Более старая прошивка, лицензированные устройства или ноды Ham без PKI-ключей и слишком большие пакеты могут перестать работать. Прямые сообщения с PKI-аутентификацией остаются доступными.",
+        "confirm": "Включить строгий"
+      }
+    },
+    "lockdown": {
+      "label": "Режим блокировки",
+      "description": "Encrypts the radio's stored settings and withholds them from clients until they unlock it with a passphrase.",
+      "status": "Статус",
+      "state": {
+        "off": "Выкл",
+        "unlocked": "Unlocked",
+        "locked": "Заблокировано",
+        "needsProvision": "Not set up",
+        "unlockFailed": "Unlock failed"
+      },
+      "bootsRemaining": "Reboots remaining: {{count}}",
+      "expires": "Expires: {{date}}",
+      "lockNow": "Lock now",
+      "lockNowDescription": "Reboots the radio into the locked state. You'll need the passphrase to use it again.",
+      "disable": "Отключить блокировку",
+      "disableDescription": "Turns lockdown off for good. Requires the passphrase."
     }
   },
   "user": {
-    "title": "Настройки пользователя",
-    "description": "Настройте имя устройства и параметры идентификации",
+    "title": "Пользователь",
+    "description": "Настройте имя и идентификацию устройства",
     "longName": {
       "label": "Полное имя",
-      "description": "Ваше полное отображаемое имя (1–40 символов)",
+      "description": "Your full display name, up to 24 bytes. Emoji and accented letters use more than one byte each.",
       "validation": {
-        "min": "Полное имя должно быть не короче 1 символа",
-        "max": "Полное имя должно быть не длиннее 40 символов"
+        "min": "Длинное имя должно содержать минимум 1 символ",
+        "max": "Длинное имя должно содержать не более 40 символов"
       }
     },
     "shortName": {
       "label": "Короткое имя",
-      "description": "Сокращённое имя (2–4 символа)",
+      "description": "Your abbreviated name, up to 4 bytes (2–4 letters; one emoji fills it)",
       "validation": {
-        "min": "Короткое имя должно быть не короче 2 символов",
-        "max": "Короткое имя должно быть не длиннее 4 символов"
+        "min": "Короткое имя должно содержать минимум 2 символа",
+        "max": "Short name must be at most 4 bytes. Emoji and accented letters use more than one byte each."
       }
     },
     "isUnmessageable": {
-      "label": "Недоступен для сообщений",
-      "description": "Используется для обозначения необслуживаемых или инфраструктурных нод, чтобы отключить обмен сообщениями для нод, которые никогда не отвечают."
+      "label": "Не отправляемо",
+      "description": "Неконтролируемая или инфраструктура"
     },
     "isLicensed": {
-      "label": "Лицензированный радиолюбитель (HAM)",
-      "description": "Включите, если вы лицензированный радиолюбитель; это отключает шифрование и несовместимо с сетью Meshtastic по умолчанию."
+      "label": "Лицензия радиолюбителя (HAM)",
+      "description": "Включение данной опции отключает шифрование и несовместимо с основной сетью Meshtastic."
+    },
+    "userConfig": {
+      "label": "Настройки пользователя",
+      "description": "Identity and licensing"
+    },
+    "nodeId": {
+      "label": "ID ноды",
+      "description": "Read-only — assigned by the device"
+    },
+    "hardwareModel": {
+      "label": "Модель оборудования",
+      "description": "Read-only — reported by the device"
+    },
+    "statusMessage": {
+      "label": "Сообщение о состоянии",
+      "description": "A public status message that is broadcast to the mesh on change and every 12 hours. Up to 80 bytes."
     }
+  },
+  "sections": {
+    "userDescription": "Identity and licensing.",
+    "loraDescription": "Radio settings. Radios only hear each other when they use the same region and preset.",
+    "channelsDescription": "Up to 8 channels. Only radios with the same name and key can read a channel.",
+    "securityDescription": "Keys used for direct messages and remote administration.",
+    "deviceDescription": "How this radio behaves on the mesh.",
+    "moduleDescription": "Optional features. Each module has its own settings.",
+    "administrationDescription": "Restart or reset the connected radio.",
+    "backupDescription": "Save this radio’s settings to a file, or restore them.",
+    "firmwareDescription": "Firmware is installed with the Meshtastic Web Flasher.",
+    "cleanNodesDescription": "Remove old nodes so your node list and map stay useful.",
+    "debugDescription": "Live logs from the radio, for troubleshooting.",
+    "appDescription": "Preferences for this client. They stay in this browser and don’t change the radio.",
+    "messageFilterDescription": "Hide incoming messages that contain words you choose. Each radio keeps its own list, in this browser.",
+    "aboutDescription": "Versions and legal information.",
+    "helpDescription": "Guides, troubleshooting and community.",
+    "positionDescription": "GPS, fixed position and how often to share it.",
+    "powerDescription": "Power saving and shutdown on low battery.",
+    "networkDescription": "Wi-Fi and Ethernet, on radios that have them.",
+    "displayDescription": "Screen timeout, units and layout.",
+    "bluetoothDescription": "Pairing mode and PIN.",
+    "deviceRoleDescription": "Role, rebroadcasting and other device behaviour."
+  },
+  "settingsLayout": {
+    "search": "Настройки поиска",
+    "noResults": "No settings match “{{query}}”.",
+    "learnMore": "Подробности",
+    "learnMoreAbout": "Learn more about {{section}} (opens in a new tab)",
+    "thisRadio": "this radio",
+    "backToSettings": "Back to settings",
+    "backTo": "Back to {{section}}",
+    "open": "Open",
+    "otherDeviceSettings": "Other device settings",
+    "sameLayout": "Same layout inside each",
+    "modules": "Модули",
+    "moduleOn": "On · Configure",
+    "moduleOff": "Off · Configure",
+    "moduleConfigure": "Configure",
+    "unsavedTitle": "You have unsaved changes",
+    "restartNote": "Saving restarts {{device}}. It reconnects on its own in a few seconds.",
+    "savingTitle": "Saving changes",
+    "saveStage": {
+      "sending": "Sending your changes to {{device}}…",
+      "restarting": "{{device}} is restarting to apply them…",
+      "reconnecting": "Reconnecting to {{device}}…",
+      "loading": "Loading settings from {{device}}…"
+    },
+    "savedTitle": "Сохранено",
+    "savedBack": "{{device}} is back with your changes.",
+    "saveUnreachable": "Your changes are saved, but {{device}} hasn't reconnected yet. Check it in Connections.",
+    "savedManaged": "Managed mode is on. {{device}} now only accepts changes from its admin radios.",
+    "managedNotAloneTitle": "Save managed mode on its own",
+    "managedNotAloneDescription": "Once managed mode is on, {{device}} ignores changes from this app. Save or reset your other changes first, then turn on managed mode.",
+    "fixErrors": "Fix the highlighted fields before saving.",
+    "working": "Working…",
+    "opensInNewTab": "(opens in a new tab)"
+  },
+  "adminSection": {
+    "powerCard": "Питание",
+    "dangerZone": "Danger zone",
+    "dangerZoneDescription": "These can’t be undone. Each one asks you to confirm first."
+  },
+  "firmwareSection": {
+    "installedCard": "Installed",
+    "firmware": "Прошивка",
+    "firmwareHelp": "Reported by the radio.",
+    "hardware": "Оборудование",
+    "notReported": "Not reported yet",
+    "updateCard": "Обновить",
+    "openFlasher": "Open Web Flasher",
+    "openFlasherHelp": "Opens flasher.meshtastic.org in a new tab.",
+    "openFlasherHelpPreselect": "Opens flasher.meshtastic.org in a new tab and selects this radio's hardware when it can.",
+    "openFlasherAction": "Open flasher",
+    "guide": "Flashing guide",
+    "guideHelp": "Step-by-step instructions for each kind of hardware.",
+    "dfuHelp": "nRF52 radios can be put into DFU mode from Administration before flashing."
+  },
+  "helpSection": {
+    "resourcesCard": "Resources",
+    "docs": "Документалка",
+    "docsHelp": "Setup guides and every setting explained.",
+    "webClient": "Web client guide",
+    "webClientHelp": "How this app works, from connecting to messaging.",
+    "gettingStarted": "Getting started",
+    "gettingStartedHelp": "Set up a new radio and join your local mesh.",
+    "issues": "Report a problem",
+    "issuesHelp": "Open an issue for this app on GitHub.",
+    "shortcutsCard": "Keyboard shortcuts",
+    "commandMenu": "Command menu",
+    "commandMenuHelp": "{{keys}} opens the command menu from anywhere.",
+    "goTo": "Go to {{page}}",
+    "show": "Показать",
+    "openLink": "Open",
+    "walkthroughCard": "Getting started",
+    "walkthrough": "Replay the welcome walkthrough",
+    "walkthroughHelp": "Walk through connecting a radio, your name and channels again.",
+    "walkthroughAction": "Запуск",
+    "troubleshootingCard": "Устранение неполадок",
+    "diagnostics": "Diagnostics",
+    "diagnosticsAction": "Скачать",
+    "traces": "Traces",
+    "tracesHelp": "Saves request timings to the radio as an OpenTelemetry (OTLP JSON) file, for tools like Jaeger or Grafana Tempo. Addresses are removed."
+  },
+  "appSection": {
+    "browserOnlyTitle": "Saved in this browser only",
+    "browserOnlyDescription": "Changes here apply straight away and don’t change the radio."
+  },
+  "aboutSection": {
+    "versionsCard": "Versions",
+    "webClient": "Web client",
+    "radioFirmware": "Radio firmware",
+    "hardware": "Оборудование",
+    "legalCard": "Legal"
+  },
+  "securitySection": {
+    "keysCard": "Keys",
+    "keysCardDescription": "Used for direct messages and to prove messages came from this radio.",
+    "remoteAdminCard": "Remote admin",
+    "remoteAdminCardDescription": "Radios holding one of these keys can change this radio’s settings.",
+    "accessCard": "Access",
+    "accessCardDescription": "How apps can reach this radio and its logs.",
+    "publicKeyHelp": "Shared automatically so others can send you encrypted direct messages.",
+    "privateKeyHelp": "Never share this. If you regenerate it, others can’t send you direct messages until they hear your new key.",
+    "show": "Показать",
+    "hide": "Скрыть",
+    "edit": "Редактировать",
+    "done": "Готово",
+    "cancel": "Отмена",
+    "adminKeyLabel": "Admin key {{number}}",
+    "adminKeyHelp": "Radios with this key can change this radio’s settings remotely.",
+    "newAdminKey": "New admin key",
+    "newAdminKeyHelp": "Paste the other radio’s public key (base64), choose one of your radios, or generate a new key pair.",
+    "addAdminKey": "Add admin key",
+    "addAdminKeyHelp": "Up to 3.",
+    "addKey": "+ Add key",
+    "removeAdminKey": "Remove admin key {{number}}",
+    "noAdminKeys": "No admin keys. Add one before turning on managed mode.",
+    "removeAdminKeyTitle": "Remove admin key {{number}}?",
+    "removeAdminKeyDescription": "The radio holding this key will no longer be able to change this radio’s settings.",
+    "removeLastManagedKey": "Managed mode is on and this is the last admin key. You can’t save until you add another key or turn managed mode off.",
+    "pickRadio": "Choose radio",
+    "pickRadioTitle": "Choose a radio to manage this one",
+    "pickRadioDescription": "Uses the selected radio’s public key. Once saved, that radio can change this node’s settings remotely, even when managed mode blocks changes from this app.",
+    "pickRadioSearch": "Search radios by name or ID",
+    "pickRadioEmpty": "No other radios with a public key yet.",
+    "keyVerified": "Verified",
+    "generateKey": "Сгенерировать"
+  },
+  "remoteSettings": {
+    "banner": "Managing {{name}} remotely",
+    "bannerHelp": "Changes go to {{name}} over the mesh, one section at a time.",
+    "exit": "Exit",
+    "exitLabel": "Exit remote settings for {{name}}",
+    "loading": "Loading from {{name}}…",
+    "loadingHelp": "Answers over the mesh can take up to 30 seconds.",
+    "unreachableTitle": "No answer from {{name}}",
+    "unreachableDescription": "Try again or move closer. If the answer arrives late, it still shows up here.",
+    "unauthorizedTitle": "{{name}} refused this radio",
+    "unauthorizedDescription": "This radio’s public key is no longer an admin key on {{name}}. Check admin access again from the node’s details.",
+    "errorTitle": "Couldn’t load this from {{name}}",
+    "errorDescription": "Try again in a moment.",
+    "retry": "Try again",
+    "unavailableTitle": "Can’t manage this node remotely",
+    "notSetUp": "This radio isn’t set up to manage {{name}}. Check admin access from the node’s details first.",
+    "noRadio": "Connect to a radio to manage {{name}} remotely.",
+    "waiting": "Reading this radio’s keys…",
+    "openLocal": "Open this radio’s settings",
+    "restartNote": "Saving sends each changed section to {{name}} separately. It may restart to apply them.",
+    "savedDescription": "{{name}} may restart to apply the changes.",
+    "partialTitle": "Not everything was saved",
+    "partialDescription": "{{saved}} of {{total}} changed sections saved to {{name}}. The rest are still here to save again.",
+    "failedTitle": "Couldn’t save to {{name}}",
+    "failedUnreachable": "No answer from {{name}}. Your changes are still here; try again or move closer.",
+    "failedUnauthorized": "{{name}} refused the change: this radio is no longer one of its admins.",
+    "failedError": "{{name}} didn’t accept the change. Your changes are still here.",
+    "privateKeyRemote": "Kept as {{name}} sent it. The private key can’t be changed remotely.",
+    "securityLocked": "{{name}}’s firmware doesn’t share its private key over remote admin, so its security settings can’t be changed remotely without replacing its identity."
+  },
+  "managedMode": {
+    "bannerTitle": "This radio is managed",
+    "bannerDescription": "It only accepts settings changes from its admin radios. Changes made here are ignored, so its settings are shown read-only."
   }
 }

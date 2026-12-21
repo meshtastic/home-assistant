@@ -1,38 +1,73 @@
 {
   "maplibre": {
-    "GeolocateControl.FindMyLocation": "Find my location",
-    "NavigationControl.ZoomIn": "Zoom in",
-    "NavigationControl.ZoomOut": "Zoom out",
-    "CooperativeGesturesHandler.WindowsHelpText": "Use Ctrl + scroll to zoom the map",
-    "CooperativeGesturesHandler.MacHelpText": "Use ⌘ + scroll to zoom the map",
-    "CooperativeGesturesHandler.MobileHelpText": "Use two fingers to move the map"
-  },
-  "layerTool": {
-    "nodeMarkers": "Show nodes",
-    "directNeighbors": "Show direct connections",
-    "remoteNeighbors": "Show remote connections",
-    "positionPrecision": "Show position precision",
-    "traceroutes": "Show traceroutes",
-    "waypoints": "Show waypoints"
-  },
-  "mapMenu": {
-    "locateAria": "Locate my node",
-    "layersAria": "Change map style"
+    "GeolocateControl.FindMyLocation": "내 위치 찾기",
+    "NavigationControl.ZoomIn": "확대",
+    "NavigationControl.ZoomOut": "축소",
+    "CooperativeGesturesHandler.WindowsHelpText": "지도를 확대/축소하려면 Ctrl + 스크롤을 사용하세요.",
+    "CooperativeGesturesHandler.MacHelpText": "지도를 확대/축소하려면 ⌘ + 스크롤을 사용하세요.",
+    "CooperativeGesturesHandler.MobileHelpText": "두 손가락을 사용하여 지도 이동"
   },
   "waypointDetail": {
     "edit": "편집",
-    "description": "Description:",
-    "createdBy": "Edited by:",
-    "createdDate": "Created:",
-    "updated": "Updated:",
-    "expires": "Expires:",
-    "distance": "Distance:",
-    "bearing": "Absolute bearing:",
-    "lockedTo": "Locked by:",
-    "latitude": "Latitude:",
-    "longitude": "Longitude:"
+    "details": "Waypoint details",
+    "description": "설명",
+    "createdBy": "편집자: ",
+    "createdDate": "생성일:",
+    "updated": "업데이트: ",
+    "expires": "만료:",
+    "distance": "거리:",
+    "bearing": "절대 방위:",
+    "lockedTo": "점유자:",
+    "latitude": "위도: ",
+    "longitude": "경도: "
   },
-  "myNode": {
-    "tooltip": "This device"
+  "page": {
+    "title": "지도",
+    "nodesWithPosition_one": "{{count}} node with position",
+    "nodesWithPosition_other": "{{count}} nodes with position",
+    "findLabel": "Find a node on the map",
+    "findPlaceholder": "Find a node",
+    "nodeListLabel": "Nodes on map",
+    "showNodes": "노드",
+    "noPositions": "No node has shared a position yet.",
+    "noMatches": "No nodes match."
+  },
+  "layers": {
+    "title": "Layers",
+    "open": "Map layers",
+    "nodeMarkers": "노드",
+    "directNeighbors": "Direct links",
+    "remoteNeighbors": "Neighbor links",
+    "waypoints": "Waypoints",
+    "positionPrecision": "Precision circles",
+    "heatmap": "Heatmap",
+    "heatmapMode": "Heatmap mode",
+    "density": "Density",
+    "snr": "SNR"
+  },
+  "controls": {
+    "label": "Map controls",
+    "center": "Center on my device",
+    "zoomIn": "확대",
+    "zoomOut": "축소"
+  },
+  "selected": {
+    "close": "닫기",
+    "traceroute": "추적 루트",
+    "moreDetails": "Node details",
+    "altitude": "{{value}} m altitude"
+  },
+  "pins": {
+    "expandStack_one": "Show {{count}} more node here",
+    "expandStack_other": "Show {{count}} more nodes here"
+  },
+  "snrTooltip": {
+    "label": "SNR:",
+    "unit": "dB"
+  },
+  "loadError": {
+    "title": "The map couldn't load",
+    "description": "Its code failed to download. This can happen after an update or while offline. Reload to try again.",
+    "reload": "Reload"
   }
 }
