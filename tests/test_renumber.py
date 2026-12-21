@@ -194,3 +194,35 @@ async def test_another_radio_behind_the_same_connection_is_not_taken_for_a_renum
     )
     assert entry.unique_id == str(GATEWAY_NUM)
     assert entry.options[CONF_OPTION_FILTER_NODES][0]["public_key"] == GATEWAY_KEY
+
+
+async def test_an_unselected_gateway_keeps_its_named_device_across_setups(
+    hass: HomeAssistant, fake_client: FakeClient  # noqa: ARG001
+) -> None:
+    entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer"}]})
+    entry.add_to_hass(hass)
+    device_registry = dr.async_get(hass)
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    gateway = device_registry.async_get_device_by_identifier((DOMAIN, str(GATEWAY_NUM)), entry.entry_id)
+    assert gateway is not None
+    assert gateway.name == "Gateway"
+    # the gateway entities carry only identifiers, so without a device setup of its own the device
+    # is nameless in the registry and loses these on every setup
+    assert gateway.serial_number == f"!{GATEWAY_NUM:08x}"
+    assert gateway.sw_version == "2.8.0"
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    again = device_registry.async_get_device_by_identifier((DOMAIN, str(GATEWAY_NUM)), entry.entry_id)
+    assert again is not None
+    assert again.id == gateway.id
+    assert again.name == "Gateway"
+    assert again.serial_number == gateway.serial_number
+    assert again.sw_version == gateway.sw_version
+
+

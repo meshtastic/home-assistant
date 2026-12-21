@@ -30,7 +30,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceConnectionCollisionError
 from homeassistant.helpers.entity_component import EntityComponent
-from homeassistant.helpers.typing import UNDEFINED, ConfigType
+from homeassistant.helpers.typing import ConfigType, Undefined
 from homeassistant.loader import async_get_loaded_integration
 
 from . import frontend, meshtastic_web, services
@@ -51,6 +51,7 @@ from .const import (
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
     CONF_CONNECTION_TYPE,
+    CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_FILTER_NODES,
     CONF_OPTION_TCP_PROXY,
     CONF_OPTION_TCP_PROXY_ENABLE,
@@ -280,6 +281,15 @@ async def _async_follow_renumbered_nodes(
         updates["options"] = {**entry.options, CONF_OPTION_FILTER_NODES: new_filter_nodes}
     if old_gateway_num in renumbered and entry.unique_id == str(old_gateway_num):
         updates["unique_id"] = str(gateway_num)
+    # A gateway need not be selected for import. Keep its identity available while offline.
+    gateway_key = node_public_key(gateway_node)
+    if (
+        gateway_key
+        and entry.data.get(CONF_CONNECTION_TYPE) == ConnectionType.TCP.value
+        and updates.get("unique_id", entry.unique_id) == str(gateway_num)
+        and entry.data.get(CONF_GATEWAY_PUBLIC_KEY) != gateway_key
+    ):
+        updates["data"] = {**entry.data, CONF_GATEWAY_PUBLIC_KEY: gateway_key}
     if updates:
         hass.config_entries.async_update_entry(entry, **updates)
 
@@ -310,7 +320,7 @@ def _is_gateway_renumber(
 async def async_setup_meshtastic_chat(hass: HomeAssistant, entry: MeshtasticConfigEntry) -> bool:
     try:
         await async_setup_chat(hass, entry)
-        await frontend.async_register_chat_frontend(hass, require_admin=all_chats_require_admin(hass))
+        await frontend.async_register_chat_frontend(hass, require_admin=all_chats_require_admin)
     except:  # noqa: E722
         LOGGER.warning("Failed to setup chat", exc_info=True)
         return False
@@ -322,7 +332,7 @@ async def async_unload_meshtastic_chat(hass: HomeAssistant, entry: MeshtasticCon
     try:
         await async_unload_chat(hass, entry)
         if any_chat_loaded(hass):
-            await frontend.async_register_chat_frontend(hass, require_admin=all_chats_require_admin(hass))
+            await frontend.async_register_chat_frontend(hass, require_admin=all_chats_require_admin)
         else:
             await frontend.async_unregister_chat_frontend(hass)
     except:  # noqa: E722
@@ -341,7 +351,21 @@ async def _setup_meshtastic_devices(
     filter_nodes = entry.options.get(CONF_OPTION_FILTER_NODES, [])
     filter_node_nums = [el["id"] for el in filter_nodes]
     device_hardware_names = await fetch_meshtastic_hardware_names(hass)
+    # the gateway always gets its device set up, selected or not, and goes first
+    # so selected peers can point at it as their via device
+    gateway_node_id = cast("int", gateway_node["num"])
+    await _setup_meshtastic_device(
+        client,
+        device_hardware_names,
+        device_registry,
+        entry,
+        gateway_node,
+        nodes.get(gateway_node_id, gateway_node),
+        gateway_node_id,
+    )
     for node_id, node in nodes.items():
+        if node_id == gateway_node_id:
+            continue
         if node_id in filter_node_nums:
             await _setup_meshtastic_device(
                 client, device_hardware_names, device_registry, entry, gateway_node, node, node_id
@@ -379,11 +403,11 @@ async def _setup_meshtastic_device(  # noqa: PLR0913
     hops_away = node.get("hopsAway", 99)
     snr = node.get("snr", 0)
     existing_device = device_registry.async_get_device_by_identifier((DOMAIN, str(node_id)), entry.entry_id)
-    # None clears the via device (the gateway has none); UNDEFINED keeps it while the gateway device is unregistered
+    # None clears the via device (the gateway has none); Undefined keeps it while the gateway device is unregistered
     via_device_id = None
     if gateway_node_id != node_id:
         gateway_device = device_registry.async_get_device_by_identifier((DOMAIN, str(gateway_node_id)), entry.entry_id)
-        via_device_id = gateway_device.id if gateway_device is not None else UNDEFINED
+        via_device_id = gateway_device.id if gateway_device is not None else Undefined
 
     if existing_device:
         connections.update(existing_device.connections)
@@ -404,8 +428,8 @@ async def _setup_meshtastic_device(  # noqa: PLR0913
         config_entry_id=entry.entry_id,
         identifiers={(DOMAIN, str(node_id))},
         name=user.get("longName") or str(node_id),
-        model=device_hardware_names.get(hw_model) if known else UNDEFINED,
-        model_id=str(hw_model) if known else UNDEFINED,
+        model=device_hardware_names.get(hw_model) if known else Undefined,
+        model_id=str(hw_model) if known else Undefined,
         serial_number=user.get("id") or f"!{node_id:08x}",
         via_device_id=via_device_id,
         sw_version=client.metadata.get("firmwareVersion")
