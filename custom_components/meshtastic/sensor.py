@@ -131,11 +131,6 @@ def _build_node_sensors(
             return None
         return dt.datetime.fromtimestamp(last_heard_int, tz=dt.UTC)
 
-    def position_attributes(device: MeshtasticNodeEntity) -> dict[str, Any]:
-        # latitude/longitude attributes are what the map card plots; absent until a position is known
-        position = device.coordinator.data.get(device.node_id, {}).get("position", {})
-        return {key: position[key] for key in ("latitude", "longitude", "altitude") if position.get(key) is not None}
-
     entities += [
         MeshtasticSensor(
             coordinator=coordinator,
@@ -225,7 +220,6 @@ def _build_node_sensors(
                 key="node_long_name",
                 entity_category=EntityCategory.DIAGNOSTIC,
                 value_fn=lambda device: device.coordinator.data[device.node_id].get("user", {}).get("longName", None),
-                attributes_fn=position_attributes,
             ),
             gateway=gateway,
             node_id=node_id,
