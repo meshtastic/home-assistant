@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from collections import Counter
 from copy import deepcopy
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
@@ -104,14 +105,69 @@ async def async_setup_entry(
             platform.domain, platform.platform_name, cast("str", entity.unique_id)
         )
         if registered_entity_id is None or registered_entity_id not in platform.domain_entities:
+            _async_name_node_entities(entity_registry, platform, [entity], {})
             async_add_entities([entity])
         else:
             existing_entity = cast("MeshtasticNodeNotify", platform.domain_entities[registered_entity_id])
-            if existing_entity.name != entity.name:
+            if existing_entity.base_name != entity.base_name:
+                previous = existing_entity.base_name
                 existing_entity.update_from(entity)
-                entity_registry.async_update_entity(registered_entity_id, name=entity.name)
+                _async_name_node_entities(entity_registry, platform, [], {node_id: previous})
 
     config_entry.async_on_unload(hass.bus.async_listen(EVENT_MESHTASTIC_API_NODE_UPDATED, _api_node_updated))
+
+
+@callback
+def _async_name_node_entities(
+    entity_registry: EntityRegistry,
+    platform: EntityPlatform,
+    new_entities: list[MeshtasticNodeNotify],
+    renamed: dict[int, str],
+) -> None:
+    """
+    Name node entities so that no two share a name: nodes with the same long name carry their node id.
+
+    Long names on a public mesh are neither unique nor ours to change, and anything that picks a target by name
+    (an input_select filled from these entities, for one) cannot cope with two alike.
+
+    The names set here are the entities' own. The registry's `name` belongs to the user and is never written;
+    earlier versions did store node names there, so those are cleared. `renamed` holds the previous base name of
+    each node whose long name just changed.
+    """
+    entities = {e.node_id: e for e in platform.domain_entities.values() if isinstance(e, MeshtasticNodeNotify)}
+    for entity in new_entities:
+        entities.setdefault(entity.node_id, entity)
+    with_id = {e.node_id: f"{e.base_name} (!{e.node_id:08x})" for e in entities.values()}
+    names = {e.node_id: e.base_name for e in entities.values()}
+    # repeated because a long name can itself read like another node's name with its id
+    while True:
+        counts = Counter(names.values())
+        alike = [n for n, name in names.items() if counts[name] > 1 and name != with_id[n]]
+        if not alike:
+            break
+        names.update({n: with_id[n] for n in alike})
+
+    for entity in entities.values():
+        name = names[entity.node_id]
+        changed = name != entity.name
+        entity.set_display_name(name)
+
+        entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, cast("str", entity.unique_id))
+        if entity_id is None or (entry := entity_registry.async_get(entity_id)) is None:
+            continue
+        stored_by_us = [entity.base_name, with_id[entity.node_id]]
+        if (previous := renamed.get(entity.node_id)) is not None:
+            stored_by_us += [previous, f"{previous} (!{entity.node_id:08x})"]
+        changes: dict[str, Any] = {}
+        if entry.name in stored_by_us:
+            changes["name"] = None
+        # settings pages show the registry's copy, which is otherwise only refreshed when the entity is added
+        if entity.hass is not None and entry.original_name != name:
+            changes["original_name"] = name
+        if changes:
+            entity_registry.async_update_entity(entity_id, **changes)
+        if changed and entity.hass is not None:
+            entity.async_write_ha_state()
 
 
 @callback
@@ -130,9 +186,28 @@ async def _add_node_entities(
         for node_id, node_info in nodes.items()
         if should_create_node(node_id)
     ]
+    # a refused renumber whose old number the radio has forgotten still has its entity and
+    # its automation: instantiate the old target instead of neither, when the new number
+    # is not itself an eligible live target
+    filter_names = {el["id"]: el.get("name") for el in config_entry.options.get(CONF_OPTION_FILTER_NODES, [])}
+    for old_num, new_num in config_entry.runtime_data.refused_renumbers.items():
+        if old_num in nodes or not should_create_node(old_num):
+            continue
+        if should_create_node(new_num) and new_num in nodes:
+            continue
+        name = filter_names.get(old_num)
+        if not name:
+            old_entity_id = entity_registry.async_get_entity_id(
+                platform.domain, platform.platform_name, f"meshtastic_node_{old_num}"
+            )
+            registry_entry = entity_registry.async_get(old_entity_id) if old_entity_id else None
+            original = registry_entry.original_name if registry_entry else None
+            name = original.removeprefix("Node ") if original else str(old_num)
+        entities.append(MeshtasticNodeNotify(node_id=old_num, entity_name=name))
     platform = entity_platform.async_get_current_platform()
     entity_registry = er.async_get(hass)
     new_entities = []
+    renamed = {}
     for e in entities:
         registered_entity_id = entity_registry.async_get_entity_id(
             platform.domain, platform.platform_name, cast("str", e.unique_id)
@@ -141,9 +216,10 @@ async def _add_node_entities(
             new_entities.append(e)
         else:
             existing_entity = cast("MeshtasticNodeNotify", platform.domain_entities[registered_entity_id])
-            if existing_entity.name != e.name:
+            if existing_entity.base_name != e.base_name:
+                renamed[e.node_id] = existing_entity.base_name
                 existing_entity.update_from(e)
-                entity_registry.async_update_entity(registered_entity_id, name=e.name)
+    _async_name_node_entities(entity_registry, platform, new_entities, renamed)
     if new_entities:
         async_add_entities(new_entities)
 
@@ -281,7 +357,8 @@ class MeshtasticNodeNotify(NotifyEntity):
         self._attr_unique_id = f"meshtastic_node_{node_id}"
         self._attr_supported_features = supported_features if supported_features is not None else NotifyEntityFeature(0)
         self._attr_device_info = device_info
-        self._attr_name = f"Node {entity_name}"
+        self.base_name = f"Node {entity_name}"
+        self._attr_name = self.base_name
         self._attr_extra_state_attributes = {"node_id": node_id, "user_id": f"!{node_id:08x}"}
 
     async def async_send_message(self, message: str, title: str | None = None) -> None:  # noqa: ARG002
@@ -297,11 +374,19 @@ class MeshtasticNodeNotify(NotifyEntity):
         if entity._node_id != self._node_id:
             return
 
-        self._attr_name = entity._attr_name
+        self.base_name = entity.base_name
+
+    @property
+    def node_id(self) -> int:
+        return self._node_id
+
+    def set_display_name(self, name: str) -> None:
+        self._attr_name = name
 
     @property
     def suggested_object_id(self) -> str | None:
-        return f"mesh {self._attr_name}"
+        # without the node id: that only tells display names apart, and entity ids are already made unique
+        return f"mesh {self.base_name}"
 
 
 class MeshtasticChannelNotify(NotifyEntity):
