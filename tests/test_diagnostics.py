@@ -11,7 +11,11 @@ from typing import TYPE_CHECKING
 
 from homeassistant.components.diagnostics import REDACTED
 
-from custom_components.meshtastic.const import CONF_CONNECTION_TCP_HOST, CONF_OPTION_FILTER_NODES
+from custom_components.meshtastic.const import (
+    CONF_CONNECTION_TCP_HOST,
+    CONF_GATEWAY_PUBLIC_KEY,
+    CONF_OPTION_FILTER_NODES,
+)
 from custom_components.meshtastic.diagnostics import async_get_config_entry_diagnostics
 
 from .conftest import GATEWAY_KEY, GATEWAY_NUM, HOST, PEER_KEY, PEER_NUM, FakeClient, make_entry
@@ -48,6 +52,7 @@ async def test_diagnostics_redact_secrets_and_keep_the_radio_section(
         assert secret not in rendered
 
     assert diagnostics["config_entry"]["data"][CONF_CONNECTION_TCP_HOST] == REDACTED
+    assert diagnostics["config_entry"]["data"][CONF_GATEWAY_PUBLIC_KEY] == REDACTED
     assert diagnostics["config_entry"]["title"] == REDACTED
     assert all(node["public_key"] == REDACTED for node in diagnostics["config_entry"]["options"]["nodes"])
 

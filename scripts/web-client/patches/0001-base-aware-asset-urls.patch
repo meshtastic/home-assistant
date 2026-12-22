@@ -1,5 +1,5 @@
 diff --git a/apps/web/public/site.webmanifest b/apps/web/public/site.webmanifest
-index dc9509b..e8cfcce 100644
+index 2156f67..7b13b3e 100644
 --- a/apps/web/public/site.webmanifest
 +++ b/apps/web/public/site.webmanifest
 @@ -5,7 +5,7 @@
@@ -11,50 +11,102 @@ index dc9509b..e8cfcce 100644
        "sizes": "any",
        "type": "image/svg+xml"
      }
+diff --git a/apps/web/src/components/Dialog/ClearAllStoresDialog/ClearAllStoresDialog.test.tsx b/apps/web/src/components/Dialog/ClearAllStoresDialog/ClearAllStoresDialog.test.tsx
+index 50e6af3..a7630be 100644
+--- a/apps/web/src/components/Dialog/ClearAllStoresDialog/ClearAllStoresDialog.test.tsx
++++ b/apps/web/src/components/Dialog/ClearAllStoresDialog/ClearAllStoresDialog.test.tsx
+@@ -14,45 +14,25 @@ vi.mock("@core/stores", () => ({
+ describe("ClearAllStoresDialog", () => {
+   const mockOnOpenChange = vi.fn();
+
+-  // Capture window.location.href assignment without triggering real navigation
+-  const originalLocation = window.location;
+-  let assignedHref: string | undefined;
++  const reload = vi.fn();
+
+   beforeEach(() => {
+-    mockOnOpenChange.mockClear();
+-    mockClearAllStores.mockClear();
+-    assignedHref = undefined;
+-
+-    Object.defineProperty(window, "location", {
+-      configurable: true,
+-      value: {
+-        ...originalLocation,
+-        get href() {
+-          return originalLocation.href;
+-        },
+-        set href(val: string) {
+-          assignedHref = val;
+-        },
+-      },
+-    });
++    vi.clearAllMocks();
++    vi.stubGlobal("location", { reload });
+   });
+
+-  // restore the real location object after each test
+   afterEach(() => {
+-    Object.defineProperty(window, "location", {
+-      configurable: true,
+-      value: originalLocation,
+-    });
++    vi.unstubAllGlobals();
+   });
+
+-  it("calls clearAllStores and navigates to '/' when confirm is clicked", () => {
++  it("calls clearAllStores and reloads the current gateway when confirm is clicked", () => {
+     render(<ClearAllStoresDialog open onOpenChange={mockOnOpenChange} />);
+     fireEvent.click(
+       screen.getByRole("button", { name: "Clear all local storage" }),
+     );
+
+     expect(mockClearAllStores).toHaveBeenCalledTimes(1);
+-    expect(assignedHref).toBe("/"); // forced reload target
++    expect(reload).toHaveBeenCalledTimes(1);
+     // We reload instead of toggling the dialog, so ensure we didn't call onOpenChange
+     expect(mockOnOpenChange).not.toHaveBeenCalled();
+   });
+@@ -62,7 +42,7 @@ describe("ClearAllStoresDialog", () => {
+     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+     expect(mockClearAllStores).not.toHaveBeenCalled();
+-    expect(assignedHref).toBeUndefined(); // no navigation
++    expect(reload).not.toHaveBeenCalled();
+     expect(mockOnOpenChange).toHaveBeenCalledTimes(1);
+     expect(mockOnOpenChange).toHaveBeenCalledWith(false);
+   });
 diff --git a/apps/web/src/components/Dialog/ClearAllStoresDialog/ClearAllStoresDialog.tsx b/apps/web/src/components/Dialog/ClearAllStoresDialog/ClearAllStoresDialog.tsx
 index 731e0e8..2002a93 100644
 --- a/apps/web/src/components/Dialog/ClearAllStoresDialog/ClearAllStoresDialog.tsx
 +++ b/apps/web/src/components/Dialog/ClearAllStoresDialog/ClearAllStoresDialog.tsx
 @@ -17,7 +17,7 @@ export const ClearAllStoresDialog = ({
      clearAllStores();
- 
+
      // Reload the app to ensure all state is cleared
 -    window.location.href = "/";
 +    window.location.reload();
    };
- 
+
    return (
 diff --git a/apps/web/src/components/Dialog/FactoryResetDeviceDialog/FactoryResetDeviceDialog.tsx b/apps/web/src/components/Dialog/FactoryResetDeviceDialog/FactoryResetDeviceDialog.tsx
-index e89850d..db7dbed 100644
+index 167bad9..db628a5 100644
 --- a/apps/web/src/components/Dialog/FactoryResetDeviceDialog/FactoryResetDeviceDialog.tsx
 +++ b/apps/web/src/components/Dialog/FactoryResetDeviceDialog/FactoryResetDeviceDialog.tsx
-@@ -28,7 +28,7 @@ export const FactoryResetDeviceDialog = ({
+@@ -30,7 +30,7 @@ export const FactoryResetDeviceDialog = ({
      useDeviceStore.getState().removeDevice(id);
- 
+
      // Reload the app to ensure all ephemeral state is cleared
 -    window.location.href = "/";
 +    window.location.reload();
    };
- 
+
    return (
-diff --git a/apps/web/src/components/Sidebar.tsx b/apps/web/src/components/Sidebar.tsx
-index dd0d407..4bdfb3c 100644
---- a/apps/web/src/components/Sidebar.tsx
-+++ b/apps/web/src/components/Sidebar.tsx
-@@ -156,7 +156,7 @@ export const Sidebar = ({ children }: SidebarProps) => {
-         )}
-       >
-         <img
--          src="/logo.svg"
-+          src={`${import.meta.env.BASE_URL}logo.svg`}
-           alt={t("app.logo")}
-           className="size-10 flex-shrink-0 rounded-xl"
-         />
 diff --git a/apps/web/src/components/UI/ErrorPage.tsx b/apps/web/src/components/UI/ErrorPage.tsx
-index b860e46..6ec46fb 100644
+index 4538d32..60625f2 100644
 --- a/apps/web/src/components/UI/ErrorPage.tsx
 +++ b/apps/web/src/components/UI/ErrorPage.tsx
-@@ -49,14 +49,16 @@ export function ErrorPage({ error }: { error: Error }) {
+@@ -67,14 +67,16 @@ export function ErrorPage({ error }: Pick<FallbackProps, "error">) {
            <P>
              <Trans
                i18nKey="errorPage.connectionsLink"
@@ -65,7 +117,7 @@ index b860e46..6ec46fb 100644
              />
            </P>
          </div>
- 
+
          <div className="hidden md:block md:max-w-64 lg:max-w-80 w-full aspect-suqare">
            <img
 -            src="/chirpy.svg"
@@ -79,7 +131,7 @@ index ef96a42..3b079f2 100644
 +++ b/apps/web/src/components/generic/DeviceImage.tsx
 @@ -47,7 +47,8 @@ const hardwareModelToFilename: { [key: string]: string } = {
  };
- 
+
  export const DeviceImage = ({ deviceType, className }: DeviceImageProps) => {
 -  const getPath = (device: string) => `/devices/${device}`;
 +  const getPath = (device: string) =>
@@ -88,7 +140,7 @@ index ef96a42..3b079f2 100644
    return <img className={className} src={getPath(device)} alt={device} />;
  };
 diff --git a/apps/web/src/i18n-config.ts b/apps/web/src/i18n-config.ts
-index ff259bf..7d31c0a 100644
+index 4edf323..0265781 100644
 --- a/apps/web/src/i18n-config.ts
 +++ b/apps/web/src/i18n-config.ts
 @@ -30,7 +30,7 @@ i18next
@@ -100,3 +152,12 @@ index ff259bf..7d31c0a 100644
      },
      react: {
        useSuspense: true,
+@@ -43,6 +43,8 @@ i18next
+     nonExplicitSupportedLngs: true,
+     detection: {
+       order: ["localStorage", "navigator"],
++      // English is bundled under "en", with no separate regional files.
++      convertDetectedLanguage: (lng) => lng.startsWith("en-") ? "en" : lng,
+       caches: ["localStorage"],
+     },
+     fallbackLng: {
