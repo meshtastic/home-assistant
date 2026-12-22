@@ -566,7 +566,7 @@ def _build_local_stats_sensors(
                     # The count is firmware's, over the whole node DB, so the list is too:
                     # every known node heard within the window, selected or not.
                     attributes_fn=lambda device: _online_node_attributes(
-                        runtime_data.client.get_all_nodes(),
+                        runtime_data.client.get_nodes_view(),
                         device.online_attributes_now or dt_util.utcnow(),
                     ),
                 ),

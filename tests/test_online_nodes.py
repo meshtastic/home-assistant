@@ -7,12 +7,16 @@
 from __future__ import annotations
 
 import datetime as dt
+from copy import deepcopy
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
+import pytest
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import async_fire_time_changed
 
+from custom_components.meshtastic.api import MeshtasticApiClient
 from custom_components.meshtastic.const import DOMAIN
 from custom_components.meshtastic.sensor import (
     MeshtasticOnlineNodesSensor,
@@ -88,6 +92,40 @@ def test_online_attributes_capped_at_most_recent_50() -> None:
     assert len(attrs["online_nodes"]) == 50
     assert attrs["online_node_names"] == [f"Node{num}" for num in range(1, 51)]
     assert [node["num"] for node in attrs["online_nodes"]] == list(range(1, 51))
+
+
+def test_nodes_view_is_read_only_and_listing_does_not_mutate_the_db() -> None:
+    """The sensor scans a read-only view: no deepcopy, no position transform, no writes back."""
+    now = dt.datetime(2026, 12, 17, 12, 0, tzinfo=dt.UTC)
+    nodes = {
+        1: make_node(
+            1,
+            "Fresh",
+            lastHeard=int((now - dt.timedelta(minutes=5)).timestamp()),
+            position={"latitudeI": 123456789, "longitudeI": -987654321},
+        ),
+        2: make_node(2, "Stale", lastHeard=int((now - dt.timedelta(hours=3)).timestamp())),
+    }
+    before = deepcopy(nodes)
+    client = object.__new__(MeshtasticApiClient)
+    client._interface = SimpleNamespace(nodes=lambda: nodes)
+
+    view = client.get_nodes_view()
+
+    # The view wraps the live entries instead of copying them, and neither level can be written.
+    assert view[1]["user"] is nodes[1]["user"]
+    assert view[1]["position"] is nodes[1]["position"]
+    with pytest.raises(TypeError, match="does not support item assignment"):
+        view[3] = nodes[1]  # type: ignore[index]
+    with pytest.raises(TypeError, match="does not support item assignment"):
+        view[1]["lastHeard"] = 0  # type: ignore[index]
+
+    attrs = _online_node_attributes(view, now)
+
+    assert attrs["online_node_names"] == ["Fresh"]
+    # Listing neither mutated the DB nor transformed the position the way a snapshot read does.
+    assert nodes == before
+    assert "latitude" not in nodes[1]["position"]
 
 
 async def _setup_online_sensor(hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient) -> str:

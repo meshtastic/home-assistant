@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import zlib
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
@@ -84,8 +85,8 @@ class FakeClient:
     async def async_get_own_node(self) -> dict[str, Any]:
         return self.get_own_node()
 
-    def get_all_nodes(self) -> dict[int, dict[str, Any]]:
-        return dict(self.nodes)
+    def get_nodes_view(self) -> Mapping[int, Mapping[str, Any]]:
+        return MappingProxyType({node_id: MappingProxyType(node) for node_id, node in self.nodes.items()})
 
     async def async_get_all_nodes(self) -> dict[int, dict[str, Any]]:
         return dict(self.nodes)

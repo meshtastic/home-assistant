@@ -11,6 +11,7 @@ import contextlib
 from copy import deepcopy
 from datetime import timedelta
 from enum import StrEnum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import google
@@ -278,9 +279,19 @@ class MeshtasticApiClient:
     def get_node_info(self, node_id: int) -> MeshNode | None:
         return self._interface.find_node(node_id=node_id)
 
-    def get_all_nodes(self) -> Mapping[int, Mapping[str, Any]]:
-        """Snapshot of every node in the gateway's node DB, selected or not."""
-        return {node_id: self._transform_node_info(node_info) for node_id, node_info in self._interface.nodes().items()}
+    def get_nodes_view(self) -> Mapping[int, Mapping[str, Any]]:
+        """
+        Read-only view of every node in the gateway's node DB, selected or not, without copying it.
+
+        For a caller that only reads a few fields on every update: unlike ``async_get_all_nodes``
+        there is no deepcopy of the whole DB and no position transform. The outer mapping snapshots
+        which nodes exist and each node is a read-only proxy over the live DB entry, so consume the
+        view immediately and do not mutate nested values. The DB only changes in async interface
+        code on the event loop, so a synchronous scan cannot see it change half-way through.
+        """
+        return MappingProxyType(
+            {node_id: MappingProxyType(node_info) for node_id, node_info in self._interface.nodes().items()}
+        )
 
     def _sender_names(self, node_id: int | None) -> tuple[str | None, str | None]:
         """
@@ -299,7 +310,7 @@ class MeshtasticApiClient:
 
     async def async_get_all_nodes(self) -> Mapping[int, Mapping[str, Any]]:
         await self._async_wait_node_ready()
-        return self.get_all_nodes()
+        return {node_id: self._transform_node_info(node_info) for node_id, node_info in self._interface.nodes().items()}
 
     def _transform_node_info(self, node_info: Mapping[str, Any]) -> Mapping[str, Any]:
         transformed = deepcopy(node_info)
