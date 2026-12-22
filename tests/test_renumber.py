@@ -203,6 +203,61 @@ async def test_another_radio_behind_the_same_connection_is_not_taken_for_a_renum
     assert entry.options[CONF_OPTION_FILTER_NODES][0]["public_key"] == GATEWAY_KEY
 
 
+async def test_an_unselected_gateway_keeps_its_named_device_across_setups(
+    hass: HomeAssistant,
+    fake_client: FakeClient,  # noqa: ARG001
+) -> None:
+    entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer"}]})
+    entry.add_to_hass(hass)
+    device_registry = dr.async_get(hass)
+    entity_registry = er.async_get(hass)
+    # left over from when the gateway was selected: its node entities go, the rest stay
+    seeded = {
+        "sensor.gateway_snr": ("sensor", f"{entry.entry_id}_sensor_{GATEWAY_NUM}_node_snr"),
+        "binary_sensor.gateway_online": ("binary_sensor", f"{entry.entry_id}_binary_sensor_{GATEWAY_NUM}_online"),
+        "device_tracker.gateway": ("device_tracker", f"{entry.entry_id}_device_tracker_{GATEWAY_NUM}_position"),
+        "meshtastic.gateway": ("meshtastic", f"{entry.entry_id}_gateway_{GATEWAY_NUM}"),
+        "meshtastic.channel": ("meshtastic", f"{entry.entry_id}_channel_{GATEWAY_NUM}_0"),
+        "meshtastic.messages": ("meshtastic", f"{entry.entry_id}_messages_{GATEWAY_NUM}_dm"),
+    }
+    for entity_id, (domain, unique_id) in seeded.items():
+        entity_registry.async_get_or_create(
+            domain, DOMAIN, unique_id, suggested_object_id=entity_id.split(".")[1], config_entry=entry
+        )
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    remaining = {e.unique_id for e in er.async_entries_for_config_entry(entity_registry, entry.entry_id)}
+    assert not any(
+        f"_{platform}_{GATEWAY_NUM}_" in unique_id
+        for unique_id in remaining
+        for platform in ("sensor", "binary_sensor", "device_tracker")
+    )
+    assert f"{entry.entry_id}_gateway_{GATEWAY_NUM}" in remaining
+    assert f"{entry.entry_id}_channel_{GATEWAY_NUM}_0" in remaining
+    assert f"{entry.entry_id}_messages_{GATEWAY_NUM}_dm" in remaining
+    await hass.async_block_till_done()
+    gateway = device_registry.async_get_device_by_identifier((DOMAIN, str(GATEWAY_NUM)), entry.entry_id)
+    assert gateway is not None
+    assert gateway.name == "Gateway"
+    # the gateway entities carry only identifiers, so without a device setup of its own the device
+    # is nameless in the registry and loses these on every setup
+    assert gateway.serial_number == f"!{GATEWAY_NUM:08x}"
+    assert gateway.sw_version == "2.8.0"
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    again = device_registry.async_get_device_by_identifier((DOMAIN, str(GATEWAY_NUM)), entry.entry_id)
+    assert again is not None
+    assert again.id == gateway.id
+    assert again.name == "Gateway"
+    assert again.serial_number == gateway.serial_number
+    assert again.sw_version == gateway.sw_version
+
+
 async def test_a_renumber_onto_an_existing_device_rewrites_nothing_else(
     hass: HomeAssistant, fake_client: FakeClient
 ) -> None:
@@ -318,9 +373,10 @@ async def test_a_refused_gateway_renumber_still_moves_the_entry_to_the_new_numbe
 
     destination = device_registry.async_get_device_by_identifier((DOMAIN, str(NEW_GATEWAY)), entry.entry_id)
     assert destination.id == occupied.id
-    assert destination.name == "Occupied"
-    assert destination.serial_number == "!occupied"
-    assert destination.via_device_id == peer_device.id
+    # the gateway device is always set up, so its name and serial are refreshed in place
+    assert destination.name == "Gateway"
+    assert destination.serial_number == f"!{NEW_GATEWAY:08x}"
+    assert destination.via_device_id is None
     assert entry.unique_id == str(NEW_GATEWAY)
     assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
 

@@ -375,7 +375,23 @@ async def _setup_meshtastic_devices(
     filter_nodes = entry.options.get(CONF_OPTION_FILTER_NODES, [])
     filter_node_nums = [el["id"] for el in filter_nodes]
     device_hardware_names = await fetch_meshtastic_hardware_names(hass)
+    # the gateway always gets its device set up, selected or not, and goes first
+    # so selected peers can point at it as their via device
+    gateway_node_id = cast("int", gateway_node["num"])
+    await _setup_meshtastic_device(
+        client,
+        device_hardware_names,
+        device_registry,
+        entry,
+        gateway_node,
+        nodes.get(gateway_node_id, gateway_node),
+        gateway_node_id,
+    )
+    if gateway_node_id not in filter_node_nums:
+        _remove_gateway_node_entities(hass, entry, gateway_node_id)
     for node_id, node in nodes.items():
+        if node_id == gateway_node_id:
+            continue
         if node_id in filter_node_nums:
             await _setup_meshtastic_device(
                 client, device_hardware_names, device_registry, entry, gateway_node, node, node_id
@@ -383,6 +399,18 @@ async def _setup_meshtastic_devices(
         elif node_id not in (keep_device_nums or set()):
             await _remove_meshtastic_device(device_registry, entry, node_id)
     return gateway_node
+
+
+def _remove_gateway_node_entities(hass: HomeAssistant, entry: MeshtasticConfigEntry, gateway_node_id: int) -> None:
+    """Drop the gateway's node entities when it is not selected, keeping gateway/channel/messages."""
+    entity_registry = er.async_get(hass)
+    prefixes = tuple(
+        f"{entry.entry_id}_{platform}_{gateway_node_id}_"
+        for platform in (Platform.SENSOR, Platform.BINARY_SENSOR, Platform.DEVICE_TRACKER, Platform.TEXT)
+    )
+    for registry_entry in er.async_entries_for_config_entry(entity_registry, entry.entry_id):
+        if registry_entry.unique_id.startswith(prefixes):
+            entity_registry.async_remove(registry_entry.entity_id)
 
 
 async def _remove_meshtastic_device(
