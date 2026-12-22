@@ -49,7 +49,7 @@
           "serial_port": "Serial Port"
         },
         "data_description": {
-          "serial_port": "Path to serial port, e.g. /dev/ttyUSB0"
+          "serial_port": "Path to serial port, e.g. /dev/ttyUSB0, or socket://host:port for one shared over the network, e.g. by ser2net"
         }
       },
       "discovery_usb_confirm": {
@@ -94,7 +94,7 @@
           "serial_port": "Serial Port"
         },
         "data_description": {
-          "serial_port": "Path to serial port, e.g. /dev/ttyUSB0"
+          "serial_port": "Path to serial port, e.g. /dev/ttyUSB0, or socket://host:port for one shared over the network, e.g. by ser2net"
         }
       },
       "node": {

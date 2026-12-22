@@ -77,7 +77,7 @@ A gateway is any Meshtastic radio the integration can reach with the phone API, 
 | --- | --- |
 | TCP | Radios with Wi-Fi or Ethernet (ESP32 and similar), and `meshtasticd` |
 | Bluetooth LE | Any radio with Bluetooth, directly or through a [Bluetooth Proxy](https://esphome.io/components/bluetooth_proxy.html) |
-| Serial (USB) | Radios on a USB port of the Home Assistant host, including nRF52 boards that have no TCP |
+| Serial (USB) | Radios on a USB port of the Home Assistant host, including nRF52 boards that have no TCP. A port shared over the network, e.g. by ser2net, works as `socket://host:port` |
 
 On Home Assistant OS, an app running `meshtasticd` can announce its TCP gateway through Supervisor. Install the Meshtastic integration, then open **Settings > Devices & services** and confirm the discovered gateway. The integration waits for confirmation before connecting, since a second client can disconnect the first. Confirming a moved TCP gateway updates its host and port when the node number matches and any known public key is present and unchanged. If its number also changed, a matching key directs you to **Reconfigure** on the existing entry. Existing Bluetooth and serial connections are kept. If the app does not announce itself, use manual TCP setup.
 
