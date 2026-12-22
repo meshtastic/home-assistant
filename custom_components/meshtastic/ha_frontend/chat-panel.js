@@ -711,13 +711,13 @@ class MeshtasticChatPanel extends HTMLElement {
   _onUpdate(update) {
     const gateway = this._gateways.find((g) => g.entry_id === update.entry_id);
     if (update.kind === "gateway") {
-      // Its connection was lost or came back. Loading the gateways can wait for a radio that is still starting, so
-      // that is only done when the last load came back without channels.
+      // Its connection was lost or came back. The channels may have changed in the meantime.
+      const atEnd = this._isAtEnd();
       if (gateway) gateway.available = update.available;
-      if (update.available && !(gateway && gateway.channels.length)) this._loadGateways();
       this._renderList();
       this._updateComposer();
-      this._renderMessages();
+      if (atEnd) this._messagesEl.scrollTop = this._messagesEl.scrollHeight;
+      if (update.available) this._loadGateways();
       return;
     }
 
@@ -2339,6 +2339,11 @@ class MeshtasticChatPanel extends HTMLElement {
     this._updateComposer();
   }
 
+  _isAtEnd() {
+    const scroller = this._messagesEl;
+    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+  }
+
   _renderMessages({ stickToBottom = false } = {}) {
     if (!this._messagesEl) return;
     const gateway = this._gateway();
@@ -2346,7 +2351,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const key = `${this._entryId}|${this._conversation}`;
     const messages = this._messages.get(key);
     const scroller = this._messagesEl;
-    const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+    const atBottom = this._isAtEnd();
 
     if (!messages) {
       scroller.innerHTML = `<p class="empty center">Loading…</p>`;

@@ -1193,7 +1193,7 @@ async def websocket_chat_gateways(
     # Whether the targets loaded says nothing about the link: they come from a cache that outlives it, and loading
     # them can fail while the radio starts. Read the link last: loading can take a while, and the answer must not
     # undo a newer update.
-    loaded = hass.data[DATA_CHAT]
+    loaded = _chats_for_user(hass, connection.user)
     result = [
         {**item, "available": loaded[item["entry_id"]].gateway_available}
         for item in result

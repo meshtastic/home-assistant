@@ -591,6 +591,42 @@ async def test_chat_gateways_leaves_out_a_gateway_unloaded_meanwhile(
 
 
 @pytest.mark.usefixtures("fake_api")
+async def test_chat_gateways_leaves_out_a_gateway_made_admin_only_meanwhile(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, hass_read_only_access_token: str
+) -> None:
+    for _ in range(2):
+        _entry({"chat": {"enable": True, "require_admin": False}}).add_to_hass(hass)
+    assert await async_setup_component(hass, DOMAIN, {})
+    await hass.async_block_till_done()
+    listed, pending = [chat.entry for chat in hass.data[DATA_CHAT].values()]
+    loading = asyncio.Event()
+    loaded = asyncio.Event()
+
+    async def get_channels() -> list[dict[str, Any]]:
+        loading.set()
+        await loaded.wait()
+        return []
+
+    ws = await hass_ws_client(hass, hass_read_only_access_token)
+    with patch.object(pending.runtime_data.client, "async_get_channels", get_channels):
+        await ws.send_json_auto_id({"type": "meshtastic/chat/gateways"})
+        await asyncio.wait_for(loading.wait(), timeout=5)
+        hass.config_entries.async_update_entry(
+            listed, options={**listed.options, "chat": {"enable": True, "require_admin": True}}
+        )
+        await hass.config_entries.async_reload(listed.entry_id)
+        assert hass.data[DATA_CHAT][listed.entry_id].requires_admin
+        loaded.set()
+        result = (await ws.receive_json())["result"]
+
+    assert [gateway["entry_id"] for gateway in result] == [pending.entry_id]
+
+    for entry in (listed, pending):
+        assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.usefixtures("fake_api")
 async def test_chat_gateway_is_available_after_a_reconnect_whose_node_refresh_failed(
     hass: HomeAssistant, hass_ws_client: WebSocketGenerator
 ) -> None:
