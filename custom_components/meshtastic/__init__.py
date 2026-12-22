@@ -27,6 +27,7 @@ from homeassistant.const import (
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_platform
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceConnectionCollisionError
 from homeassistant.helpers.entity_component import EntityComponent
@@ -53,6 +54,9 @@ from .const import (
     CONF_CONNECTION_TYPE,
     CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_FILTER_NODES,
+    CONF_OPTION_NOTIFY_PLATFORM,
+    CONF_OPTION_NOTIFY_PLATFORM_NODES,
+    CONF_OPTION_NOTIFY_PLATFORM_NODES_DEFAULT,
     CONF_OPTION_TCP_PROXY,
     CONF_OPTION_TCP_PROXY_ENABLE,
     CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT,
@@ -63,6 +67,7 @@ from .const import (
     CURRENT_CONFIG_VERSION_MINOR,
     DOMAIN,
     LOGGER,
+    ConfigOptionNotifyPlatformNodes,
     ConnectionType,
 )
 from .coordinator import MeshtasticDataUpdateCoordinator
@@ -77,7 +82,17 @@ from .entity import MeshtasticDeviceClass, MeshtasticEntity
 from .helpers import fetch_meshtastic_hardware_names
 from .logbook import async_setup_message_logger
 from .meshtastic_tcp import async_setup_tcp_proxy, async_unload_tcp_proxy
-from .renumber import canonical_node_num, find_renumbered_nodes, node_public_key, rewrite_unique_id
+from .renumber import (
+    async_load_notify_node_keys,
+    async_remove_notify_node_keys,
+    async_save_notify_node_keys,
+    canonical_node_num,
+    find_renumbered_nodes,
+    node_public_key,
+    notify_node_num,
+    rewrite_unique_id,
+    stale_renumbered_nums,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, MutableMapping
@@ -218,15 +233,19 @@ async def _async_setup_connected_entry(
         await async_setup_meshtastic_chat(hass, entry)
 
 
-def _rewrite_renumbered_unique_ids(
+def _rewrite_renumbered_unique_ids(  # noqa: PLR0913
+    hass: HomeAssistant,
     entry: MeshtasticConfigEntry,
     entries: list[RegistryEntry],
     entity_registry: EntityRegistry,
     followed: Mapping[int, int],
     gateway_refused: Mapping[int, int],
-) -> None:
+    owned_notify_nums: set[int],
+) -> set[int]:
+    """Rewrite renumbered unique ids; return the old numbers whose notify entity actually moved."""
+    moved_notify_nums: set[int] = set()
     if not followed and not gateway_refused:
-        return
+        return moved_notify_nums
     node_unique_ids = {f"meshtastic_node_{old}": f"meshtastic_node_{new}" for old, new in followed.items()}
     gateway_prefixes = tuple(
         f"{entry.entry_id}_{cls}_{old}" for cls in MeshtasticDeviceClass for old in gateway_refused
@@ -238,6 +257,10 @@ def _rewrite_renumbered_unique_ids(
     }
     for registry_entry in candidates.values():
         unique_id = registry_entry.unique_id
+        notify_num = notify_node_num(unique_id)
+        if notify_num is not None and unique_id in node_unique_ids and notify_num not in owned_notify_nums:
+            # another gateway's notify entity is never moved by this entry
+            continue
         if unique_id in node_unique_ids:
             new_unique_id = node_unique_ids[unique_id]
         elif any(unique_id == prefix or unique_id.startswith(f"{prefix}_") for prefix in gateway_prefixes):
@@ -249,9 +272,40 @@ def _rewrite_renumbered_unique_ids(
         ):
             continue
         entity_registry.async_update_entity(registry_entry.entity_id, new_unique_id=new_unique_id)
+        if notify_num is not None and unique_id in node_unique_ids:
+            moved_notify_nums.add(notify_num)
+            # the entity may still be live from before this setup; retarget it now
+            # instead of leaving it sending to the old number until it is re-added
+            _retarget_live_notify_entity(hass, registry_entry.entity_id, followed[notify_num])
+    return moved_notify_nums
 
 
-async def _async_follow_renumbered_nodes(
+def _notify_entities_by_num(
+    hass: HomeAssistant, entry: MeshtasticConfigEntry
+) -> tuple[dict[int, er.RegistryEntry], set[int]]:
+    """
+    Return the global notify entities by node number, and the numbers this entry may move.
+
+    A notify entity belongs to the entry that created it. Another entry may only move it when
+    that entry is gone: two gateways can hold different peers at the same number, and one
+    gateway's evidence must not retarget the other's entity. A peer shared by two gateways is
+    a known gap; its notify entity is not followed across gateways.
+    """
+    entity_registry = er.async_get(hass)
+    by_num = {
+        num: e
+        for e in entity_registry.entities.values()
+        if e.platform == DOMAIN and (num := notify_node_num(e.unique_id)) is not None
+    }
+    owned = {
+        num
+        for num, e in by_num.items()
+        if e.config_entry_id in (None, entry.entry_id) or hass.config_entries.async_get_entry(e.config_entry_id) is None
+    }
+    return by_num, owned
+
+
+async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
     hass: HomeAssistant,
     entry: MeshtasticConfigEntry,
     client: MeshtasticApiClient,
@@ -263,8 +317,26 @@ async def _async_follow_renumbered_nodes(
     device_registry = dr.async_get(hass)
     entries = er.async_entries_for_config_entry(entity_registry, entry.entry_id)
     filter_nodes = entry.options.get(CONF_OPTION_FILTER_NODES, [])
+    selected_nums = {el["id"] for el in filter_nodes}
 
-    renumbered = find_renumbered_nodes({el["id"]: el.get("public_key") for el in filter_nodes}, nodes)
+    # notify entities are global and default to every node, selected or not, so their nodes are
+    # followed too: by the key kept for them, or, for entities from before keys were kept, by the
+    # old node DB entry the radio may still hold. Only this entry's own notify entities start
+    # a follow here; another gateway's entity is never moved by this entry
+    stored_notify_keys = await async_load_notify_node_keys(hass, entry.entry_id)
+    notify_by_num, owned_notify_nums = _notify_entities_by_num(hass, entry)
+    known_keys: dict[int, str | None] = {el["id"]: el.get("public_key") for el in filter_nodes}
+    for num, key in stored_notify_keys.items():
+        # a node selected without a stored filter key still has its saved notify key; a saved
+        # key for another gateway's notify entity is not this entry's evidence, though
+        if known_keys.get(num) is None and (
+            num in selected_nums or num in owned_notify_nums or num not in notify_by_num
+        ):
+            known_keys[num] = key
+    for num in owned_notify_nums:
+        known_keys.setdefault(num, None)
+
+    renumbered = find_renumbered_nodes(known_keys, nodes)
 
     # the gateway is this entry's own connection, so continuity holds whatever its key does
     gateway_num = gateway_node.get("num")
@@ -287,9 +359,13 @@ async def _async_follow_renumbered_nodes(
     keep_device_nums: set[int] = set()
     for old_num, new_num in renumbered.items():
         device = device_registry.async_get_device_by_identifier((DOMAIN, str(old_num)), entry.entry_id)
-        if (
-            device is not None
-            and device_registry.async_get_device_by_identifier((DOMAIN, str(new_num)), entry.entry_id) is not None
+        # an occupied destination is refused even when the old device is absent: an unselected
+        # node can hold only a notify entity and its saved key, and following it would rewrite
+        # that entity while device setup removes the destination device as unselected. A
+        # selected node or the gateway with a device already at its new number is the same
+        # node's device, though, and its follow stays coherent
+        if device_registry.async_get_device_by_identifier((DOMAIN, str(new_num)), entry.entry_id) is not None and (
+            device is not None or (old_num not in selected_nums and old_num != old_gateway_num)
         ):
             LOGGER.warning("Node %s renumbered to %s, which already has a device; not merging", old_num, new_num)
             # neither device is merged or removed: device setup would otherwise drop the new
@@ -308,8 +384,9 @@ async def _async_follow_renumbered_nodes(
         if old_gateway_num is not None and old_gateway_num in renumbered and old_gateway_num not in followed
         else {}
     )
-    _rewrite_renumbered_unique_ids(entry, entries, entity_registry, followed, gateway_refused)
-
+    moved_notify_nums = _rewrite_renumbered_unique_ids(
+        hass, entry, entries, entity_registry, followed, gateway_refused, owned_notify_nums
+    )
     # keep each selected node's key so a later renumber is followed even after the radio forgets the old entry
     new_filter_nodes = []
     for el in filter_nodes:
@@ -318,14 +395,14 @@ async def _async_follow_renumbered_nodes(
         if detected is not None and el["id"] not in followed:
             # refused: keep the detected node's key, not the key of whatever radio now
             # sits at the old number, or the refusal cannot be found again on reload
-            key = node_public_key(nodes.get(detected)) or el.get("public_key")
+            selected_key: str | None = node_public_key(nodes.get(detected)) or el.get("public_key")
         else:
-            key = (
+            selected_key = (
                 node_public_key(nodes.get(num))
                 or node_public_key(nodes.get(renumbered.get(el["id"], el["id"])))
                 or el.get("public_key")
             )
-        new_filter_nodes.append({**el, "id": num} | ({"public_key": key} if key else {}))
+        new_filter_nodes.append({**el, "id": num} | ({"public_key": selected_key} if selected_key else {}))
 
     updates: dict[str, Any] = {}
     if new_filter_nodes != filter_nodes:
@@ -344,7 +421,86 @@ async def _async_follow_renumbered_nodes(
     if updates:
         hass.config_entries.async_update_entry(entry, **updates)
 
+    await _async_keep_notify_node_keys(
+        hass,
+        entry,
+        nodes,
+        stored_notify_keys,
+        followed,
+        {cast("int", el["id"]) for el in new_filter_nodes},
+        {cast("int", el["id"]): el["public_key"] for el in new_filter_nodes if el.get("public_key")},
+        moved_notify_nums,
+    )
     return keep_device_nums
+
+
+def _retarget_live_notify_entity(hass: HomeAssistant, entity_id: str, new_num: int) -> None:
+    for platform in entity_platform.async_get_platforms(hass, DOMAIN):
+        if platform.domain != "notify":
+            continue
+        entity = platform.domain_entities.get(entity_id)
+        if entity is not None and hasattr(entity, "retarget_node"):
+            entity.retarget_node(new_num)
+
+
+async def _async_keep_notify_node_keys(  # noqa: PLR0912, PLR0913
+    hass: HomeAssistant,
+    entry: MeshtasticConfigEntry,
+    nodes: Mapping[int, Mapping[str, Any]],
+    stored_keys: Mapping[int, str],
+    followed: Mapping[int, int],
+    selected_nums: set[int],
+    selected_keys: Mapping[int, str],
+    moved_notify_nums: set[int],
+) -> None:
+    """Keep the public key of every node with a notify entity, so its renumber can be followed."""
+    notify_by_num, notify_entity_nums = _notify_entities_by_num(hass, entry)
+    other_owned_nums = set(notify_by_num) - notify_entity_nums
+    notify_mode = entry.options.get(CONF_OPTION_NOTIFY_PLATFORM, {}).get(
+        CONF_OPTION_NOTIFY_PLATFORM_NODES, CONF_OPTION_NOTIFY_PLATFORM_NODES_DEFAULT
+    )
+
+    keys: dict[int, str] = {}
+    for num, key in stored_keys.items():
+        mapped = followed.get(num, num)
+        # a notify entity the rewrite could not move because its destination id was
+        # taken stays at the old number, so its key does too
+        if mapped != num and num in notify_by_num and num not in moved_notify_nums:
+            mapped = num
+        keys[mapped] = (
+            key if mapped == num else node_public_key(nodes.get(mapped)) or node_public_key(nodes.get(num)) or key
+        )
+    # record the key for every notify node at setup, including an entity that already
+    # existed before keys were kept (an upgrade): without it, that node renumbering
+    # while HA is running would leave the old entity dead next to a duplicate
+    for num in notify_entity_nums:
+        if entity_key := node_public_key(nodes.get(num)) or selected_keys.get(num):
+            keys[num] = entity_key
+    stale_nums = stale_renumbered_nums(nodes)
+    if notify_mode == ConfigOptionNotifyPlatformNodes.ALL:
+        # every node in the DB gets a notify entity from the platform setup that follows,
+        # except a stale pre-renumber entry the DB still holds next to its canonical twin
+        for num, node in nodes.items():
+            if num not in stale_nums and (node_key := node_public_key(node) or selected_keys.get(num)):
+                keys[num] = node_key
+    elif notify_mode == ConfigOptionNotifyPlatformNodes.SELECTED:
+        for num in selected_nums:
+            if selected_key := node_public_key(nodes.get(num)) or selected_keys.get(num):
+                keys[num] = selected_key
+
+    # a key is only worth keeping while its notify entity exists, or the platform will recreate
+    # that entity from the node DB; anything else is a node the mesh and the registry both forgot.
+    # Another gateway's notify entity is that gateway's to record, not this entry's
+    if notify_mode == ConfigOptionNotifyPlatformNodes.ALL:
+        keep = notify_entity_nums | (set(nodes) - stale_nums - other_owned_nums)
+    elif notify_mode == ConfigOptionNotifyPlatformNodes.SELECTED:
+        keep = notify_entity_nums | selected_nums
+    else:
+        keep = notify_entity_nums
+    keys = {num: key for num, key in keys.items() if num in keep}
+
+    if keys != dict(stored_keys):
+        await async_save_notify_node_keys(hass, entry.entry_id, keys)
 
 
 def _is_gateway_renumber(
@@ -563,6 +719,7 @@ async def async_unload_entry(
 
 async def async_remove_entry(hass: HomeAssistant, entry: MeshtasticConfigEntry) -> None:
     await MeshtasticChat.async_remove_store(hass, entry.entry_id)
+    await async_remove_notify_node_keys(hass, entry.entry_id)
 
 
 async def async_reload_entry(
