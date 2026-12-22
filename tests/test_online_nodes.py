@@ -79,6 +79,23 @@ def test_online_attributes_future_last_heard_beyond_skew_is_not_listed() -> None
     assert attrs["online_node_names"] == ["SlightlyAhead", "Fresh"]
 
 
+def test_online_attributes_window_boundaries_are_exact() -> None:
+    """Exactly five minutes of clock skew still lists; exactly two hours old no longer does."""
+    now = dt.datetime(2026, 12, 17, 12, 0, tzinfo=dt.UTC)
+    nodes = {
+        1: make_node(1, "ExactlySkew", lastHeard=int((now + dt.timedelta(minutes=5)).timestamp())),
+        2: make_node(2, "PastSkew", lastHeard=int((now + dt.timedelta(minutes=5, seconds=1)).timestamp())),
+        3: make_node(
+            3, "JustInside", lastHeard=int((now - dt.timedelta(hours=2) + dt.timedelta(seconds=1)).timestamp())
+        ),
+        4: make_node(4, "ExactlyWindow", lastHeard=int((now - dt.timedelta(hours=2)).timestamp())),
+    }
+
+    attrs = _online_node_attributes(nodes, now)
+
+    assert attrs["online_node_names"] == ["ExactlySkew", "JustInside"]
+
+
 def test_online_attributes_capped_at_most_recent_50() -> None:
     """A busy mesh lists only the 50 most recently heard, newest first."""
     now = dt.datetime(2026, 12, 17, 12, 0, tzinfo=dt.UTC)
