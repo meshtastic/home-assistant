@@ -116,7 +116,8 @@ the gateway's node database, selected or not, capped at the 50 most recently hea
 mesh does not push hundreds of entries to every frontend; the count itself is the firmware's and is
 not capped, so the list can be shorter than the count. Nodes drop off the list as their two hours run
 out, even if nothing new is heard. A last-heard time more than five minutes in the future is not
-listed, so a gateway clock running well ahead cannot keep a node on the list past its two hours.
+listed yet, and expiry uses that reported time, so a gateway clock running ahead can keep a node
+listed longer than two hours after it was actually heard.
 Anyone who can read this sensor in Home Assistant can see those node ids, names and last-heard times,
 including for nodes you did not select. There is no count-only mode: disabling the sensor removes
 the count as well as the list. The list itself is not recorded: Recorder stores the count only, so

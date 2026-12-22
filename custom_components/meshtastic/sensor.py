@@ -74,9 +74,9 @@ ONLINE_NODE_RECHECK = dt.timedelta(minutes=5)
 # recently heard. The count itself stays firmware's, uncapped.
 ONLINE_NODE_LIST_MAX = 50
 # The last-heard times come from the gateway's clock, Home Assistant's window
-# from its own. Allow small clock skew between them, but do not trust a time
-# well in the future: listing it would keep the node on the list until that
-# future time plus the window, long past two hours after it was heard.
+# from its own. Allow small clock skew between them, but do not list a time
+# well in the future yet. Expiry still uses the reported time, so a gateway
+# clock running ahead can keep a node listed past two hours after it was heard.
 ONLINE_NODE_CLOCK_SKEW = dt.timedelta(minutes=5)
 
 
