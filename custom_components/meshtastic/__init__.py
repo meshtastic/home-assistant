@@ -241,9 +241,11 @@ def _rewrite_renumbered_unique_ids(  # noqa: PLR0913
     followed: Mapping[int, int],
     gateway_refused: Mapping[int, int],
     owned_notify_nums: set[int],
-) -> None:
+) -> set[int]:
+    """Rewrite renumbered unique ids; return the old numbers whose notify entity actually moved."""
+    moved_notify_nums: set[int] = set()
     if not followed and not gateway_refused:
-        return
+        return moved_notify_nums
     node_unique_ids = {f"meshtastic_node_{old}": f"meshtastic_node_{new}" for old, new in followed.items()}
     gateway_prefixes = tuple(
         f"{entry.entry_id}_{cls}_{old}" for cls in MeshtasticDeviceClass for old in gateway_refused
@@ -271,9 +273,11 @@ def _rewrite_renumbered_unique_ids(  # noqa: PLR0913
             continue
         entity_registry.async_update_entity(registry_entry.entity_id, new_unique_id=new_unique_id)
         if notify_num is not None and unique_id in node_unique_ids:
+            moved_notify_nums.add(notify_num)
             # the entity may still be live from before this setup; retarget it now
             # instead of leaving it sending to the old number until it is re-added
             _retarget_live_notify_entity(hass, registry_entry.entity_id, followed[notify_num])
+    return moved_notify_nums
 
 
 def _notify_entities_by_num(
@@ -380,7 +384,9 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
         if old_gateway_num is not None and old_gateway_num in renumbered and old_gateway_num not in followed
         else {}
     )
-    _rewrite_renumbered_unique_ids(hass, entry, entries, entity_registry, followed, gateway_refused, owned_notify_nums)
+    moved_notify_nums = _rewrite_renumbered_unique_ids(
+        hass, entry, entries, entity_registry, followed, gateway_refused, owned_notify_nums
+    )
 
     # keep each selected node's key so a later renumber is followed even after the radio forgets the old entry
     new_filter_nodes = []
@@ -421,7 +427,14 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
         hass.config_entries.async_update_entry(entry, **updates)
 
     await _async_keep_notify_node_keys(
-        hass, entry, nodes, stored_notify_keys, followed, {cast("int", el["id"]) for el in new_filter_nodes}
+        hass,
+        entry,
+        nodes,
+        stored_notify_keys,
+        followed,
+        {cast("int", el["id"]) for el in new_filter_nodes},
+        {cast("int", el["id"]): el["public_key"] for el in new_filter_nodes if el.get("public_key")},
+        moved_notify_nums,
     )
     return keep_device_nums
 
@@ -442,6 +455,8 @@ async def _async_keep_notify_node_keys(  # noqa: PLR0912, PLR0913
     stored_keys: Mapping[int, str],
     followed: Mapping[int, int],
     selected_nums: set[int],
+    selected_keys: Mapping[int, str],
+    moved_notify_nums: set[int],
 ) -> None:
     """Keep the public key of every node with a notify entity, so its renumber can be followed."""
     notify_by_num, notify_entity_nums = _notify_entities_by_num(hass, entry)
@@ -454,23 +469,35 @@ async def _async_keep_notify_node_keys(  # noqa: PLR0912, PLR0913
     for num, key in stored_keys.items():
         mapped = followed.get(num, num)
         # an unmoved number keeps its recorded key: a different key there is a
-        # different radio, and recording it would link it to the existing entity
+        # different radio, and recording it would link it to the existing entity.
+        # The same goes for a notify entity the rewrite could not move because its
+        # destination id was taken: it stays at the old number, so its key does too
+        if mapped != num and num in notify_by_num and num not in moved_notify_nums:
+            mapped = num
         keys[mapped] = (
             key if mapped == num else node_public_key(nodes.get(mapped)) or node_public_key(nodes.get(num)) or key
         )
+    # a missing key is seeded from the retained filter key before the node DB: the
+    # DB may hold a replacement radio at the selected number, and recording its key
+    # would let the live path move the selected peer's entity to the replacement.
+    # A saved key, already in keys above, always wins
     for num in notify_entity_nums:
-        if num not in keys and (entity_key := node_public_key(nodes.get(num))):
+        if num not in keys and (entity_key := selected_keys.get(num) or node_public_key(nodes.get(num))):
             keys[num] = entity_key
     stale_nums = stale_renumbered_nums(nodes)
     if notify_mode == ConfigOptionNotifyPlatformNodes.ALL:
         # every node in the DB gets a notify entity from the platform setup that follows,
         # except a stale pre-renumber entry the DB still holds next to its canonical twin
         for num, node in nodes.items():
-            if num not in keys and num not in stale_nums and (node_key := node_public_key(node)):
+            if (
+                num not in keys
+                and num not in stale_nums
+                and (node_key := selected_keys.get(num) or node_public_key(node))
+            ):
                 keys[num] = node_key
     elif notify_mode == ConfigOptionNotifyPlatformNodes.SELECTED:
         for num in selected_nums:
-            if num not in keys and (selected_key := node_public_key(nodes.get(num))):
+            if num not in keys and (selected_key := selected_keys.get(num) or node_public_key(nodes.get(num))):
                 keys[num] = selected_key
 
     # a key is only worth keeping while its notify entity exists, or the platform will recreate

@@ -125,6 +125,11 @@ async def async_setup_entry(  # noqa: C901, PLR0915
     await _add_channel_entities(hass, config_entry, platform, entity_registry, async_add_entities)
 
     should_create_node = _create_node_entity_filter_factory(config_entry)
+    # targets a live move brought here stay eligible for updates even when only the
+    # old number is selected; sources a live move already emptied never authorize
+    # another move, as any entity there now is a different radio's
+    moved_targets: set[int] = set()
+    moved_sources: set[int] = set()
 
     @callback
     def _add_or_update_node_entity(node_id: int, long_name: str) -> None:
@@ -149,6 +154,8 @@ async def async_setup_entry(  # noqa: C901, PLR0915
         if entity_id is None or entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{node_id}"):
             return False
         entity_registry.async_update_entity(entity_id, new_unique_id=f"meshtastic_node_{node_id}")
+        moved_targets.add(node_id)
+        moved_sources.add(old_num)
         # only the notify entity moves live: the selection and the old kept key stay put, so
         # the next setup still has the old-to-new mapping and migrates the device, the other
         # entities and the selection together, instead of recreating them under new ids
@@ -193,7 +200,7 @@ async def async_setup_entry(  # noqa: C901, PLR0915
             and not entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{node_id}")
         ):
             for old_num, stored_key in list(notify_node_keys.items()):
-                if stored_key != key or old_num == node_id:
+                if stored_key != key or old_num == node_id or old_num in moved_sources:
                     continue
                 if not (should_create_node(node_id) or should_create_node(old_num)):
                     continue
@@ -214,7 +221,7 @@ async def async_setup_entry(  # noqa: C901, PLR0915
                         _add_or_update_node_entity(node_id, long_name)
                     return
 
-        if not should_create_node(node_id):
+        if not should_create_node(node_id) and node_id not in moved_targets:
             return
 
         # a stale pre-renumber DB entry must not recreate the old entity once the canonical
