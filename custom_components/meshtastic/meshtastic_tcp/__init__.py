@@ -4,6 +4,7 @@
 
 import asyncio
 import contextlib
+import hashlib
 from typing import Any
 
 from homeassistant.components import network, zeroconf
@@ -39,6 +40,20 @@ _announcements: dict[str, asyncio.Task[None]] = {}
 _failed_proxies: set[str] = set()
 
 
+def _entry_id_hash(entry_id: str) -> str:
+    """
+    Return a stable stand-in for the entry id that is safe to broadcast.
+
+    The SRV target and the fallback instance label need a value that is
+    distinct per entry, but the entry id itself is a stable Home
+    Assistant-internal identifier with no reason to be on the LAN, and
+    its first characters are a ULID timestamp prefix that repeats
+    between hosts. A truncated hash is distinct in practice (128 bits)
+    and reveals nothing about the id.
+    """
+    return hashlib.sha256(entry_id.encode()).hexdigest()[:32]
+
+
 def _gateway_identity(entry: MeshtasticConfigEntry) -> tuple[str, dict[str, str]]:
     """Instance label and TXT properties identifying the proxied gateway."""
     gateway_node: Any = getattr(entry.runtime_data, "gateway_node", None) or {}
@@ -55,13 +70,14 @@ def _gateway_identity(entry: MeshtasticConfigEntry) -> tuple[str, dict[str, str]
         properties["shortname"] = str(short_name)
 
     # The node id keeps instance names unique across gateway entries (and
-    # across Home Assistant instances proxying different radios); the entry
-    # id covers a gateway whose identity is not known yet. Dots would split
-    # the instance name into extra DNS labels, so they cannot stay.
+    # across Home Assistant instances proxying different radios); a hash
+    # of the entry id covers a gateway whose identity is not known yet,
+    # without broadcasting the id itself. Dots would split the instance
+    # name into extra DNS labels, so they cannot stay.
     label_parts = ["Meshtastic Proxy"]
     if short_name:
         label_parts.append(str(short_name))
-    label_parts.append(f"({node_id or entry.entry_id[:8]})")
+    label_parts.append(f"({node_id or _entry_id_hash(entry.entry_id)[:8]})")
     label = " ".join(label_parts).replace(".", " ")
     return label, properties
 
@@ -88,11 +104,9 @@ async def _async_advertise_proxy(hass: HomeAssistant, entry: MeshtasticConfigEnt
             # instance on collision but not the target, so two Home
             # Assistant instances proxying one gateway would otherwise
             # publish conflicting address records for the same target.
-            # The full entry id, not a prefix: entry ids are ULIDs whose
-            # first 8 characters are a timestamp prefix that repeats
-            # between hosts created at nearly the same time. Lowercased
-            # for a canonical DNS label (ULIDs are uppercase base32).
-            server=f"meshtastic-proxy-{entry.entry_id.lower()}.local.",
+            # A hash of the entry id, not the id or a prefix of it: see
+            # _entry_id_hash.
+            server=f"meshtastic-proxy-{_entry_id_hash(entry.entry_id)}.local.",
         )
         aiozc = await zeroconf.async_get_async_instance(hass)
         if entry.entry_id in _failed_proxies:
@@ -160,10 +174,38 @@ async def async_setup_tcp_proxy(
     entry: MeshtasticConfigEntry,
 ) -> bool:
     tcp_proxy_config = entry.options.get(CONF_OPTION_TCP_PROXY, {})
+    advertise = tcp_proxy_config.get(
+        CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
+        CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT,
+    )
     if tcp_proxy_config.get(CONF_OPTION_TCP_PROXY_ENABLE, CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT) is False:
+        # A record whose withdrawal failed on unload is still out there
+        # pointing at this entry's old port. Setup runs on every reload,
+        # including the one that turned the proxy off, so retry the
+        # goodbye here instead of leaving the stale record until a
+        # successor happens to take the port or Home Assistant restarts.
+        if entry.entry_id in _advertisements:
+            await _async_withdraw_proxy(hass, entry.entry_id)
         return False
 
     tcp_proxy_port = tcp_proxy_config.get(CONF_OPTION_TCP_PROXY_PORT, CONF_OPTION_TCP_PROXY_PORT_DEFAULT)
+
+    if not advertise and entry.entry_id in _advertisements:
+        # Same stale record, advertising now off: retry the withdrawal
+        # before binding. While it stands on this port, starting the
+        # proxy would make the advertisement live again with the toggle
+        # off, so refuse the port until the goodbye lands, as with a
+        # successor below. On a different port it cannot revive this
+        # listener, and the handle stays for the next retry.
+        await _async_withdraw_proxy(hass, entry.entry_id)
+        stale = _advertisements.get(entry.entry_id)
+        if stale is not None and stale.port == tcp_proxy_port:
+            _LOGGER.warning(
+                "Not starting tcp proxy on port %s: its previous zeroconf record "
+                "could not be withdrawn and advertising is off",
+                tcp_proxy_port,
+            )
+            return False
 
     # A previous gateway's record that could not be withdrawn still
     # advertises its identity on this port; binding it for another
@@ -216,10 +258,7 @@ async def async_setup_tcp_proxy(
     # and released versions of this integration do not check the ha_proxy
     # marker, so other Home Assistant installs would offer an advertised
     # proxy as a new gateway. Only advertise when explicitly enabled.
-    if tcp_proxy_config.get(
-        CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
-        CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT,
-    ):
+    if advertise:
         try:
             await _async_advertise_proxy(hass, entry, tcp_proxy_port)
         except BaseException:

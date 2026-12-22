@@ -5,13 +5,15 @@
 """The TCP proxy advertises itself over zeroconf like a radio (#128)."""
 
 import asyncio
+import hashlib
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from custom_components.meshtastic import async_unload_entry, meshtastic_tcp
+from custom_components import meshtastic as meshtastic_package
+from custom_components.meshtastic import async_remove_entry, async_unload_entry, meshtastic_tcp
 from custom_components.meshtastic.config_flow import ConfigFlow
 from custom_components.meshtastic.meshtastic_tcp.server import MeshtasticTcpProxy
 
@@ -83,7 +85,10 @@ async def test_proxy_advertised_on_setup_and_withdrawn_on_unload(fake_proxy: tup
     assert info.port == 4404
     assert info.parsed_addresses() == ["192.168.1.10"]
     assert info.properties == {b"ha_proxy": b"1", b"id": b"!a2e9e984", b"shortname": b"DUBM"}
-    assert info.server == "meshtastic-proxy-entry1.local."
+    digest = hashlib.sha256(b"entry1").hexdigest()[:32]
+    assert info.server == f"meshtastic-proxy-{digest}.local."
+    assert "entry1" not in info.server
+    assert b"entry1" not in b" ".join(info.properties.values())
 
     assert await meshtastic_tcp.async_unload_tcp_proxy(MagicMock(), entry) is True  # type: ignore[arg-type]
     aiozc.async_unregister_service.assert_awaited_once_with(info)
@@ -234,13 +239,16 @@ async def test_toggling_advertising_off_withdraws_on_reload(fake_proxy: tuple[As
     assert aiozc.async_register_service.await_count == 1
 
 
-async def test_srv_target_uses_full_entry_id(fake_proxy: tuple[AsyncMock, AsyncMock]) -> None:
+async def test_srv_target_hashes_entry_id(fake_proxy: tuple[AsyncMock, AsyncMock]) -> None:
     """
-    SRV targets use the full entry id.
+    SRV targets hash the entry id instead of broadcasting it.
 
     Entry ids are ULIDs: the first 8 chars are a timestamp prefix that
-    repeats, so two Home Assistant hosts proxying one gateway must not
-    publish conflicting addresses under one SRV target.
+    repeats, so a prefix would collide between Home Assistant hosts
+    proxying one gateway, and the full id is a stable internal
+    identifier with no reason to be on the LAN. A hash keeps targets
+    distinct without publishing the id in the target, the instance
+    name, or the TXT records.
     """
     _server, aiozc = fake_proxy
     first_id = "01JABCDE" + "F" * 18
@@ -250,11 +258,31 @@ async def test_srv_target_uses_full_entry_id(fake_proxy: tuple[AsyncMock, AsyncM
     await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), FakeEntry(first_id, _node(1, "AAAA")))  # type: ignore[arg-type]
     await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), FakeEntry(second_id, _node(1, "AAAA"), port=4404))  # type: ignore[arg-type]
 
-    targets = [call.args[0].server for call in aiozc.async_register_service.await_args_list]
-    assert targets == [
-        f"meshtastic-proxy-{first_id.lower()}.local.",
-        f"meshtastic-proxy-{second_id.lower()}.local.",
+    infos = [call.args[0] for call in aiozc.async_register_service.await_args_list]
+    assert [info.server for info in infos] == [
+        f"meshtastic-proxy-{hashlib.sha256(first_id.encode()).hexdigest()[:32]}.local.",
+        f"meshtastic-proxy-{hashlib.sha256(second_id.encode()).hexdigest()[:32]}.local.",
     ]
+    for info, entry_id in zip(infos, [first_id, second_id], strict=True):
+        assert entry_id.lower() not in info.server
+        assert entry_id not in info.name
+        assert entry_id.encode() not in b" ".join(info.properties.values())
+
+
+async def test_unknown_gateway_identity_does_not_broadcast_entry_id(
+    fake_proxy: tuple[AsyncMock, AsyncMock],
+) -> None:
+    """Without a known gateway, the fallback label must not leak the entry id."""
+    _server, aiozc = fake_proxy
+    entry = FakeEntry("01JABCDE" + "F" * 18, {})
+
+    await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry)  # type: ignore[arg-type]
+
+    info = aiozc.async_register_service.await_args.args[0]
+    assert entry.entry_id not in info.name
+    assert entry.entry_id[:8] not in info.name
+    assert entry.entry_id.lower() not in info.server
+    assert info.properties == {b"ha_proxy": b"1"}
 
 
 async def test_failure_during_registration_leaves_no_record(fake_proxy: tuple[AsyncMock, AsyncMock]) -> None:
@@ -499,3 +527,126 @@ async def test_withdrawal_waits_for_pending_announcement(
     aiozc.async_unregister_service.side_effect = _goodbye
     await meshtastic_tcp._async_withdraw_proxy(MagicMock(), "entry1")  # type: ignore[arg-type]
     assert order == ["announced", "goodbye"]
+
+
+async def _stale_advertisement(fake_proxy: tuple[AsyncMock, AsyncMock], entry: FakeEntry) -> Any:
+    """Advertise, then fail the unload withdrawal so the record goes stale."""
+    _server, aiozc = fake_proxy
+    await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry)  # type: ignore[arg-type]
+    info = aiozc.async_register_service.await_args.args[0]
+    aiozc.async_unregister_service.side_effect = RuntimeError("goodbye failed")
+    await meshtastic_tcp.async_unload_tcp_proxy(MagicMock(), entry)  # type: ignore[arg-type]
+    assert meshtastic_tcp._advertisements[entry.entry_id] is info
+    return info
+
+
+def _withdrawal_succeeds(aiozc: AsyncMock) -> None:
+    async def _announced() -> None:
+        return None
+
+    aiozc.async_unregister_service.side_effect = lambda *_a, **_k: _announced()
+
+
+async def test_toggle_off_setup_retries_failed_withdrawal(
+    fake_proxy: tuple[AsyncMock, AsyncMock],
+) -> None:
+    """Toggle off after a failed goodbye: setup retries, never re-advertises."""
+    server, aiozc = fake_proxy
+    entry = FakeEntry("entry1", _node(1, "AAAA"), advertise=True)
+    info = await _stale_advertisement(fake_proxy, entry)
+    entry.options["tcp_proxy"]["advertise_zeroconf"] = False
+    _withdrawal_succeeds(aiozc)
+    server.start.reset_mock()
+
+    assert await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry) is True  # type: ignore[arg-type]
+
+    aiozc.async_unregister_service.assert_awaited_with(info)
+    assert "entry1" not in meshtastic_tcp._advertisements
+    assert aiozc.async_register_service.await_count == 1
+    server.start.assert_awaited_once()
+
+
+async def test_toggle_off_setup_refuses_port_while_stale_record_stands(
+    fake_proxy: tuple[AsyncMock, AsyncMock],
+) -> None:
+    """
+    Toggle off while withdrawal keeps failing must not revive the record.
+
+    Binding the same port again would make the stale advertisement
+    live with advertising off, so setup refuses until the goodbye
+    lands, then starts normally.
+    """
+    server, aiozc = fake_proxy
+    entry = FakeEntry("entry1", _node(1, "AAAA"), advertise=True)
+    info = await _stale_advertisement(fake_proxy, entry)
+    entry.options["tcp_proxy"]["advertise_zeroconf"] = False
+    server.start.reset_mock()
+
+    assert await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry) is False  # type: ignore[arg-type]
+    server.start.assert_not_awaited()
+    assert meshtastic_tcp._advertisements["entry1"] is info
+
+    _withdrawal_succeeds(aiozc)
+    assert await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry) is True  # type: ignore[arg-type]
+    assert "entry1" not in meshtastic_tcp._advertisements
+    assert aiozc.async_register_service.await_count == 1
+
+
+async def test_proxy_off_setup_retries_failed_withdrawal(
+    fake_proxy: tuple[AsyncMock, AsyncMock],
+) -> None:
+    """Proxy off after a failed goodbye: setup still retries the withdrawal."""
+    server, aiozc = fake_proxy
+    entry = FakeEntry("entry1", _node(1, "AAAA"), advertise=True)
+    info = await _stale_advertisement(fake_proxy, entry)
+    entry.options["tcp_proxy"]["enable"] = False
+    server.start.reset_mock()
+
+    # withdrawal still failing: handle kept for the next retry, no proxy
+    assert await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry) is False  # type: ignore[arg-type]
+    server.start.assert_not_awaited()
+    assert meshtastic_tcp._advertisements["entry1"] is info
+
+    _withdrawal_succeeds(aiozc)
+    assert await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry) is False  # type: ignore[arg-type]
+    aiozc.async_unregister_service.assert_awaited_with(info)
+    assert "entry1" not in meshtastic_tcp._advertisements
+    assert aiozc.async_register_service.await_count == 1
+
+
+async def test_entry_removal_retries_failed_withdrawal(
+    fake_proxy: tuple[AsyncMock, AsyncMock], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Removing the entry is the last chance to withdraw a stale record."""
+    _server, aiozc = fake_proxy
+    entry = FakeEntry("entry1", _node(1, "AAAA"), advertise=True)
+    info = await _stale_advertisement(fake_proxy, entry)
+    _withdrawal_succeeds(aiozc)
+    monkeypatch.setattr(meshtastic_package.MeshtasticChat, "async_remove_store", AsyncMock())
+    monkeypatch.setattr(meshtastic_package, "async_remove_notify_node_keys", AsyncMock(), raising=False)
+
+    await async_remove_entry(MagicMock(), entry)  # type: ignore[arg-type]
+
+    aiozc.async_unregister_service.assert_awaited_with(info)
+    assert "entry1" not in meshtastic_tcp._advertisements
+
+
+async def test_unload_withdraws_even_when_platform_unload_raises(
+    fake_proxy: tuple[AsyncMock, AsyncMock],
+) -> None:
+    """A raising platform unload must not bypass proxy withdrawal."""
+    server, aiozc = fake_proxy
+    entry = FakeEntry("entry1", _node(1, "AAAA"))
+    entry.runtime_data.client.disconnect = AsyncMock()  # type: ignore[attr-defined]
+    await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry)  # type: ignore[arg-type]
+    info = aiozc.async_register_service.await_args.args[0]
+
+    hass = MagicMock()
+    hass.config_entries.async_unload_platforms = AsyncMock(side_effect=RuntimeError("platform unload blew up"))
+
+    with pytest.raises(RuntimeError, match="platform unload blew up"):
+        await async_unload_entry(hass, entry)  # type: ignore[arg-type]
+    aiozc.async_unregister_service.assert_awaited_once_with(info)
+    server.stop.assert_awaited_once()
+    assert "entry1" not in meshtastic_tcp._advertisements
+    assert "entry1" not in meshtastic_tcp._servers

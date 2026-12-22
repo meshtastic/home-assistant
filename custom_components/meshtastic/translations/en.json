@@ -129,7 +129,7 @@
           "port": "TCP Port"
         },
         "data_description": {
-          "advertise_zeroconf": "Off by default. When on, the proxy is advertised over zeroconf like a radio so Meshtastic apps find it in service discovery. The proxy has no authentication, and older Home Assistant installs may offer an advertised proxy as a new gateway."
+          "advertise_zeroconf": "Off by default. When on, the proxy is advertised over zeroconf like a radio for service discovery. The proxy has no authentication and listens on every network interface, and the advertisement goes out on every address Home Assistant announces on, so anyone who can reach Home Assistant on those networks can use the proxy and control the gateway. Older versions of this integration do not check the proxy marker and may offer an advertised proxy as a new gateway."
         }
       },
       "chat": {
@@ -205,7 +205,7 @@
               "port": "TCP Port"
             },
             "data_description": {
-              "advertise_zeroconf": "Off by default. When on, the proxy is advertised over zeroconf like a radio so Meshtastic apps find it in service discovery. The proxy has no authentication, and older Home Assistant installs may offer an advertised proxy as a new gateway."
+              "advertise_zeroconf": "Off by default. When on, the proxy is advertised over zeroconf like a radio for service discovery. The proxy has no authentication and listens on every network interface, and the advertisement goes out on every address Home Assistant announces on, so anyone who can reach Home Assistant on those networks can use the proxy and control the gateway. Older versions of this integration do not check the proxy marker and may offer an advertised proxy as a new gateway."
             }
           },
           "chat": {

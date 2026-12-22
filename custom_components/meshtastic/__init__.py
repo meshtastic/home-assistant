@@ -53,9 +53,6 @@ from .const import (
     CONF_CONNECTION_TYPE,
     CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_FILTER_NODES,
-    CONF_OPTION_TCP_PROXY,
-    CONF_OPTION_TCP_PROXY_ENABLE,
-    CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT,
     CONF_OPTION_WEB_CLIENT,
     CONF_OPTION_WEB_CLIENT_ENABLE,
     CONF_OPTION_WEB_CLIENT_ENABLE_DEFAULT,
@@ -213,10 +210,10 @@ async def _async_setup_connected_entry(
     ):
         await async_setup_meshtastic_web(hass)
 
-    if entry.options.get(CONF_OPTION_TCP_PROXY, {}).get(
-        CONF_OPTION_TCP_PROXY_ENABLE, CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT
-    ):
-        await async_setup_tcp_proxy(hass, entry)
+    # Always, not only when the proxy is enabled: setup is also where a
+    # zeroconf record whose withdrawal failed gets retried, including on
+    # the reload that turned the proxy or advertising off.
+    await async_setup_tcp_proxy(hass, entry)
 
     if chat_enabled(entry):
         await async_setup_meshtastic_chat(hass, entry)
@@ -454,12 +451,14 @@ async def async_unload_entry(
     except Exception:  # noqa: BLE001
         LOGGER.warning("Failed to disconnect client during unload of entry", exc_info=True)
 
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    # the radio is already disconnected above, so the proxy cannot serve
-    # its gateway whatever the platforms did: withdraw its advertisement
-    # and stop it even when platform unload fails, or clients keep
-    # discovering a dead endpoint
-    await async_unload_tcp_proxy(hass, entry)
+    try:
+        unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    finally:
+        # the radio is already disconnected above, so the proxy cannot serve
+        # its gateway whatever the platforms did: withdraw its advertisement
+        # and stop it even when platform unload fails or raises, or clients
+        # keep discovering a dead endpoint
+        await async_unload_tcp_proxy(hass, entry)
     if unload_ok:
         await hass.data[DATA_COMPONENT].async_unload_entry(entry)
 
@@ -485,6 +484,14 @@ async def async_unload_entry(
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: MeshtasticConfigEntry) -> None:
+    # Last chance to withdraw a zeroconf record whose goodbye failed on
+    # unload: after removal nothing retries it, and it would keep
+    # pointing clients at the entry's old port until Home Assistant
+    # restarts. Also stops a proxy server if one is somehow still bound.
+    # Removal must not fail on discovery cleanup, so suppress errors here;
+    # the withdrawal itself already logs and keeps its handle on failure.
+    with contextlib.suppress(Exception):
+        await async_unload_tcp_proxy(hass, entry)
     await MeshtasticChat.async_remove_store(hass, entry.entry_id)
 
 
