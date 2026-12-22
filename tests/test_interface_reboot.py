@@ -785,22 +785,38 @@ async def test_the_packet_loop_dying_fails_the_pending_startup_exchange() -> Non
     radio.incomplete_config_requests = 1
     radio.config_stream_packets = [[node_packet(0x2222, "Partial")]]
     interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    exploded = asyncio.Event()
+    pending_at_explode: list[asyncio.Future[bool]] = []
 
     async def explode(packet: mesh_pb2.FromRadio) -> None:  # noqa: ARG001
+        # the startup exchange registers its pending future before sending the
+        # request this packet answers, so it must already be registered here;
+        # capturing it proves the assertions below are about that future
+        pending_at_explode.extend(interface._pending_config_completions.values())
+        exploded.set()
         msg = "loop died processing a packet"
         raise RuntimeError(msg)
 
     interface._process_node_info = explode  # type: ignore[method-assign]
     await interface.start()
     try:
+        # wait for the loop to actually die first: polling the pending dict
+        # before the get-config task registers would pass without the loop
+        # ever exploding
+        await asyncio.wait_for(exploded.wait(), timeout=5)
+        assert len(pending_at_explode) == 1
+
         for _ in range(200):
-            if not interface._pending_config_completions:
+            if not interface._pending_config_completions and not interface._connected_node_config_lock.locked():
                 break
             await asyncio.sleep(0.01)
 
+        # the pending future itself was failed by the loop dying, not merely
+        # absent, and the startup waiter released the config lock
+        assert pending_at_explode[0].done()
+        assert pending_at_explode[0].result() is False
         assert interface._pending_config_completions == {}
         assert not interface._connected_node_ready.is_set()
-        # the startup exchange released the config lock instead of holding it
         assert not interface._connected_node_config_lock.locked()
     finally:
         await interface.stop()
@@ -835,3 +851,66 @@ async def test_start_config_does_not_clear_a_database_reconnect_already_recovere
     assert interface._node_database[0x1111]["user"]["longName"] == "Gateway"
     assert radio.config_requests == 0
     assert interface._connected_node_ready.is_set()
+
+
+async def test_stop_during_a_heartbeat_driven_reconnect_terminates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    stop() must end a heartbeat-driven reconnect, not hang on it. Simulated.
+
+    The heartbeat drives the reconnect from outside the packet loop, so stop()
+    cancelling the processing tasks is the only way out of a gated exchange.
+    If the reconnect swallows that cancellation, the heartbeat goes back to
+    its sleep/check loop (600 s by default) and stop() never returns.
+    """
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    radio.config_stream_packets = [
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+        ]
+    ]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    interface._heartbeat_interval_s = 0.05
+    await interface.start()
+    try:
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        async def heartbeat_fails(*_args: object, **_kwargs: object) -> None:
+            raise ConnectionError
+
+        monkeypatch.setattr(interface, "request_connection_status", heartbeat_fails)
+        radio.incomplete_config_requests = 1
+        radio.config_gate = asyncio.Event()
+        radio.config_stream_packets = [[node_packet(0x3333, "Peer A")]]
+
+        # wait until the heartbeat is inside the gated reconnect exchange,
+        # holding the stream claim, before stopping
+        for _ in range(500):
+            if interface._reconnect_active.is_set() and radio.config_requests >= 2:
+                break
+            await asyncio.sleep(0.01)
+        assert interface._reconnect_active.is_set()
+        assert radio.config_requests >= 2
+        tasks = list(interface._processing_tasks)
+        assert tasks
+        assert not any(task.done() for task in tasks)
+
+        await asyncio.wait_for(interface.stop(), timeout=5)
+
+        assert not interface.is_running
+        assert not interface._reconnect_active.is_set()
+        assert all(task.done() for task in tasks)
+        assert not radio.is_connected
+        # the cancelled attempt's staged record was dropped, not committed
+        assert 0x3333 not in interface._node_database
+    finally:
+        if radio.config_gate is not None:
+            radio.config_gate.set()
+        # if stop() hung above, do not leak the heartbeat into other tests
+        for task in list(interface._processing_tasks):
+            task.cancel()
+        await asyncio.gather(*interface._processing_tasks, return_exceptions=True)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(interface.stop(), timeout=5)

@@ -1263,12 +1263,13 @@ class MeshInterface:
         Return the next stream packet, or why this session is ending instead.
 
         A reconnect starting outside the packet loop takes ownership of the
-        stream: the session ends as handed over, queued packets included,
-        rather than applying the exchange the reconnect is about to stage.
-        The driver waits for this drop before sending its request, so no
-        exchange packet can be in the queue being dropped. A packet that was
-        already queued when ownership changed predates the exchange, so it is
-        still returned and applied in stream order; the next call hands over.
+        stream: the session ends as handed over rather than applying the
+        exchange the reconnect is about to stage. Packets still queued in
+        this session when ownership changes are dropped with it, including
+        one that arrived just before the claim; the driver waits for this
+        drop before sending its request, so no exchange packet can be among
+        the dropped, and the next announcement or poll covers a dropped live
+        packet.
         """
 
         async def next_packet() -> mesh_pb2.FromRadio:
@@ -1281,7 +1282,9 @@ class MeshInterface:
         except BaseException:
             packet_task.cancel()
             reconnect_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            # a packet task that already failed must not mask the cancellation
+            # stop() is waiting on; its failure ends with the session either way
+            with contextlib.suppress(Exception, asyncio.CancelledError):
                 await packet_task
             with contextlib.suppress(asyncio.CancelledError):
                 await reconnect_task
@@ -1291,7 +1294,7 @@ class MeshInterface:
             await reconnect_task
         if packet_task not in done:
             packet_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            with contextlib.suppress(Exception, asyncio.CancelledError):
                 await packet_task
             return None, "handed_over"
         try:
@@ -1400,8 +1403,12 @@ class MeshInterface:
                 if configured:
                     await self._commit_staged_reconnect_packets(staged)
             except asyncio.CancelledError:
+                # stop() cancels whoever drives the reconnect; swallowing it
+                # here would send a heartbeat driver back to its sleep/check
+                # loop with is_running cleared, and stop() would wait on it
+                # forever. The claim still clears in the caller's finally.
                 self._logger.debug("Reconnecting cancelled", exc_info=True)
-                break
+                raise
             except Exception:  # noqa: BLE001
                 self._logger.debug("Reconnecting failed, retrying in %.0f seconds", reconnect_delay)
             else:
