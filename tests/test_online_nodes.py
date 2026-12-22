@@ -55,6 +55,26 @@ def test_online_attributes_window_and_unknown_last_heard() -> None:
     assert attrs["online_nodes"][0]["last_heard"] == (now - dt.timedelta(minutes=5)).isoformat()
 
 
+def test_online_attributes_future_last_heard_beyond_skew_is_not_listed() -> None:
+    """
+    A gateway clock well ahead of Home Assistant must not keep a node listed past the window.
+
+    Small clock skew still counts as online; a last-heard time far in the future
+    is not trusted, or the node would stay on the list until that future time
+    plus two hours.
+    """
+    now = dt.datetime(2026, 12, 17, 12, 0, tzinfo=dt.UTC)
+    nodes = {
+        1: make_node(1, "SlightlyAhead", lastHeard=int((now + dt.timedelta(minutes=4)).timestamp())),
+        2: make_node(2, "FarAhead", lastHeard=int((now + dt.timedelta(days=1)).timestamp())),
+        3: make_node(3, "Fresh", lastHeard=int((now - dt.timedelta(minutes=5)).timestamp())),
+    }
+
+    attrs = _online_node_attributes(nodes, now)
+
+    assert attrs["online_node_names"] == ["SlightlyAhead", "Fresh"]
+
+
 def test_online_attributes_capped_at_most_recent_50() -> None:
     """A busy mesh lists only the 50 most recently heard, newest first."""
     now = dt.datetime(2026, 12, 17, 12, 0, tzinfo=dt.UTC)

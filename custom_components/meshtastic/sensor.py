@@ -72,6 +72,11 @@ ONLINE_NODE_RECHECK = dt.timedelta(minutes=5)
 # rebuilt on every update and pushed to every frontend; cap it at the most
 # recently heard. The count itself stays firmware's, uncapped.
 ONLINE_NODE_LIST_MAX = 50
+# The last-heard times come from the gateway's clock, Home Assistant's window
+# from its own. Allow small clock skew between them, but do not trust a time
+# well in the future: listing it would keep the node on the list until that
+# future time plus the window, long past two hours after it was heard.
+ONLINE_NODE_CLOCK_SKEW = dt.timedelta(minutes=5)
 
 
 def _online_node_attributes(nodes: Mapping[int, Mapping[str, Any]], now: dt.datetime) -> dict[str, Any]:
@@ -82,7 +87,7 @@ def _online_node_attributes(nodes: Mapping[int, Mapping[str, Any]], now: dt.date
         if not isinstance(last_heard, int | float) or not last_heard:
             continue
         heard_at = dt.datetime.fromtimestamp(last_heard, tz=dt.UTC)
-        if now - heard_at >= ONLINE_NODE_WINDOW:
+        if now - heard_at >= ONLINE_NODE_WINDOW or heard_at - now > ONLINE_NODE_CLOCK_SKEW:
             continue
         user = node_info.get("user", {})
         online.append(
