@@ -23,6 +23,7 @@
   ],
   "codeowners": [
     "@jamesarich",
+    "@bruschill",
     "@broglep"
   ],
   "config_flow": true,
