@@ -407,6 +407,35 @@ async def test_selected_node_missing_from_coordinator_rejoins_on_telemetry(
     assert coordinator.data[NODE]["deviceMetrics"] == {"batteryLevel": 87}
 
 
+async def test_packet_from_selected_node_missing_from_coordinator_creates_no_entry(
+    hass: HomeAssistant,
+    coordinator: tuple[MeshtasticDataUpdateCoordinator, FakeClient],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A bare packet must not recreate a missing selected node holding only lastHeard."""
+    coordinator, client = coordinator
+    coordinator.async_connection_state_changed(ConnectionState.RECONNECTING)
+    client.nodes = {}
+    coordinator.async_connection_state_changed(ConnectionState.CONNECTED)
+    await hass.async_block_till_done()
+    await asyncio.sleep(0)
+    assert coordinator.data == {}
+
+    caplog.clear()
+    hass.bus.async_fire(
+        "meshtastic_api_packet",
+        {
+            "config_entry_id": coordinator.config_entry.entry_id,
+            "node": NODE,
+            "data": {"from": NODE, "decoded": {"portnum": "TEXT_MESSAGE_APP"}},
+        },
+    )
+    await hass.async_block_till_done()
+
+    assert coordinator.data == {}
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
 async def test_selected_node_numbers_follow_replaced_options(
     coordinator: tuple[MeshtasticDataUpdateCoordinator, FakeClient],
 ) -> None:
