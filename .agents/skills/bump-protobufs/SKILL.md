@@ -31,7 +31,9 @@ uv run --no-default-groups --group protobuf bash scripts/generate_protobufs
 ```
 
 It needs GNU sed (`gsed` on macOS). The script rewrites package names with sed, so a new way of referring to a type
-upstream fails here as `".meshtastic.X" is not defined`; fix the script, not the output. `git status` should show the
+upstream fails here as `".meshtastic.X" is not defined`; fix the script, not the output. A failed run leaves the old
+generated files in place and the gates still pass on them, so go on only once `__version__` in `protobuf/__init__.py`
+matches the new pin. `git status` should show the
 submodule, `protobuf/__init__.py` and the `_pb2` files, with any new `_pb2` files added to the commit. The script does not
 delete the `.pyi` of a proto that is gone.
 
