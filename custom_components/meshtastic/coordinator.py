@@ -120,6 +120,10 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         # are replaced wholesale when they change, and holding the object here
         # keeps the identity check honest.
         self._selected_node_nums_cache: tuple[Mapping[str, Any], frozenset[int]] | None = None
+        # receipt evidence for selected nodes with no entry yet: the generic
+        # packet event lands before the typed event that recreates the node,
+        # and its rxTime must survive until then instead of being dropped
+        self._pending_receipts: dict[int, int] = {}
         self._remove_event_listeners = []
         self._remove_event_listeners.append(
             hass.bus.async_listen(EVENT_MESHTASTIC_API_NODE_UPDATED, self._api_node_updated)
@@ -253,6 +257,12 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         if known > (incoming.get("lastHeard") or 0):
             incoming["lastHeard"] = known
 
+    def _apply_pending_receipt(self, node_id: int, node: MutableMapping[str, Any]) -> None:
+        """Fold retained receipt evidence into a node entry a typed event just created or updated."""
+        pending = self._pending_receipts.pop(node_id, None)
+        if pending is not None and pending > (node.get("lastHeard") or 0):
+            node["lastHeard"] = pending
+
     @meshtastic_api_event_callback
     async def _api_packet(self, node_id: int, data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
         """
@@ -265,11 +275,6 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         that keeps the device tracker from expiring such a peer. A Store &
         Forward replay is history, not evidence its sender is in range now.
         """
-        if node_id not in self.data:
-            # a selected node that has not rejoined yet has no entry to freshen;
-            # its announcement (or telemetry/position) recreates it, a bare packet
-            # must not create a node holding nothing but a lastHeard
-            return
         decoded = data.get("decoded") or {}
         if decoded.get("portnum") in ("STORE_FORWARD_APP", 65):
             return
@@ -291,6 +296,16 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             # the gateway could not timestamp this packet (rx_time=0), so
             # receipt itself is the evidence the node was heard now
             heard_at = None
+        if node_id not in self.data:
+            # a selected node that has not rejoined yet has no entry to freshen,
+            # and a bare packet must not create a node holding nothing but a
+            # lastHeard; retain the receipt instead, so the announcement (or
+            # telemetry/position) that recreates it carries its freshness with
+            # it rather than landing with no lastHeard for the tracker to judge
+            heard_value = min(heard_at or int(time.time()), int(time.time()))
+            if heard_value > self._pending_receipts.get(node_id, 0):
+                self._pending_receipts[node_id] = heard_value
+            return
         # a busy mesh delivers packets constantly; freshness only needs
         # minute-level resolution against a two-hour deadline, and every touch
         # republishes coordinator data to all entities
@@ -306,6 +321,7 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         existing = self.data.get(node_id, {})
         merged = {**existing, **node_data}
         self._preserve_last_heard(existing, merged)
+        self._apply_pending_receipt(node_id, merged)
         if self.data.get(node_id) != merged:
             data = deepcopy(self.data)
             data[node_id] = merged
@@ -342,13 +358,18 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         # packet's rxTime, which can.
         new_metrics = data
         existing_metrics = self.data.get(node_id, {}).get(metric_type, None)
-        if existing_metrics == new_metrics:
+        if existing_metrics == new_metrics and node_id not in self._pending_receipts:
             self._logger.debug("Received telemetry identical to existing metrics, ignoring event")
             return
 
         updated = deepcopy(self.data)
-        updated.setdefault(node_id, {})[metric_type] = new_metrics
-        self.async_set_updated_data(updated)
+        node = updated.setdefault(node_id, {})
+        node[metric_type] = new_metrics
+        # receipt evidence retained from the generic packet event, which lands
+        # before this one and had no entry to freshen yet
+        self._apply_pending_receipt(node_id, node)
+        if updated != self.data:
+            self.async_set_updated_data(updated)
 
     @meshtastic_api_event_callback
     async def _api_position(
@@ -359,7 +380,7 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
     ) -> None:
         new_position = data
         existing_position = self.data.get(node_id, {}).get("position", {})
-        if existing_position == new_position:
+        if existing_position == new_position and node_id not in self._pending_receipts:
             self._logger.debug("Received position identical to existing position, ignoring event")
             return
 
@@ -373,8 +394,13 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         # live broadcast from a replay; payload equality must not decide
         # it, or a stationary node repeating its position would go stale.
         updated = deepcopy(self.data)
-        updated.setdefault(node_id, {})["position"] = new_position
-        self.async_set_updated_data(updated)
+        node = updated.setdefault(node_id, {})
+        node["position"] = new_position
+        # receipt evidence retained from the generic packet event, which lands
+        # before this one and had no entry to freshen yet
+        self._apply_pending_receipt(node_id, node)
+        if updated != self.data:
+            self.async_set_updated_data(updated)
 
     async def _node_updated(self, event: Event) -> None:
         if self.config_entry is None:
@@ -415,6 +441,11 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             node_infos = await self.config_entry.runtime_data.client.async_get_all_nodes()
 
             filter_node_nums = self._selected_node_nums()
+            self._pending_receipts = {
+                node_num: heard_at
+                for node_num, heard_at in self._pending_receipts.items()
+                if node_num in filter_node_nums
+            }
             data: NodeData = {
                 node_num: dict(deepcopy(node_info))
                 for node_num, node_info in node_infos.items()
@@ -422,6 +453,7 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             }
             for node_num, node_info in data.items():
                 self._preserve_last_heard((self.data or {}).get(node_num), node_info)
+                self._apply_pending_receipt(node_num, node_info)
         except MeshtasticApiClientError as exception:
             raise UpdateFailed(exception) from exception
 

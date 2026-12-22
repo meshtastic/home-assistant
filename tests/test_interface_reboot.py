@@ -12,7 +12,7 @@ from custom_components.meshtastic.aiomeshtastic import MeshInterface
 from custom_components.meshtastic.aiomeshtastic import interface as interface_module
 from custom_components.meshtastic.aiomeshtastic.connection import ClientApiConnection
 from custom_components.meshtastic.aiomeshtastic.interface import ConnectionState
-from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2
+from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2, telemetry_pb2
 
 
 class FakeRadio(ClientApiConnection):
@@ -90,8 +90,10 @@ class FakeRadio(ClientApiConnection):
             return False
         if self.incomplete_config_requests:
             # stream the partial exchange through the real listener dispatch, then
-            # hold it open until the test releases it; it never completes
-            self.incomplete_config_requests -= 1
+            # hold it open until the test releases it; it never completes.
+            # _send_packet consumes the incomplete count when the delegated
+            # exchange sends its request, so no completion response is emitted
+            # behind the gate.
             exchange = asyncio.create_task(super().request_config(minimal=minimal, on_packet=on_packet))
             try:
                 await self.config_gate.wait()
@@ -124,6 +126,28 @@ def timestamp_packet(from_id: int, rx_time: int) -> mesh_pb2.FromRadio:
     mesh_packet.rx_snr = 1.5
     mesh_packet.decoded.portnum = portnums_pb2.PortNum.TEXT_MESSAGE_APP
     mesh_packet.decoded.payload = b"hi"
+    return packet
+
+
+def telemetry_packet(from_id: int, rx_time: int, battery_level: int = 87) -> mesh_pb2.FromRadio:
+    packet = mesh_pb2.FromRadio()
+    mesh_packet = packet.packet
+    mesh_packet.__setattr__("from", from_id)
+    mesh_packet.rx_time = rx_time
+    mesh_packet.decoded.portnum = portnums_pb2.PortNum.TELEMETRY_APP
+    mesh_packet.decoded.payload = telemetry_pb2.Telemetry(
+        device_metrics=telemetry_pb2.DeviceMetrics(battery_level=battery_level)
+    ).SerializeToString()
+    return packet
+
+
+def position_packet(from_id: int, rx_time: int) -> mesh_pb2.FromRadio:
+    packet = mesh_pb2.FromRadio()
+    mesh_packet = packet.packet
+    mesh_packet.__setattr__("from", from_id)
+    mesh_packet.rx_time = rx_time
+    mesh_packet.decoded.portnum = portnums_pb2.PortNum.POSITION_APP
+    mesh_packet.decoded.payload = mesh_pb2.Position(latitude_i=481_370_000, longitude_i=115_750_000).SerializeToString()
     return packet
 
 
@@ -932,3 +956,211 @@ async def test_store_forward_heartbeat_freshens_sender_last_heard() -> None:
 
     await interface._process_node_info(packet(portnums_pb2.PortNum.TEXT_MESSAGE_APP, 3000))
     assert interface._node_database[peer]["lastHeard"] == 3000
+
+
+async def test_the_gated_exchange_stays_incomplete_until_released() -> None:
+    """The gate must hold a genuinely unfinished exchange, not one that already completed behind it."""
+    radio = FakeRadio()
+    await radio.connect()
+    radio.incomplete_config_requests = 1
+    radio.config_gate = asyncio.Event()
+    radio.config_stream_packets = [[node_packet(0x2222, "Partial")]]
+    received: list[mesh_pb2.FromRadio] = []
+
+    async def on_packet(packet: mesh_pb2.FromRadio) -> None:
+        received.append(packet)
+
+    exchange = asyncio.create_task(radio.request_config(on_packet=on_packet))
+    try:
+        # give a completion response every chance to arrive behind the gate
+        for _ in range(100):
+            if any(packet.HasField("config_complete_id") for packet in received):
+                break
+            await asyncio.sleep(0.01)
+        assert [packet.WhichOneof("payload_variant") for packet in received] == ["node_info"]
+        assert not exchange.done()
+    finally:
+        radio.config_gate.set()
+    assert await asyncio.wait_for(exchange, timeout=5) is False
+    assert radio.config_requests == 1
+
+
+async def test_startup_config_is_retried_after_the_packet_loop_dies(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A loop dying mid-exchange must not strand readiness: the startup exchange runs again once it is back."""
+    monkeypatch.setattr(interface_module, "_PROCESS_RESTART_DELAY_S", 0.01, raising=False)
+    monkeypatch.setattr(interface_module, "_STARTUP_CONFIG_RETRY_S", 0.01, raising=False)
+    radio = FakeRadio()
+    radio.incomplete_config_requests = 1
+    radio.config_stream_packets = [[node_packet(0x2222, "Partial")], [node_packet(0x3333, "Recovered")]]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    process_node_info = interface._process_node_info
+    exploded = False
+
+    async def explode_once(packet: mesh_pb2.FromRadio) -> None:
+        nonlocal exploded
+        if not exploded:
+            exploded = True
+            msg = "loop died processing a packet"
+            raise RuntimeError(msg)
+        await process_node_info(packet)
+
+    interface._process_node_info = explode_once  # type: ignore[method-assign]
+    await interface.start()
+    try:
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+
+        assert interface._connected_node_ready.is_set()
+        assert radio.config_requests == 2
+        assert interface._node_database[0x3333]["user"]["longName"] == "Recovered"
+        assert 0x2222 not in interface._node_database
+    finally:
+        await interface.stop()
+
+
+async def test_mesh_packets_during_a_failed_reconnect_are_delivered_but_their_state_is_not(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live traffic in the exchange window reaches listeners at once; only its node state waits for commit."""
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    interface._is_running.set()
+    interface._connected_node_ready.set()
+    interface._node_database = {
+        0x2222: {"num": 0x2222, "user": {"id": "!00002222", "longName": "Known"}, "lastHeard": 1000}
+    }
+    texts: list[str] = []
+    telemetries: list[dict] = []
+    streamed: list[str | None] = []
+
+    async def on_text(node: object, payload: str) -> None:  # noqa: ARG001
+        texts.append(payload)
+
+    async def on_telemetry(node: object, payload: dict) -> None:  # noqa: ARG001
+        telemetries.append(payload)
+
+    interface.add_packet_app_listener(portnums_pb2.PortNum.TEXT_MESSAGE_APP, on_text)
+    interface.add_packet_app_listener(portnums_pb2.PortNum.TELEMETRY_APP, on_telemetry, as_dict=True)
+    events = collect_node_updates(interface)
+
+    async def subscribe() -> None:
+        async for packet in interface.from_radio_stream():
+            streamed.extend([packet.WhichOneof("payload_variant")])
+
+    subscriber = asyncio.create_task(subscribe())
+    await settle()
+    scripted_reconnect(
+        radio,
+        [
+            (
+                [
+                    node_packet(0x3333, "Peer A"),
+                    timestamp_packet(0x2222, 2000),
+                    telemetry_packet(0x2222, 2000),
+                    mesh_pb2.FromRadio(mqttClientProxyMessage=mesh_pb2.MqttClientProxyMessage(topic="t", data=b"x")),
+                ],
+                False,
+                None,
+            ),
+            ([mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111))], True, None),
+        ],
+    )
+    try:
+        await asyncio.wait_for(interface._reconnect_while_running(), timeout=5)
+        await settle()
+
+        # the text, telemetry and MQTT proxy message really arrived, so listeners
+        # saw them even though the attempt carrying them failed
+        assert texts == ["hi"]
+        assert telemetries == [{"deviceMetrics": {"batteryLevel": 87}}]
+        assert streamed == ["packet", "packet", "mqttClientProxyMessage"]
+        # their node state was staged with the failed attempt and discarded with it
+        assert 0x3333 not in interface._node_database
+        assert "deviceMetrics" not in interface._node_database[0x2222]
+        assert interface._node_database[0x2222]["lastHeard"] == 1000
+        assert events == []
+    finally:
+        subscriber.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await subscriber
+
+
+async def test_mesh_packet_state_commits_once_with_a_completed_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Telemetry and position in the window land in the node DB at commit, notified once with the final record."""
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    interface._is_running.set()
+    interface._connected_node_ready.set()
+    texts: list[str] = []
+
+    async def on_text(node: object, payload: str) -> None:  # noqa: ARG001
+        texts.append(payload)
+
+    interface.add_packet_app_listener(portnums_pb2.PortNum.TEXT_MESSAGE_APP, on_text)
+    events = collect_node_updates(interface)
+
+    def mid_attempt() -> None:
+        assert 0x2222 not in interface._node_database
+        assert events == []
+
+    scripted_reconnect(
+        radio,
+        [
+            (
+                [
+                    node_packet(0x2222, "Peer"),
+                    telemetry_packet(0x2222, 2000),
+                    position_packet(0x2222, 2000),
+                    timestamp_packet(0x2222, 2000),
+                ],
+                True,
+                mid_attempt,
+            )
+        ],
+    )
+
+    await asyncio.wait_for(interface._reconnect_while_running(), timeout=5)
+    await settle()
+
+    assert texts == ["hi"]
+    node = interface._node_database[0x2222]
+    assert node["deviceMetrics"] == {"batteryLevel": 87}
+    assert node["position"]["latitudeI"] == 481_370_000
+    assert node["lastHeard"] == 2000
+    assert [node_id for node_id, _ in events] == [0x2222]
+    assert events[0][1]["deviceMetrics"] == {"batteryLevel": 87}
+
+
+async def test_a_queued_packet_is_drained_before_the_handover() -> None:
+    """A packet already queued when a reconnect claims the stream is delivered, not dropped with the session."""
+    interface = MeshInterface(connection=FakeRadio(), no_nodes=True, enable_mqtt_proxy=False)
+    queued = mesh_pb2.FromRadio(mqttClientProxyMessage=mesh_pb2.MqttClientProxyMessage(topic="t", data=b"x"))
+
+    async def stream() -> AsyncIterator[mesh_pb2.FromRadio]:
+        # a queued packet still takes a few scheduler hops to surface through
+        # the listener, while the reconnect claim is already set
+        for _ in range(3):
+            await asyncio.sleep(0)
+        yield queued
+        await asyncio.Event().wait()
+        yield queued  # pragma: no cover
+
+    interface._set_reconnect_active(active=True)
+    packet, outcome = await asyncio.wait_for(
+        interface._next_packet_or_handover(stream()),
+        timeout=5,  # type: ignore[arg-type]
+    )
+    assert packet is queued
+    assert outcome is None
+
+    # with the drain budget spent, the next call hands over instead of
+    # letting a busy stream starve the reconnect
+    packet, outcome = await asyncio.wait_for(
+        interface._next_packet_or_handover(stream(), may_drain=False),
+        timeout=5,  # type: ignore[arg-type]
+    )
+    assert packet is None
+    assert outcome == "handed_over"
