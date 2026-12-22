@@ -30,8 +30,8 @@ class RenumberOutcome:
     """What one setup's renumber follow did, for the device and notify setup that follow it."""
 
     followed: dict[int, int] = field(default_factory=dict)
-    # moves refused because the destination already has a device: nothing was rewritten for
-    # these, so later setup must keep using the old number instead of inferring the move happened
+    # moves refused because the destination already has a device: nothing was rewritten
+    # for these and the devices are not merged; no old target is kept live for them
     refused: dict[int, int] = field(default_factory=dict)
     keep_device_nums: set[int] = field(default_factory=set)
     # the gateway itself was refused: its new number's device belongs to another node and

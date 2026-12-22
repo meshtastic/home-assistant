@@ -197,7 +197,6 @@ async def _async_setup_connected_entry(
         integration=async_get_loaded_integration(hass, entry.domain),
         coordinator=coordinator,
         gateway_node=gateway_node,
-        refused_renumbers=outcome.refused,
     )
 
     entry.async_on_unload(client.add_connection_state_listener(coordinator.async_connection_state_changed))
@@ -529,17 +528,20 @@ async def _setup_meshtastic_devices(
     # the gateway always gets its device set up, selected or not, and goes first
     # so selected peers can point at it as their via device
     gateway_node_id = cast("int", gateway_node["num"])
-    await _setup_meshtastic_device(
-        client,
-        device_hardware_names,
-        device_registry,
-        entry,
-        gateway_node,
-        nodes.get(gateway_node_id, gateway_node),
-        gateway_node_id,
-    )
-    if gateway_node_id not in filter_node_nums:
-        _remove_gateway_node_entities(hass, entry, gateway_node_id)
+    # a held gateway number's device is another node's record: setting the gateway up on it
+    # would overwrite that device's metadata, and the cleanup would drop its node entities
+    if not gateway_held:
+        await _setup_meshtastic_device(
+            client,
+            device_hardware_names,
+            device_registry,
+            entry,
+            gateway_node,
+            nodes.get(gateway_node_id, gateway_node),
+            gateway_node_id,
+        )
+        if gateway_node_id not in filter_node_nums:
+            _remove_gateway_node_entities(hass, entry, gateway_node_id)
     for node_id, node in nodes.items():
         if node_id == gateway_node_id or node_id in (keep_device_nums or set()):
             continue
