@@ -1026,9 +1026,8 @@ class MeshInterface:
                 self._logger.warning("Failed to process node info", exc_info=True)
 
         # rx_time is 0 on packets the radio could not timestamp; writing it would
-        # clobber a good lastHeard with the epoch. A Store & Forward packet is
-        # replayed history, so its rx_time must not freshen the outer sender.
-        if p.from_id and p.rx_time and p.port_num != portnums_pb2.PortNum.STORE_FORWARD_APP:
+        # clobber a good lastHeard with the epoch.
+        if p.from_id and p.rx_time:
             await self._node_database_update(p.from_id, lastHeard=p.rx_time, snr=p.rx_snr)
 
     def _get_or_create_node(self, node_num: int) -> MutableMapping[str, Any]:

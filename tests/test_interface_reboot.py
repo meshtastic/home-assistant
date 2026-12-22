@@ -259,8 +259,8 @@ async def test_a_reboot_during_stop_does_not_start_a_replacement_restart() -> No
         await interface.stop()
 
 
-async def test_store_forward_packet_does_not_freshen_sender_last_heard() -> None:
-    """A replayed Store & Forward packet is history; a live packet still freshens."""
+async def test_store_forward_heartbeat_freshens_sender_last_heard() -> None:
+    """A router's own Store & Forward heartbeat is live traffic, so it freshens lastHeard."""
     interface = MeshInterface(connection=FakeRadio(), no_nodes=True, enable_mqtt_proxy=False)
     peer = 0x1234ABCD
     interface._node_database[peer] = {"num": peer, "lastHeard": 1000}
@@ -271,7 +271,7 @@ async def test_store_forward_packet_does_not_freshen_sender_last_heard() -> None
         return mesh_pb2.FromRadio(packet=mesh_packet)
 
     await interface._process_node_info(packet(portnums_pb2.PortNum.STORE_FORWARD_APP, 2000))
-    assert interface._node_database[peer]["lastHeard"] == 1000
+    assert interface._node_database[peer]["lastHeard"] == 2000
 
     await interface._process_node_info(packet(portnums_pb2.PortNum.TEXT_MESSAGE_APP, 3000))
     assert interface._node_database[peer]["lastHeard"] == 3000
