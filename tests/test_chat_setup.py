@@ -616,6 +616,38 @@ async def test_chat_gateways_leaves_out_a_gateway_unloaded_meanwhile(
 
 
 @pytest.mark.usefixtures("fake_api")
+async def test_chat_gateways_do_not_wait_for_one_that_is_restarting(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    for _ in range(2):
+        _entry({"chat": {"enable": True}}).add_to_hass(hass)
+    assert await async_setup_component(hass, DOMAIN, {})
+    await hass.async_block_till_done()
+    restarting, ready = [chat.entry for chat in hass.data[DATA_CHAT].values()]
+
+    async def get_channels() -> list[dict[str, Any]]:
+        await asyncio.Event().wait()
+        return []
+
+    ws = await hass_ws_client(hass)
+    with (
+        patch("custom_components.meshtastic.chat.CHAT_TARGETS_TIMEOUT", 0.01),
+        patch.object(restarting.runtime_data.client, "async_get_channels", get_channels),
+    ):
+        await ws.send_json_auto_id({"type": "meshtastic/chat/gateways"})
+        result = (await asyncio.wait_for(ws.receive_json(), timeout=2))["result"]
+
+    assert {gateway["entry_id"]: gateway["targets_loaded"] for gateway in result} == {
+        restarting.entry_id: False,
+        ready.entry_id: True,
+    }
+
+    for entry in (restarting, ready):
+        assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.usefixtures("fake_api")
 async def test_chat_gateways_leaves_out_a_gateway_made_admin_only_meanwhile(
     hass: HomeAssistant, hass_ws_client: WebSocketGenerator, hass_read_only_access_token: str
 ) -> None:

@@ -58,6 +58,7 @@ from .const import (
     CHAT_REPLY_PREVIEW_CHARS,
     CHAT_STORAGE_SAVE_DELAY,
     CHAT_STORAGE_VERSION,
+    CHAT_TARGETS_TIMEOUT,
     CONF_OPTION_CHAT,
     CONF_OPTION_CHAT_CHANNEL_MANAGEMENT,
     CONF_OPTION_CHAT_CHANNEL_MANAGEMENT_ADMIN,
@@ -1165,7 +1166,8 @@ async def websocket_chat_gateways(
     result = []
     for entry_id, chat in _chats_for_user(hass, connection.user).items():
         try:
-            targets = await chat.async_targets()
+            async with asyncio.timeout(CHAT_TARGETS_TIMEOUT):
+                targets = await chat.async_targets()
             targets_loaded = True
         except Exception:
             _LOGGER.debug("Failed to load chat targets", exc_info=True)

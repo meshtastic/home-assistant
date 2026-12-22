@@ -80,6 +80,7 @@ CONF_OPTION_CHAT_HISTORY_SIZE_MAX = 2000
 
 CHAT_STORAGE_VERSION = 1
 CHAT_STORAGE_SAVE_DELAY = 10  # seconds the history is held back before it is written to disk
+CHAT_TARGETS_TIMEOUT = 5
 CHAT_MAX_TEXT_BYTES = 200  # a Meshtastic text message, sender prefix included
 CHAT_ACK_TIMEOUT = 60  # seconds to wait for the mesh to acknowledge a message
 CHAT_DEDUPLICATE_WINDOW = 25  # the gateway can report the same packet more than once
