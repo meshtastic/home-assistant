@@ -43,6 +43,8 @@ $SEDCMD 's/^package meshtastic;/package meshtastic.aiomeshtastic.protobuf;/' "${
 $SEDCMD 's/^import "meshtastic\//import "meshtastic\/aiomeshtastic\/protobuf\//' "${INDIR}/"*.proto
 # custom options such as (meshtastic.field_metadata) are qualified with the package
 $SEDCMD 's/\(meshtastic\./(meshtastic.aiomeshtastic.protobuf./g' "${INDIR}/"*.proto
+# so are fully qualified type names such as .meshtastic.Config
+$SEDCMD 's/(^|[^A-Za-z0-9_])\.meshtastic\./\1.meshtastic.aiomeshtastic.protobuf./g' "${INDIR}/"*.proto
 # adjust nanopb
 $SEDCMD 's/^import "nanopb.proto";/import "meshtastic\/aiomeshtastic\/protobuf\/nanopb.proto";/' "${INDIR}/"*.proto
 
