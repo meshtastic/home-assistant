@@ -450,7 +450,15 @@ Note: When logbook is not enabled, messages are not recorded.
 
 For nodes selected as part of the configuration, their position is exposed as a device tracker.
 You can see the nodes on home assistant map accordingly and home assistant will report if 
-node is at home or away.
+node is at home or away. If a node has not been heard from for over two hours (the
+firmware's own online window), its tracker reports unknown instead of continuing to
+report its last known position as current; it is unavailable only while the gateway
+itself is unreachable. After a restart or reload, a tracker whose gateway holds no
+recent timestamp for the node stays unknown until the node is next heard from.
+When a tracker goes unknown it also leaves its zone, so "left home" automations
+may fire; the zone-leave trigger does not fire on unknown, so use a state trigger
+to unknown if you need that. Routers only send position every 12 hours by
+default, so theirs will often read unknown.
 
 ### Node numbers on firmware 2.8
 

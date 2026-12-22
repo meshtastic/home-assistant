@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import time
 from copy import deepcopy
 from datetime import timedelta
 from functools import wraps
@@ -19,6 +20,7 @@ from .api import (
     ATTR_EVENT_MESHTASTIC_API_DATA,
     ATTR_EVENT_MESHTASTIC_API_NODE,
     EVENT_MESHTASTIC_API_NODE_UPDATED,
+    EVENT_MESHTASTIC_API_PACKET,
     EVENT_MESHTASTIC_API_POSITION,
     EVENT_MESHTASTIC_API_TELEMETRY,
     EventMeshtasticApiTelemetryType,
@@ -27,7 +29,7 @@ from .api import (
 from .const import CONF_OPTION_FILTER_NODES, DOMAIN, LOGGER
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, MutableMapping
     from datetime import datetime
 
     from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, _DataT
@@ -113,6 +115,7 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         )
         self._remove_event_listeners.append(hass.bus.async_listen(EVENT_MESHTASTIC_API_TELEMETRY, self._api_telemetry))
         self._remove_event_listeners.append(hass.bus.async_listen(EVENT_MESHTASTIC_API_POSITION, self._api_position))
+        self._remove_event_listeners.append(hass.bus.async_listen(EVENT_MESHTASTIC_API_PACKET, self._api_packet))
 
     async def async_shutdown(self) -> None:
         await super().async_shutdown()
@@ -169,11 +172,101 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             return
         self.async_set_updated_data(data)
 
+    @staticmethod
+    def _touch_last_heard(data: NodeData, node_id: int, when: int | None = None) -> bool:
+        """
+        Record when the gateway heard this node; True if that changed anything.
+
+        The radio-side node DB advances lastHeard on every packet, but the
+        coordinator snapshot only refreshes hourly or on node-info/telemetry/
+        position events. Without this, ordinary text leaves the snapshot stale
+        and the device tracker can expire a peer that is actively sending.
+
+        `when` is the packet's own timestamp where one exists. Firmware 2.8
+        replays stored positions and telemetry after config_complete_id with
+        rx_time set to the node's stored last_heard; stamping those with the
+        receipt time would mark long-gone nodes fresh on every restart or
+        reconnect, so replayed data only ever advances lastHeard to when it
+        was originally heard. A timestamp ahead of this clock (a gateway or
+        sender clock running fast) is clamped to now, or it would keep the
+        tracker fresh for the whole skew plus the stale window.
+        """
+        heard_at = min(when or int(time.time()), int(time.time()))
+        if (data[node_id].get("lastHeard") or 0) >= heard_at:
+            return False
+        data[node_id]["lastHeard"] = heard_at
+        return True
+
+    @staticmethod
+    def _preserve_last_heard(existing: Mapping[str, Any] | None, incoming: MutableMapping[str, Any]) -> None:
+        """
+        Keep the newest lastHeard when a snapshot replaces node data.
+
+        Live text/telemetry/position receipt is recorded locally (the radio DB
+        does not advance on a packet with rx_time 0), but a later node
+        announcement or full refresh republishes the radio DB's older value.
+        Overwriting with it would expire a peer heard moments ago. Either
+        side running ahead of this clock is clamped to now, for the same
+        reason as in _touch_last_heard.
+        """
+        now = int(time.time())
+        if (incoming.get("lastHeard") or 0) > now:
+            incoming["lastHeard"] = now
+        if not existing:
+            return
+        known = min(existing.get("lastHeard") or 0, now)
+        if known > (incoming.get("lastHeard") or 0):
+            incoming["lastHeard"] = known
+
+    @meshtastic_api_event_callback
+    async def _api_packet(self, node_id: int, data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
+        """
+        Record receipt of any live packet, whatever its type.
+
+        The typed handlers above cover telemetry/position, but a peer can
+        stay active on other traffic (detection sensor, waypoint, beacon, ...)
+        whose packets may carry rx_time=0, so the radio DB never advances
+        lastHeard for them. The generic packet event is the receipt evidence
+        that keeps the device tracker from expiring such a peer. A Store &
+        Forward replay is history, not evidence its sender is in range now.
+        """
+        decoded = data.get("decoded") or {}
+        if decoded.get("portnum") in ("STORE_FORWARD_APP", 65):
+            return
+        # rxTime is when the gateway actually received the packet. Firmware
+        # 2.8 replays stored position/telemetry/status packets after a
+        # reconnect with rx_time set to the node's stored last_heard (absent
+        # when that is not a wall-clock time), so touching lastHeard with it
+        # never marks a long-gone node fresh, while a live packet -- even one
+        # whose payload is identical to the last -- advances it to now.
+        rx_time = data.get("rxTime")
+        if isinstance(rx_time, int) and rx_time > 0:
+            heard_at: int | None = rx_time
+        elif decoded.get("portnum") in ("POSITION_APP", "TELEMETRY_APP", "NODE_STATUS_APP", 3, 36, 67):
+            # no rxTime to tell a live packet from a replayed stored copy,
+            # and these are the types firmware replays, so receipt alone
+            # is not evidence the node was heard now
+            return
+        else:
+            # the gateway could not timestamp this packet (rx_time=0), so
+            # receipt itself is the evidence the node was heard now
+            heard_at = None
+        # a busy mesh delivers packets constantly; freshness only needs
+        # minute-level resolution against a two-hour deadline, and every touch
+        # republishes coordinator data to all entities
+        if (self.data[node_id].get("lastHeard") or 0) >= int(time.time()) - 60:
+            return
+        updated = deepcopy(self.data)
+        if self._touch_last_heard(updated, node_id, heard_at):
+            self.async_set_updated_data(updated)
+
     @meshtastic_api_event_callback
     async def _api_node_updated(self, node_id: int, node_data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
-        if self.data[node_id] != node_data:
+        merged = {**self.data[node_id], **node_data}
+        self._preserve_last_heard(self.data[node_id], merged)
+        if self.data[node_id] != merged:
             data = deepcopy(self.data)
-            data[node_id].update(node_data)
+            data[node_id] = merged
             self.async_set_updated_data(data)
 
     @meshtastic_api_event_callback
@@ -201,6 +294,10 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             self._logger.warning("Unsupported telemetry type %s", telemetry_type)
             return
 
+        # lastHeard is not stamped here: firmware replays stored telemetry
+        # after a reconnect, and payload equality cannot tell that from a
+        # live repeat. The packet handler touches lastHeard with the
+        # packet's rxTime, which can.
         new_metrics = data
         existing_metrics = self.data[node_id].get(metric_type, None)
         if existing_metrics == new_metrics:
@@ -224,6 +321,15 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             self._logger.debug("Received position identical to existing position, ignoring event")
             return
 
+        # lastHeard is not stamped here, for the same reason as telemetry:
+        # firmware replays stored positions after a reconnect, and the
+        # position's own timestamp is the sender's clock, not gateway
+        # receipt evidence -- a sender clock running fast (or a replayed
+        # fix newer than the last packet the gateway actually heard) would
+        # keep the tracker fresh past the stale window. The packet handler
+        # touches lastHeard with the packet's rxTime, which can tell a
+        # live broadcast from a replay; payload equality must not decide
+        # it, or a stationary node repeating its position would go stale.
         updated = deepcopy(self.data)
         updated[node_id]["position"] = new_position
         self.async_set_updated_data(updated)
@@ -245,6 +351,7 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         if node_id is None or node_id not in self.data:
             return
 
+        self._preserve_last_heard(self.data[node_id], event_data)
         if self.data[node_id] != event_data:
             data = deepcopy(self.data)
             data[node_id] = event_data
@@ -267,11 +374,13 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
 
             filter_nodes = self.config_entry.options.get(CONF_OPTION_FILTER_NODES, [])
             filter_node_nums = [el["id"] for el in filter_nodes]
-            data = {
-                node_num: deepcopy(node_info)
+            data: NodeData = {
+                node_num: dict(deepcopy(node_info))
                 for node_num, node_info in node_infos.items()
                 if node_num in filter_node_nums
             }
+            for node_num, node_info in data.items():
+                self._preserve_last_heard((self.data or {}).get(node_num), node_info)
         except MeshtasticApiClientError as exception:
             raise UpdateFailed(exception) from exception
 
