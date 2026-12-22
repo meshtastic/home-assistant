@@ -553,3 +553,73 @@ async def test_chat_gateway_with_a_link_is_available_when_its_targets_fail_to_lo
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
+
+
+@pytest.mark.usefixtures("fake_api")
+@pytest.mark.parametrize("unloaded", [0, 1], ids=["already-listed", "still-loading"])
+async def test_chat_gateways_leaves_out_a_gateway_unloaded_meanwhile(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, unloaded: int
+) -> None:
+    entries = [_entry({"chat": {"enable": True}}), _entry({"chat": {"enable": True}})]
+    for entry in entries:
+        entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entries[0].entry_id)
+    await hass.async_block_till_done()
+    order = [hass.data[DATA_CHAT][entry_id].entry for entry_id in hass.data[DATA_CHAT]]
+    gone, kept = order[unloaded], order[1 - unloaded]
+    loading = asyncio.Event()
+    loaded = asyncio.Event()
+
+    async def get_channels() -> list[dict[str, Any]]:
+        loading.set()
+        await loaded.wait()
+        return []
+
+    ws = await hass_ws_client(hass)
+    with patch.object(order[1].runtime_data.client, "async_get_channels", get_channels):
+        await ws.send_json_auto_id({"type": "meshtastic/chat/gateways"})
+        await asyncio.wait_for(loading.wait(), timeout=5)
+        assert await hass.config_entries.async_unload(gone.entry_id)
+        loaded.set()
+        response = await ws.receive_json()
+
+    assert response["success"], response
+    assert [(g["entry_id"], g["available"]) for g in response["result"]] == [(kept.entry_id, True)]
+
+    assert await hass.config_entries.async_unload(kept.entry_id)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.usefixtures("fake_api")
+async def test_chat_gateway_is_available_after_a_reconnect_whose_node_refresh_failed(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    entry = _entry({"chat": {"enable": True}})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    client = entry.runtime_data.client
+    client.set_connection_state(ConnectionState.RECONNECTING)
+    async_fire_time_changed(hass, dt_util.utcnow() + GATEWAY_LINK_GRACE_PERIOD)
+    await hass.async_block_till_done()
+    updates: list[dict[str, Any]] = []
+
+    @callback
+    def record(update: dict[str, Any]) -> None:
+        updates.append(update)
+
+    remove = async_dispatcher_connect(hass, SIGNAL_CHAT_UPDATE, record)
+    with patch.object(client, "async_get_all_nodes", side_effect=MeshtasticApiClientError("not ready")):
+        client.set_connection_state(ConnectionState.CONNECTED)
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert not entry.runtime_data.coordinator.last_update_success
+    assert updates == [{"entry_id": entry.entry_id, "kind": "gateway", "available": True}]
+    ws = await hass_ws_client(hass)
+    await ws.send_json_auto_id({"type": "meshtastic/chat/gateways"})
+    gateway = (await ws.receive_json())["result"][0]
+    assert (gateway["available"], gateway["targets_loaded"]) == (True, True)
+
+    remove()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()

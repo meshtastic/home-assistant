@@ -20,6 +20,7 @@ from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.meshtastic.aiomeshtastic import interface as interface_module
 from custom_components.meshtastic.aiomeshtastic.interface import ConnectionState, MeshInterface
+from custom_components.meshtastic.api import MeshtasticApiClientError
 from custom_components.meshtastic.const import CONF_OPTION_FILTER_NODES
 from custom_components.meshtastic.coordinator import GATEWAY_LINK_GRACE_PERIOD, MeshtasticDataUpdateCoordinator
 from custom_components.meshtastic.entity import MeshtasticNodeEntity
@@ -291,3 +292,29 @@ async def test_reconnect_refreshes_data_and_logs_recovery_once(
     coordinator.async_connection_state_changed(ConnectionState.CONNECTED)
     await hass.async_block_till_done()
     assert len([r for r in caplog.records if "restored" in r.getMessage()]) == 1
+
+
+async def test_a_drop_after_a_failed_refresh_gets_the_grace_period_again(
+    hass: HomeAssistant,
+    coordinator: tuple[MeshtasticDataUpdateCoordinator, FakeClient],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    coordinator, client = coordinator
+    entity = Sensor(coordinator, {}, NODE, "sensor", EntityDescription(key="k"))
+    coordinator.async_connection_state_changed(ConnectionState.RECONNECTING)
+    await advance(hass, GATEWAY_LINK_GRACE_PERIOD + timedelta(seconds=1))
+    assert not coordinator.gateway_available
+
+    monkeypatch.setattr(client, "async_get_all_nodes", AsyncMock(side_effect=MeshtasticApiClientError("not ready")))
+    coordinator.async_connection_state_changed(ConnectionState.CONNECTED)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert coordinator.gateway_available
+    assert not entity.available
+
+    caplog.clear()
+    coordinator.async_connection_state_changed(ConnectionState.RECONNECTING)
+    assert coordinator.gateway_available
+    await advance(hass, GATEWAY_LINK_GRACE_PERIOD + timedelta(seconds=1))
+    assert not coordinator.gateway_available
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]

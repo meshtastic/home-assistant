@@ -24,6 +24,7 @@ const STORAGE_KEY = "meshtastic-chat";
 const HISTORY_LIMIT = 200;
 const TARGET_REFRESH_MS = 120 * 1000;
 const TOOLTIP_DELAY_MS = 350;
+const OFFLINE_TEXT = "The gateway is not connected. History is still available.";
 
 const STATUS_ICONS = {
   sending: { icon: "mdi:clock-outline", label: "Sending" },
@@ -678,6 +679,7 @@ class MeshtasticChatPanel extends HTMLElement {
       this._gateways = [];
     }
 
+    const shown = `${this._entryId}|${this._conversation}`;
     if (!this._gateways.some((g) => g.entry_id === this._entryId)) {
       const remembered = this._persisted.entryId;
       const gateway = this._gateways.find((g) => g.entry_id === remembered) || this._gateways[0];
@@ -692,7 +694,7 @@ class MeshtasticChatPanel extends HTMLElement {
       const known = remembered && this._conversationInfo(gateway, remembered);
       this._selectConversation(known ? remembered : this._defaultConversation(gateway), { showThread: false });
     }
-    this._render();
+    this._render({ keepScroll: shown === `${this._entryId}|${this._conversation}` });
     if (this._mapView) this._refreshFullMap();
   }
 
@@ -709,12 +711,13 @@ class MeshtasticChatPanel extends HTMLElement {
   _onUpdate(update) {
     const gateway = this._gateways.find((g) => g.entry_id === update.entry_id);
     if (update.kind === "gateway") {
-      // Its connection was lost or came back. Loading the gateways can wait for a radio that is still starting and
-      // scrolls the thread to its end, so that is only done when the last load came back without channels.
+      // Its connection was lost or came back. Loading the gateways can wait for a radio that is still starting, so
+      // that is only done when the last load came back without channels.
       if (gateway) gateway.available = update.available;
       if (update.available && !(gateway && gateway.channels.length)) this._loadGateways();
       this._renderList();
       this._updateComposer();
+      this._renderMessages();
       return;
     }
 
@@ -1777,6 +1780,7 @@ class MeshtasticChatPanel extends HTMLElement {
           <header class="thread-header"></header>
           <div class="messages" role="log" aria-live="polite"></div>
           <div class="error" role="alert" hidden></div>
+          <p class="offline" role="status" hidden>${OFFLINE_TEXT}</p>
           <div class="reply-bar" hidden>
             <ha-icon icon="mdi:reply"></ha-icon>
             <div class="reply-bar-text"><span class="reply-bar-name"></span><span class="reply-bar-snippet"></span></div>
@@ -1831,6 +1835,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._fullMapEl = root.querySelector(".fullmap");
     this._detailsErrorEl = null;
     this._tooltipEl = root.querySelector(".tooltip");
+    this._offlineEl = root.querySelector(".offline");
     this._replyEl = root.querySelector(".reply-bar");
     this._emojiEl = root.querySelector(".emoji-picker");
     this._emojiAllEl = root.querySelector(".emoji-all");
@@ -2060,11 +2065,11 @@ class MeshtasticChatPanel extends HTMLElement {
     this._layoutEl.classList.toggle("show-map", !!this._mapView);
   }
 
-  _render() {
+  _render({ keepScroll = false } = {}) {
     if (!this._layoutEl) return;
     this._renderGatewaySelect();
     this._renderList();
-    this._renderThread();
+    this._renderThread({ keepScroll });
     this._renderDetails();
   }
 
@@ -2202,7 +2207,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
     const unavailable = gateway.available
       ? ""
-      : `<p class="empty warning">The gateway is not connected. History is still available.</p>`;
+      : `<p class="empty warning">${OFFLINE_TEXT}</p>`;
 
     const canCreate = gateway.can_manage_channels && (gateway.free_channel_indexes || []).length > 0;
     const own = gateway.gateway || {};
@@ -2273,7 +2278,7 @@ class MeshtasticChatPanel extends HTMLElement {
     `;
   }
 
-  _renderThread() {
+  _renderThread({ keepScroll = false } = {}) {
     if (!this._headerEl) return;
     const gateway = this._gateway();
     const info = this._conversationInfo(gateway, this._conversation);
@@ -2330,7 +2335,7 @@ class MeshtasticChatPanel extends HTMLElement {
       info.kind === "channel"
         ? `Message ${info.name}${info.public ? " (public)" : ""}`
         : `Message ${info.long_name}`;
-    this._renderMessages({ stickToBottom: true });
+    this._renderMessages({ stickToBottom: !keepScroll });
     this._updateComposer();
   }
 
@@ -2430,6 +2435,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const max = gateway ? gateway.max_bytes : 200;
     const tooLong = length > max;
 
+    this._offlineEl.hidden = !gateway || gateway.available;
     this._textarea.disabled = !enabled;
     this._emojiButton.disabled = !enabled;
     this._sendButton.disabled = !enabled || !text || tooLong || !!this._sending;

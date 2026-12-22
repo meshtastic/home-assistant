@@ -1158,10 +1158,7 @@ async def websocket_chat_gateways(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
     result = []
-    chats = _chats_for_user(hass, connection.user)
-    for entry_id, chat in chats.items():
-        gateway = chat.gateway_node
-        user = gateway.get("user", {})
+    for entry_id, chat in _chats_for_user(hass, connection.user).items():
         try:
             targets = await chat.async_targets()
             targets_loaded = True
@@ -1169,6 +1166,9 @@ async def websocket_chat_gateways(
             _LOGGER.debug("Failed to load chat targets", exc_info=True)
             targets = {"channels": [], "nodes": []}
             targets_loaded = False
+        if entry_id not in hass.data[DATA_CHAT]:
+            continue
+        user = chat.gateway_node.get("user", {})
         result.append(
             {
                 "entry_id": entry_id,
@@ -1193,8 +1193,12 @@ async def websocket_chat_gateways(
     # Whether the targets loaded says nothing about the link: they come from a cache that outlives it, and loading
     # them can fail while the radio starts. Read the link last: loading can take a while, and the answer must not
     # undo a newer update.
-    for item, chat in zip(result, chats.values(), strict=True):
-        item["available"] = chat.gateway_available
+    loaded = hass.data[DATA_CHAT]
+    result = [
+        {**item, "available": loaded[item["entry_id"]].gateway_available}
+        for item in result
+        if item["entry_id"] in loaded
+    ]
     connection.send_result(msg["id"], result)
 
 

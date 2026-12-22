@@ -106,6 +106,7 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         )
         self._logger = LOGGER.getChild(self.__class__.__name__)
         self._link_down = False
+        self._link_lost = False
         self._gateway_unavailable = False
         self._cancel_link_grace: CALLBACK_TYPE | None = None
         self._logged_preinit_event_drop = False
@@ -130,19 +131,22 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
     @property
     def gateway_available(self) -> bool:
         """Whether the gateway link is up, or down for less than the grace period."""
-        return not self._gateway_unavailable
+        return not self._link_lost
 
     @callback
     def async_connection_state_changed(self, state: ConnectionState) -> None:
         if state == ConnectionState.CONNECTED:
             self._link_down = False
             self._cancel_link_grace_timer()
+            if self._link_lost:
+                self._link_lost = False
+                self.async_update_listeners()
             if self._gateway_unavailable:
                 self.hass.async_create_background_task(self._async_recover_gateway(), name="meshtastic gateway recover")
             return
 
         self._link_down = True
-        if not self._gateway_unavailable and self._cancel_link_grace is None:
+        if not self._link_lost and self._cancel_link_grace is None:
             self._logger.debug("Gateway link is %s, waiting for a reconnect before marking unavailable", state)
             self._cancel_link_grace = async_call_later(
                 self.hass, GATEWAY_LINK_GRACE_PERIOD.total_seconds(), self._async_gateway_link_grace_expired
@@ -159,10 +163,14 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         if not self._link_down:
             return
 
-        self._gateway_unavailable = True
-        self._logger.warning("Lost connection to the Meshtastic gateway, entities are unavailable until it reconnects")
-        self.last_exception = UpdateFailed("Connection to the gateway is down")
-        self.last_update_success = False
+        self._link_lost = True
+        if not self._gateway_unavailable:
+            self._gateway_unavailable = True
+            self._logger.warning(
+                "Lost connection to the Meshtastic gateway, entities are unavailable until it reconnects"
+            )
+            self.last_exception = UpdateFailed("Connection to the gateway is down")
+            self.last_update_success = False
         self.async_update_listeners()
 
     async def _async_recover_gateway(self) -> None:
