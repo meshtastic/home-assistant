@@ -119,7 +119,7 @@ async def async_setup_entry(  # noqa: C901, PLR0915
 
     config_entry.async_on_unload(_flush_notify_node_keys)
 
-    await _add_node_entities(hass, config_entry, platform, entity_registry, async_add_entities, record_notify_node_keys)
+    await _add_node_entities(config_entry, platform, entity_registry, async_add_entities)
     await _add_channel_entities(hass, config_entry, platform, entity_registry, async_add_entities)
 
     should_create_node = _create_node_entity_filter_factory(config_entry)
@@ -311,13 +311,11 @@ def _async_name_node_entities(
 
 
 @callback
-async def _add_node_entities(  # noqa: PLR0913
-    hass: HomeAssistant,
+async def _add_node_entities(
     config_entry: MeshtasticConfigEntry,
     platform: EntityPlatform,
     entity_registry: EntityRegistry,
     async_add_entities: AddEntitiesCallback,
-    record_notify_node_keys: Callable[[Mapping[int, str]], None],
 ) -> None:
     """Add selected node notification entities using node numbers for missing names."""
     should_create_node = _create_node_entity_filter_factory(config_entry)
@@ -325,20 +323,9 @@ async def _add_node_entities(  # noqa: PLR0913
 
     # a stale pre-renumber DB entry next to its canonical twin gets no entity of its own:
     # the renumber follow already moved the old entity onto the canonical number, and
-    # nothing answers at the old number
+    # nothing answers at the old number. Node keys need no recording here: setup
+    # already kept every notify node's key before the platforms loaded
     stale_nums = stale_renumbered_nums(nodes)
-    # record the key for every notify node at setup, including entities that already
-    # existed before keys were kept, so a later live renumber moves them in place
-    record_notify_node_keys(
-        {
-            node_id: key
-            for node_id, node_info in nodes.items()
-            if node_id not in stale_nums
-            and should_create_node(node_id)
-            and not _notify_owned_by_other(hass, config_entry, entity_registry, node_id)
-            and (key := node_public_key(node_info))
-        }
-    )
     entities = [
         MeshtasticNodeNotify(node_id=node_id, entity_name=node_info.get("user", {}).get("longName") or str(node_id))
         for node_id, node_info in nodes.items()

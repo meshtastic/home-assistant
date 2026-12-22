@@ -729,11 +729,31 @@ async def test_a_live_move_of_a_selected_peer_leaves_the_rest_for_setup_to_migra
     assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{NEW_PEER}") == notify_id
     assert [el["id"] for el in entry.options[CONF_OPTION_FILTER_NODES]] == [GATEWAY_NUM, PEER_NUM]
 
+    # unloading flushes the kept keys: the old number's key must still be there alongside
+    # the new one, or setup has no old-to-new mapping left to migrate by. The selection
+    # carries its own public_key, which would mask a dropped old key, so strip it: only
+    # the kept key can tie the old number to the peer at the next setup
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    keys = await async_load_notify_node_keys(hass, entry.entry_id)
+    assert keys.get(PEER_NUM) == PEER_KEY
+    assert keys.get(NEW_PEER) == PEER_KEY
+    hass.config_entries.async_update_entry(
+        entry,
+        options={
+            **entry.options,
+            CONF_OPTION_FILTER_NODES: [
+                {key: value for key, value in el.items() if key != "public_key"}
+                for el in entry.options[CONF_OPTION_FILTER_NODES]
+            ],
+        },
+    )
+
     fake_client.nodes = {
         GATEWAY_NUM: make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY),
         NEW_PEER: make_node(NEW_PEER, "Peer", PEER_KEY),
     }
-    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
     # the same device and entity rows moved at setup, so their ids survive
