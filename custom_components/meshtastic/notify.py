@@ -342,14 +342,20 @@ async def _add_node_entities(  # noqa: PLR0913
             is not None
         )
 
-    def _both_registered(num: int) -> bool:
+    def _keep_old_target(num: int) -> bool:
         # both numbers registered means the rewrite never adopted the old entity (the
         # canonical id was already taken): suppressing the old number would leave its
-        # automation with no live target, on every reload
+        # automation with no live target, on every reload. The same goes for a selected
+        # node whose move was refused: the selection stays on the old number and the
+        # canonical number is not eligible, so the old target is the live one
         canonical = canonical_node_num(node_public_key(nodes.get(num)))
-        return _notify_registered(num) and canonical is not None and _notify_registered(canonical)
+        return (
+            _notify_registered(num)
+            and canonical is not None
+            and (_notify_registered(canonical) or (should_create_node(num) and not should_create_node(canonical)))
+        )
 
-    stale_nums = {num for num in stale_renumbered_nums(nodes) if not _both_registered(num)}
+    stale_nums = {num for num in stale_renumbered_nums(nodes) if not _keep_old_target(num)}
     record_notify_node_keys(
         {
             node_id: key
