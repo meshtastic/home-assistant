@@ -462,11 +462,9 @@ so entity ids and the automations that use them keep working. The integration al
 node's key, so a later move is still followed after the gateway forgets the old number. If the new
 number already has a device of its own, the two devices are not merged and their node entities stay
 where they are; the entry and its gateway, channel and messages entities still follow the gateway's
-new number; its notify entity stays at the old number until the device is gone, and no second notify
-entity is created at the new number meanwhile, so the move can still happen on a later startup. If a
-notify entity already uses the new number, the old notify entity stays at the old number and its
-automation does not follow the peer. A peer shared by two gateways is a known gap: its notify entity
-is not followed across gateways. A notify entity from before keys were stored, with no stored key,
+new number. If a notify entity already uses the new number, the old notify entity stays at the old
+number and its automation does not follow the peer. A peer shared by two gateways is a known gap: its
+notify entity is not followed across gateways. A notify entity from before keys were stored, with no stored key,
 is not bound to whichever radio the gateway now lists at its number, so it does not follow a
 replacement radio that later renumbers.
 

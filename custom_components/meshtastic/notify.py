@@ -121,9 +121,7 @@ async def async_setup_entry(  # noqa: C901, PLR0915
 
     config_entry.async_on_unload(_flush_notify_node_keys)
 
-    await _add_node_entities(
-        hass, config_entry, platform, entity_registry, async_add_entities, record_notify_node_keys, notify_node_keys
-    )
+    await _add_node_entities(hass, config_entry, platform, entity_registry, async_add_entities, record_notify_node_keys)
     await _add_channel_entities(hass, config_entry, platform, entity_registry, async_add_entities)
 
     should_create_node = _create_node_entity_filter_factory(config_entry)
@@ -236,25 +234,6 @@ async def async_setup_entry(  # noqa: C901, PLR0915
                     return
 
         if not should_create_node(node_id) and node_id not in moved_targets:
-            return
-
-        # a move refused for an occupied destination device must not create the
-        # canonical entity here either: that row would block the retry at setup
-        # once the device obstruction clears, stranding the old automation
-        if (
-            key
-            and canonical_node_num(key) == node_id
-            and not entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{node_id}")
-            and dr.async_get(hass).async_get_device_by_identifier((DOMAIN, str(node_id)), config_entry.entry_id)
-            is not None
-            and any(
-                stored_key == key
-                and old_num != node_id
-                and entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{old_num}")
-                and not _notify_owned_by_other(hass, config_entry, entity_registry, old_num)
-                for old_num, stored_key in notify_node_keys.items()
-            )
-        ):
             return
 
         # a stale pre-renumber DB entry must not recreate the old entity once the canonical
@@ -373,7 +352,6 @@ async def _add_node_entities(  # noqa: PLR0913
     entity_registry: EntityRegistry,
     async_add_entities: AddEntitiesCallback,
     record_notify_node_keys: Callable[[Mapping[int, str]], None],
-    notify_node_keys: Mapping[int, str],
 ) -> None:
     """Add selected node notification entities using node numbers for missing names."""
     should_create_node = _create_node_entity_filter_factory(config_entry)
@@ -389,47 +367,25 @@ async def _add_node_entities(  # noqa: PLR0913
         )
 
     def _keep_old_target(num: int) -> bool:
-        # an old entity still registered next to its canonical twin means the rewrite
-        # never adopted it (the canonical id was taken, or the destination device
-        # refused the move): suppressing the old number would leave its automation
-        # with no live target, on every reload. Another gateway's entity is left to
-        # that gateway unless both numbers are registered, as before
+        # both numbers registered means the rewrite never adopted the old entity (the
+        # canonical id was already taken): suppressing the old number would leave its
+        # automation with no live target, on every reload. The same goes for a selected
+        # node whose move was refused: the selection stays on the old number and the
+        # canonical number is not eligible, so the old target is the live one
         canonical = canonical_node_num(node_public_key(nodes.get(num)))
         return (
             _notify_registered(num)
             and canonical is not None
-            and (
-                _notify_registered(canonical)
-                or (should_create_node(num) and not should_create_node(canonical))
-                or not _notify_owned_by_other(hass, config_entry, entity_registry, num)
-            )
+            and (_notify_registered(canonical) or (should_create_node(num) and not should_create_node(canonical)))
         )
 
     stale_nums = {num for num in stale_renumbered_nums(nodes) if not _keep_old_target(num)}
     kept_old_nums = stale_renumbered_nums(nodes) - stale_nums
-    # where the old entity is kept because its move was refused and no canonical
-    # entity exists yet, creating one here would turn the temporary refusal into a
-    # permanent notify collision: the retry after the obstruction clears would find
-    # the canonical id taken by the row setup itself made. In all-nodes mode the
-    # canonical number gets its entity from the moved old row on that retry instead
-    notify_mode = config_entry.options.get(CONF_OPTION_NOTIFY_PLATFORM, {}).get(
-        CONF_OPTION_NOTIFY_PLATFORM_NODES, CONF_OPTION_NOTIFY_PLATFORM_NODES_DEFAULT
-    )
-    blocked_canonical_nums = {
-        canonical
-        for num in kept_old_nums
-        if notify_mode == ConfigOptionNotifyPlatformNodes.ALL
-        and (canonical := canonical_node_num(node_public_key(nodes.get(num)))) is not None
-        and not _notify_registered(canonical)
-        and not _notify_owned_by_other(hass, config_entry, entity_registry, num)
-        and notify_node_keys.get(num) in (None, node_public_key(nodes.get(num)))
-    }
     record_notify_node_keys(
         {
             node_id: key
             for node_id, node_info in nodes.items()
             if node_id not in stale_nums
-            and node_id not in blocked_canonical_nums
             and should_create_node(node_id)
             and not _notify_owned_by_other(hass, config_entry, entity_registry, node_id)
             # an existing entity with no recorded key may predate kept keys, and the
@@ -442,7 +398,7 @@ async def _add_node_entities(  # noqa: PLR0913
     entities = [
         MeshtasticNodeNotify(node_id=node_id, entity_name=node_info.get("user", {}).get("longName") or str(node_id))
         for node_id, node_info in nodes.items()
-        if node_id not in stale_nums and node_id not in blocked_canonical_nums and should_create_node(node_id)
+        if node_id not in stale_nums and should_create_node(node_id)
     ]
     new_entities = []
     renamed = {}
