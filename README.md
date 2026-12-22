@@ -448,6 +448,9 @@ firmware's own online window), its tracker reports unknown instead of continuing
 report its last known position as current; it is unavailable only while the gateway
 itself is unreachable. After a restart or reload, a tracker whose gateway holds no
 recent timestamp for the node stays unknown until the node is next heard from.
+When a tracker goes unknown it also leaves its zone, so "left home" automations
+fire. Routers only send position every 12 hours by default, so theirs will often
+read unknown.
 
 ### Node numbers on firmware 2.8
 
