@@ -42,7 +42,7 @@ from .const import (
     ConfigOptionNotifyPlatformNodes,
 )
 from .renumber import (
-    async_load_notify_node_state,
+    async_load_notify_node_keys,
     async_save_notify_node_keys,
     canonical_node_num,
     delay_save_notify_node_keys,
@@ -96,27 +96,25 @@ async def async_setup_entry(  # noqa: C901, PLR0915
     # mesh records one, so the writes batch behind a delayed save instead of rewriting the whole
     # store per node; unloading flushes what is still pending, and Home Assistant's final write
     # covers a stop inside the delay
-    notify_node_keys, notify_moved = await async_load_notify_node_state(hass, config_entry.entry_id)
+    notify_node_keys = await async_load_notify_node_keys(hass, config_entry.entry_id)
     notify_node_key_store_instance = notify_node_key_store(hass, config_entry.entry_id)
     notify_node_keys_dirty = False
 
     @callback
     def record_notify_node_keys(new_keys: Mapping[int, str]) -> None:
         nonlocal notify_node_keys_dirty
-        # a different key at a known number is a different radio, not this entity's peer:
-        # recording it would carry the existing automation to the replacement on renumber
-        changed = {num: key for num, key in new_keys.items() if num not in notify_node_keys}
+        changed = {num: key for num, key in new_keys.items() if notify_node_keys.get(num) != key}
         if changed:
             notify_node_keys.update(changed)
             notify_node_keys_dirty = True
-            delay_save_notify_node_keys(notify_node_key_store_instance, notify_node_keys, notify_moved)
+            delay_save_notify_node_keys(notify_node_key_store_instance, notify_node_keys)
 
     async def _flush_notify_node_keys() -> None:
         nonlocal notify_node_keys_dirty
         if notify_node_keys_dirty:
             notify_node_keys_dirty = False
             await async_save_notify_node_keys(
-                hass, config_entry.entry_id, notify_node_keys, store=notify_node_key_store_instance, moved=notify_moved
+                hass, config_entry.entry_id, notify_node_keys, store=notify_node_key_store_instance
             )
 
     config_entry.async_on_unload(_flush_notify_node_keys)
@@ -126,19 +124,8 @@ async def async_setup_entry(  # noqa: C901, PLR0915
 
     should_create_node = _create_node_entity_filter_factory(config_entry)
     # targets a live move brought here stay eligible for updates even when only the
-    # old number is selected; sources a live move already emptied never authorize
-    # another move, as any entity there now is a different radio's
+    # old number is selected
     moved_targets: set[int] = set()
-    # a retained live-move mapping, and a key held at both a number and its canonical
-    # twin by a store from before mappings were kept apart, both mean the original
-    # entity already left the old number: nothing there may be moved by that key again
-    moved_sources: set[int] = set(notify_moved) | {
-        num
-        for num, key in notify_node_keys.items()
-        if (canonical := canonical_node_num(key)) is not None
-        and canonical != num
-        and notify_node_keys.get(canonical) == key
-    }
 
     @callback
     def _add_or_update_node_entity(node_id: int, long_name: str) -> None:
@@ -164,15 +151,11 @@ async def async_setup_entry(  # noqa: C901, PLR0915
             return False
         entity_registry.async_update_entity(entity_id, new_unique_id=f"meshtastic_node_{node_id}")
         moved_targets.add(node_id)
-        moved_sources.add(old_num)
-        # only the notify entity moves live: the selection stays put, and the
-        # old-to-new mapping is kept apart from the identity keys, so the next setup
-        # still migrates the device, the other entities and the selection together
-        # instead of recreating them under new ids, while a successor radio that
-        # later gets its own entity at the old number records its own key there
-        if key := notify_node_keys.pop(old_num, None):
-            notify_moved[old_num] = (key, node_id)
-            notify_node_keys.pop(node_id, None)
+        # only the notify entity moves live: the selection stays put, and the key is
+        # kept at the old number as well as the new one, so the next setup still
+        # migrates the device, the other entities and the selection together instead
+        # of recreating them under new ids; setup then drops the old entry
+        if key := notify_node_keys.get(old_num):
             record_notify_node_keys({node_id: key})
         live_entity = platform.domain_entities.get(entity_id)
         if isinstance(live_entity, MeshtasticNodeNotify):
@@ -212,7 +195,7 @@ async def async_setup_entry(  # noqa: C901, PLR0915
             and not entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{node_id}")
         ):
             for old_num, stored_key in list(notify_node_keys.items()):
-                if stored_key != key or old_num == node_id or old_num in moved_sources:
+                if stored_key != key or old_num == node_id:
                     continue
                 if not (should_create_node(node_id) or should_create_node(old_num)):
                     continue
@@ -242,16 +225,8 @@ async def async_setup_entry(  # noqa: C901, PLR0915
         if (
             canonical is not None
             and canonical != node_id
-            # an old entity still registered next to the canonical one was never adopted by
-            # the rewrite (its destination was occupied): suppressing it would strand the
-            # automation on an entity nothing instantiates
-            and not entity_registry.async_get_entity_id(
-                platform.domain, platform.platform_name, f"meshtastic_node_{node_id}"
-            )
-            and (
-                entity_registry.async_get_entity_id(
-                    platform.domain, platform.platform_name, f"meshtastic_node_{canonical}"
-                )
+            and entity_registry.async_get_entity_id(
+                platform.domain, platform.platform_name, f"meshtastic_node_{canonical}"
             )
             # only on matching-key evidence: a missing recorded key proves nothing, as the
             # entity at the canonical number may be another gateway's, for a different radio
@@ -259,16 +234,7 @@ async def async_setup_entry(  # noqa: C901, PLR0915
         ):
             return
 
-        if (
-            key
-            and notify_node_keys.get(node_id) != key
-            and not _notify_owned_by_other(hass, config_entry, entity_registry, node_id)
-            # an entity that already exists with no recorded key may predate kept
-            # keys; the radio now announcing at its number may be a replacement, and
-            # recording its key would carry the automation to the replacement. A
-            # number with no entity yet gets one created for this very radio below
-            and not entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{node_id}")
-        ):
+        if key and not _notify_owned_by_other(hass, config_entry, entity_registry, node_id):
             record_notify_node_keys({node_id: key})
 
         _add_or_update_node_entity(node_id, long_name)
@@ -360,27 +326,9 @@ async def _add_node_entities(  # noqa: PLR0913
     # a stale pre-renumber DB entry next to its canonical twin gets no entity of its own:
     # the renumber follow already moved the old entity onto the canonical number, and
     # nothing answers at the old number
-    def _notify_registered(num: int) -> bool:
-        return (
-            entity_registry.async_get_entity_id(platform.domain, platform.platform_name, f"meshtastic_node_{num}")
-            is not None
-        )
-
-    def _keep_old_target(num: int) -> bool:
-        # both numbers registered means the rewrite never adopted the old entity (the
-        # canonical id was already taken): suppressing the old number would leave its
-        # automation with no live target, on every reload. The same goes for a selected
-        # node whose move was refused: the selection stays on the old number and the
-        # canonical number is not eligible, so the old target is the live one
-        canonical = canonical_node_num(node_public_key(nodes.get(num)))
-        return (
-            _notify_registered(num)
-            and canonical is not None
-            and (_notify_registered(canonical) or (should_create_node(num) and not should_create_node(canonical)))
-        )
-
-    stale_nums = {num for num in stale_renumbered_nums(nodes) if not _keep_old_target(num)}
-    kept_old_nums = stale_renumbered_nums(nodes) - stale_nums
+    stale_nums = stale_renumbered_nums(nodes)
+    # record the key for every notify node at setup, including entities that already
+    # existed before keys were kept, so a later live renumber moves them in place
     record_notify_node_keys(
         {
             node_id: key
@@ -388,10 +336,6 @@ async def _add_node_entities(  # noqa: PLR0913
             if node_id not in stale_nums
             and should_create_node(node_id)
             and not _notify_owned_by_other(hass, config_entry, entity_registry, node_id)
-            # an existing entity with no recorded key may predate kept keys, and the
-            # radio now at its number may be a replacement: only a number with no
-            # entity yet, or a kept old target whose twin proves the key, is recorded
-            and (not _notify_registered(node_id) or node_id in kept_old_nums)
             and (key := node_public_key(node_info))
         }
     )

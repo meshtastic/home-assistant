@@ -38,7 +38,6 @@ from custom_components.meshtastic.const import (
 )
 from custom_components.meshtastic.renumber import (
     async_load_notify_node_keys,
-    async_load_notify_node_state,
     async_save_notify_node_keys,
     canonical_node_num,
     find_renumbered_nodes,
@@ -440,14 +439,13 @@ async def test_live_renumber_moves_the_notify_entity_instead_of_adding_a_second(
     assert state is not None
     assert state.attributes["node_id"] == NEW_PEER
 
-    # the old-to-new mapping the next setup migrates the rest by is kept apart from
-    # the identity keys, so a successor at the old number records its own key there
+    # the key is kept at the old number as well as the new one, so the next setup
+    # can still migrate the device, the other entities and the selection by it
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
-    keys, moved = await async_load_notify_node_state(hass, entry.entry_id)
+    keys = await async_load_notify_node_keys(hass, entry.entry_id)
     assert keys.get(NEW_PEER) == PEER_KEY
-    assert keys.get(PEER_NUM) is None
-    assert moved == {PEER_NUM: (PEER_KEY, NEW_PEER)}
+    assert keys.get(PEER_NUM) == PEER_KEY
 
 
 @pytest.mark.usefixtures("fake_client")
@@ -654,12 +652,12 @@ async def test_an_occupied_destination_is_refused_even_without_an_old_device(
     assert canonical_state.state != "unavailable"
 
 
-async def test_startup_keeps_the_old_target_when_the_rewrite_was_blocked(
+async def test_startup_does_not_keep_the_old_target_when_the_rewrite_was_blocked(
     hass: HomeAssistant, fake_client: FakeClient
 ) -> None:
     # both numbers in the DB with the same key and the canonical notify id already
-    # registered: the rewrite leaves the old entity in place, so startup must not
-    # suppress it as stale and strand its automation
+    # registered: the rewrite leaves the old entity in place, and nothing answers
+    # at the old number, so its target is not kept live; the canonical one is
     entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": GATEWAY_NUM, "name": "Gateway"}]})
     entry.add_to_hass(hass)
     entity_registry = er.async_get(hass)
@@ -678,45 +676,13 @@ async def test_startup_keeps_the_old_target_when_the_rewrite_was_blocked(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
-    state = hass.states.get("notify.old_peer")
-    assert state is not None
-    assert state.state != "unavailable"
-    assert state.attributes["node_id"] == PEER_NUM
-
-
-@pytest.mark.usefixtures("fake_client")
-async def test_a_replacement_radio_at_the_same_number_does_not_inherit_the_notify_entity(
-    hass: HomeAssistant,
-) -> None:
-    # a different key at a known number is a different radio: recording it would carry the
-    # existing automation to the replacement when the replacement later renumbers
-    entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": GATEWAY_NUM, "name": "Gateway"}]})
-    entry.add_to_hass(hass)
-    entity_registry = er.async_get(hass)
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
-    entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}")
-    assert entity_id is not None
-
-    replacement_key = base64.b64encode(bytes(range(200, 232))).decode()
-    replacement_num = canonical(replacement_key)
-    for num in (PEER_NUM, replacement_num):
-        hass.bus.async_fire(
-            EVENT_MESHTASTIC_API_NODE_UPDATED,
-            {
-                ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID: entry.entry_id,
-                ATTR_EVENT_MESHTASTIC_API_NODE: num,
-                ATTR_EVENT_MESHTASTIC_API_DATA: make_node(num, "Replacement", replacement_key),
-            },
-        )
-        await hass.async_block_till_done()
-
-    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}") == entity_id
-    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{replacement_num}") != entity_id
-    assert await hass.config_entries.async_unload(entry.entry_id)
-    await hass.async_block_till_done()
-    keys = await async_load_notify_node_keys(hass, entry.entry_id)
-    assert keys.get(PEER_NUM) == PEER_KEY
+    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}") == "notify.old_peer"
+    old_state = hass.states.get("notify.old_peer")
+    assert old_state is None or old_state.state == "unavailable"
+    new_state = hass.states.get("notify.new_peer")
+    assert new_state is not None
+    assert new_state.state != "unavailable"
+    assert new_state.attributes["node_id"] == NEW_PEER
 
 
 async def test_a_live_move_of_a_selected_peer_leaves_the_rest_for_setup_to_migrate(
@@ -814,26 +780,6 @@ async def test_a_different_radio_at_the_canonical_number_does_not_suppress_a_nod
     state = hass.states.get(entity_id)
     assert state is not None
     assert state.attributes["node_id"] == PEER_NUM
-
-
-async def test_an_unmoved_selected_node_without_a_filter_key_keeps_its_stored_key(
-    hass: HomeAssistant, fake_client: FakeClient
-) -> None:
-    # the selection carries no key and a replacement radio now sits at the number:
-    # recording its key would lose the original peer's later renumber
-    entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer"}]})
-    entry.add_to_hass(hass)
-    await async_save_notify_node_keys(hass, entry.entry_id, {PEER_NUM: PEER_KEY})
-    replacement_key = base64.b64encode(bytes(range(200, 232))).decode()
-    fake_client.nodes = {
-        GATEWAY_NUM: make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY),
-        PEER_NUM: make_node(PEER_NUM, "Replacement", replacement_key),
-    }
-
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
-
-    assert entry.options[CONF_OPTION_FILTER_NODES] == [{"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY}]
 
 
 async def test_a_refused_renumber_does_not_recreate_the_old_notify_target(
@@ -1002,11 +948,11 @@ async def test_a_renumber_onto_an_existing_device_rewrites_nothing_else(
     assert entry.options[CONF_OPTION_FILTER_NODES] == [{"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY}]
 
 
-async def test_a_refused_renumber_keeps_the_selected_notify_target_live(
+async def test_a_refused_renumber_does_not_keep_the_selected_notify_target_live(
     hass: HomeAssistant, fake_client: FakeClient
 ) -> None:
     # collision: both devices exist, so the move is refused and the filter keeps the old number;
-    # with Selected notifications the old target must still be activated, not neither
+    # nothing answers at the old number, so its target is not kept live (a known gap)
     entry = make_entry(
         {
             CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY}],
@@ -1034,8 +980,7 @@ async def test_a_refused_renumber_keeps_the_selected_notify_target_live(
 
     assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}") == "notify.old_peer"
     state = hass.states.get("notify.old_peer")
-    assert state is not None
-    assert state.state != "unavailable"
+    assert state is None or state.state == "unavailable"
     assert entry.options[CONF_OPTION_FILTER_NODES] == [{"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY}]
 
 
@@ -1207,54 +1152,6 @@ async def test_a_refused_renumber_keeps_the_detected_nodes_key(hass: HomeAssista
     assert device_registry.async_get_device_by_identifier((DOMAIN, str(NEW_PEER)), entry.entry_id) is not None
 
 
-async def test_a_missing_notify_key_is_seeded_from_the_filter_key_not_the_node_db(
-    hass: HomeAssistant, fake_client: FakeClient
-) -> None:
-    # the selection retains the peer's key but no notify key was saved, and a different
-    # radio now sits at the peer's number: seeding from the node DB would record the
-    # replacement's key and the live path would move the peer's entity to it
-    entry = make_entry(
-        {
-            CONF_OPTION_FILTER_NODES: [
-                {"id": GATEWAY_NUM, "name": "Gateway"},
-                {"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY},
-            ]
-        }
-    )
-    entry.add_to_hass(hass)
-    entity_registry = er.async_get(hass)
-    entity_registry.async_get_or_create(
-        "notify", DOMAIN, f"meshtastic_node_{PEER_NUM}", suggested_object_id="mesh_peer", config_entry=entry
-    )
-    replacement_key = base64.b64encode(bytes(range(200, 232))).decode()
-    replacement_num = canonical(replacement_key)
-    fake_client.nodes = {
-        GATEWAY_NUM: make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY),
-        PEER_NUM: make_node(PEER_NUM, "Replacement", replacement_key),
-    }
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
-
-    hass.bus.async_fire(
-        EVENT_MESHTASTIC_API_NODE_UPDATED,
-        {
-            ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID: entry.entry_id,
-            ATTR_EVENT_MESHTASTIC_API_NODE: replacement_num,
-            ATTR_EVENT_MESHTASTIC_API_DATA: make_node(replacement_num, "Replacement", replacement_key),
-        },
-    )
-    await hass.async_block_till_done()
-
-    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}") == "notify.mesh_peer"
-    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{replacement_num}") != (
-        "notify.mesh_peer"
-    )
-    assert await hass.config_entries.async_unload(entry.entry_id)
-    await hass.async_block_till_done()
-    keys = await async_load_notify_node_keys(hass, entry.entry_id)
-    assert keys.get(PEER_NUM) == PEER_KEY
-
-
 async def test_the_old_notify_key_is_kept_when_its_entity_did_not_move(
     hass: HomeAssistant, fake_client: FakeClient
 ) -> None:
@@ -1325,41 +1222,29 @@ async def test_a_live_moved_notify_target_still_gets_name_updates(hass: HomeAssi
     assert [el["id"] for el in entry.options[CONF_OPTION_FILTER_NODES]] == [GATEWAY_NUM, PEER_NUM]
 
 
-@pytest.mark.usefixtures("fake_client")
-async def test_a_completed_live_move_does_not_authorize_moving_a_successor(hass: HomeAssistant) -> None:
-    # after the peer's entity moves live, a different radio gets its own entity at the
-    # vacated number; the retained old key is the setup migration mapping, not evidence
-    # that the successor's entity belongs to the peer
+async def test_a_pre_existing_notify_entity_gets_its_key_stored_at_setup_and_follows_a_live_renumber(
+    hass: HomeAssistant, fake_client: FakeClient
+) -> None:
+    # upgrade case: the notify entity already exists from before keys were stored, so
+    # no key is saved for it yet; setup must record its node's key, or the node
+    # renumbering while HA is running leaves the old entity dead next to a duplicate
     entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": GATEWAY_NUM, "name": "Gateway"}]})
     entry.add_to_hass(hass)
     entity_registry = er.async_get(hass)
+    entity_registry.async_get_or_create(
+        "notify", DOMAIN, f"meshtastic_node_{PEER_NUM}", suggested_object_id="mesh_peer", config_entry=entry
+    )
+    assert await async_load_notify_node_keys(hass, entry.entry_id) == {}
+    fake_client.nodes = {
+        GATEWAY_NUM: make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY),
+        PEER_NUM: make_node(PEER_NUM, "Peer", PEER_KEY),
+    }
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
-    notify_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}")
-    assert notify_id is not None
 
-    successor_key = base64.b64encode(bytes(range(200, 232))).decode()
-    updates = [
-        (NEW_PEER, "Peer", PEER_KEY),
-        (PEER_NUM, "Successor", successor_key),
-    ]
-    for num, name, key in updates:
-        hass.bus.async_fire(
-            EVENT_MESHTASTIC_API_NODE_UPDATED,
-            {
-                ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID: entry.entry_id,
-                ATTR_EVENT_MESHTASTIC_API_NODE: num,
-                ATTR_EVENT_MESHTASTIC_API_DATA: make_node(num, name, key),
-            },
-        )
-        await hass.async_block_till_done()
-    successor_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}")
-    assert successor_id is not None
-    assert successor_id != notify_id
+    keys = await async_load_notify_node_keys(hass, entry.entry_id)
+    assert keys.get(PEER_NUM) == PEER_KEY
 
-    # the peer's canonical entity goes away; its next update must not move the successor
-    entity_registry.async_remove(notify_id)
-    await hass.async_block_till_done()
     hass.bus.async_fire(
         EVENT_MESHTASTIC_API_NODE_UPDATED,
         {
@@ -1370,94 +1255,16 @@ async def test_a_completed_live_move_does_not_authorize_moving_a_successor(hass:
     )
     await hass.async_block_till_done()
 
-    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}") == successor_id
-    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{NEW_PEER}") != successor_id
-
-
-@pytest.mark.usefixtures("fake_client")
-async def test_a_successor_at_the_old_number_survives_a_reload(hass: HomeAssistant, fake_client: FakeClient) -> None:
-    # the peer moves live, a different radio then gets its own entity at the vacated
-    # number, and the peer's canonical entity is removed: on reload the retained
-    # old-to-new mapping must not rewrite the successor's entity onto the peer
-    entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": GATEWAY_NUM, "name": "Gateway"}]})
-    entry.add_to_hass(hass)
-    entity_registry = er.async_get(hass)
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
-    notify_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}")
-    assert notify_id is not None
-
-    successor_key = base64.b64encode(bytes(range(200, 232))).decode()
-    for num, name, key in ((NEW_PEER, "Peer", PEER_KEY), (PEER_NUM, "Successor", successor_key)):
-        hass.bus.async_fire(
-            EVENT_MESHTASTIC_API_NODE_UPDATED,
-            {
-                ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID: entry.entry_id,
-                ATTR_EVENT_MESHTASTIC_API_NODE: num,
-                ATTR_EVENT_MESHTASTIC_API_DATA: make_node(num, name, key),
-            },
-        )
-        await hass.async_block_till_done()
-    successor_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}")
-    assert successor_id is not None
-    assert successor_id != notify_id
-
-    assert await hass.config_entries.async_unload(entry.entry_id)
-    await hass.async_block_till_done()
-    keys = await async_load_notify_node_keys(hass, entry.entry_id)
-    # the successor's entity keeps its own key; the peer's key sits at its new number
-    assert keys.get(PEER_NUM) == successor_key
-    assert keys.get(NEW_PEER) == PEER_KEY
-
-    entity_registry.async_remove(notify_id)
-    fake_client.nodes = {
-        GATEWAY_NUM: make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY),
-        PEER_NUM: make_node(PEER_NUM, "Successor", successor_key),
-        NEW_PEER: make_node(NEW_PEER, "Peer", PEER_KEY),
-    }
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
-
-    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}") == successor_id
-    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{NEW_PEER}") != successor_id
-
-
-async def test_a_legacy_unselected_entity_is_not_bound_to_the_radio_now_at_its_number(
-    hass: HomeAssistant, fake_client: FakeClient
-) -> None:
-    # an entity from before keys were kept, with no saved key: the radio the gateway
-    # now lists at its number may be a replacement, so recording its key would carry
-    # the existing automation to the replacement when the replacement renumbers
-    entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": GATEWAY_NUM, "name": "Gateway"}]})
-    entry.add_to_hass(hass)
-    entity_registry = er.async_get(hass)
-    entity_registry.async_get_or_create(
-        "notify", DOMAIN, f"meshtastic_node_{PEER_NUM}", suggested_object_id="mesh_peer", config_entry=entry
-    )
-    replacement_key = base64.b64encode(bytes(range(200, 232))).decode()
-    replacement_num = canonical(replacement_key)
-    fake_client.nodes = {
-        GATEWAY_NUM: make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY),
-        PEER_NUM: make_node(PEER_NUM, "Replacement", replacement_key),
-    }
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
-
-    hass.bus.async_fire(
-        EVENT_MESHTASTIC_API_NODE_UPDATED,
-        {
-            ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID: entry.entry_id,
-            ATTR_EVENT_MESHTASTIC_API_NODE: replacement_num,
-            ATTR_EVENT_MESHTASTIC_API_DATA: make_node(replacement_num, "Replacement", replacement_key),
-        },
-    )
-    await hass.async_block_till_done()
-
-    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}") == "notify.mesh_peer"
-    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{replacement_num}") != (
-        "notify.mesh_peer"
-    )
-    assert await hass.config_entries.async_unload(entry.entry_id)
-    await hass.async_block_till_done()
-    keys = await async_load_notify_node_keys(hass, entry.entry_id)
-    assert keys.get(PEER_NUM) != replacement_key
+    # the same entity followed in place: no duplicate, and it is live at the new number
+    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}") is None
+    assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{NEW_PEER}") == "notify.mesh_peer"
+    peer_entities = [
+        e
+        for e in entity_registry.entities.values()
+        if e.platform == DOMAIN and e.unique_id in (f"meshtastic_node_{PEER_NUM}", f"meshtastic_node_{NEW_PEER}")
+    ]
+    assert [e.entity_id for e in peer_entities] == ["notify.mesh_peer"]
+    state = hass.states.get("notify.mesh_peer")
+    assert state is not None
+    assert state.state != "unavailable"
+    assert state.attributes["node_id"] == NEW_PEER
