@@ -664,7 +664,14 @@ class MeshtasticChatPanel extends HTMLElement {
 
   async _loadGateways() {
     try {
-      this._gateways = await this._hass.callWS({ type: "meshtastic/chat/gateways" });
+      const gateways = await this._hass.callWS({ type: "meshtastic/chat/gateways" });
+      for (const gateway of gateways) {
+        if (gateway.targets_loaded !== false) continue;
+        // the radio was still starting: keep the channels and nodes that were loaded before
+        const loaded = this._gateways.find((g) => g.entry_id === gateway.entry_id);
+        if (loaded) Object.assign(gateway, { channels: loaded.channels, nodes: loaded.nodes });
+      }
+      this._gateways = gateways;
       this._loadError = null;
     } catch (err) {
       this._loadError = errorText(err);

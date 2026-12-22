@@ -1164,16 +1164,16 @@ async def websocket_chat_gateways(
         user = gateway.get("user", {})
         try:
             targets = await chat.async_targets()
-            available = True
+            targets_loaded = True
         except Exception:
             _LOGGER.debug("Failed to load chat targets", exc_info=True)
             targets = {"channels": [], "nodes": []}
-            available = False
+            targets_loaded = False
         result.append(
             {
                 "entry_id": entry_id,
                 "title": chat.entry.title,
-                "available": available,
+                "targets_loaded": targets_loaded,
                 "gateway": {
                     "num": chat.gateway_id,
                     "user_id": user.get("id"),
@@ -1190,10 +1190,11 @@ async def websocket_chat_gateways(
                 **targets,
             }
         )
-    # The targets come from a cache that outlives the link, so loading them proves nothing. Read the link last:
-    # one gateway can take a while to load, and the answer must not undo a newer update of another one.
+    # Whether the targets loaded says nothing about the link: they come from a cache that outlives it, and loading
+    # them can fail while the radio starts. Read the link last: loading can take a while, and the answer must not
+    # undo a newer update.
     for item, chat in zip(result, chats.values(), strict=True):
-        item["available"] = item["available"] and chat.gateway_available
+        item["available"] = chat.gateway_available
     connection.send_result(msg["id"], result)
 
 
