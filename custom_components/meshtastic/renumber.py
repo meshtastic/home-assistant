@@ -105,16 +105,42 @@ def notify_node_key_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str,
     return Store(hass, NOTIFY_NODE_KEYS_STORAGE_VERSION, f"{DOMAIN}.notify_node_keys.{entry_id}", private=True)
 
 
-def _notify_node_keys_data(keys: Mapping[int, str]) -> dict[str, Any]:
-    return {"nodes": [{"id": num, "public_key": keys[num]} for num in sorted(keys)]}
+# a live move leaves the old number behind for setup to migrate the device, the other
+# entities and the selection by; that mapping is kept apart from the identity keys,
+# because any notify entity later created at the old number is a different radio's
+type NotifyMoved = dict[int, tuple[str, int]]
 
 
-async def async_load_notify_node_keys(hass: HomeAssistant, entry_id: str) -> dict[int, str]:
+def _notify_node_keys_data(
+    keys: Mapping[int, str], moved: Mapping[int, tuple[str, int]] | None = None
+) -> dict[str, Any]:
+    data: dict[str, Any] = {"nodes": [{"id": num, "public_key": keys[num]} for num in sorted(keys)]}
+    if moved:
+        data["moved"] = [{"id": num, "public_key": moved[num][0], "to": moved[num][1]} for num in sorted(moved)]
+    return data
+
+
+async def async_load_notify_node_state(hass: HomeAssistant, entry_id: str) -> tuple[dict[int, str], NotifyMoved]:
+    """Return the identity keys by number, and the live-move mappings setup still has to migrate."""
     data = await notify_node_key_store(hass, entry_id).async_load() or {}
     keys: dict[int, str] = {}
     for node in data.get("nodes", []):
         if isinstance(node, dict) and isinstance(node.get("id"), int) and isinstance(node.get("public_key"), str):
             keys[node["id"]] = node["public_key"]
+    moved: NotifyMoved = {}
+    for node in data.get("moved", []):
+        if (
+            isinstance(node, dict)
+            and isinstance(node.get("id"), int)
+            and isinstance(node.get("public_key"), str)
+            and isinstance(node.get("to"), int)
+        ):
+            moved[node["id"]] = (node["public_key"], node["to"])
+    return keys, moved
+
+
+async def async_load_notify_node_keys(hass: HomeAssistant, entry_id: str) -> dict[int, str]:
+    keys, _ = await async_load_notify_node_state(hass, entry_id)
     return keys
 
 
@@ -123,13 +149,16 @@ async def async_save_notify_node_keys(
     entry_id: str,
     keys: Mapping[int, str],
     store: Store[dict[str, Any]] | None = None,
+    moved: Mapping[int, tuple[str, int]] | None = None,
 ) -> None:
-    await (store or notify_node_key_store(hass, entry_id)).async_save(_notify_node_keys_data(keys))
+    await (store or notify_node_key_store(hass, entry_id)).async_save(_notify_node_keys_data(keys, moved))
 
 
-def delay_save_notify_node_keys(store: Store[dict[str, Any]], keys: Mapping[int, str]) -> None:
+def delay_save_notify_node_keys(
+    store: Store[dict[str, Any]], keys: Mapping[int, str], moved: Mapping[int, tuple[str, int]] | None = None
+) -> None:
     """Schedule a batched write of the keys; the callback reads them when the write happens."""
-    store.async_delay_save(lambda: _notify_node_keys_data(keys), NOTIFY_NODE_KEYS_SAVE_DELAY)
+    store.async_delay_save(lambda: _notify_node_keys_data(keys, moved), NOTIFY_NODE_KEYS_SAVE_DELAY)
 
 
 async def async_remove_notify_node_keys(hass: HomeAssistant, entry_id: str) -> None:

@@ -83,7 +83,7 @@ from .helpers import fetch_meshtastic_hardware_names
 from .logbook import async_setup_message_logger
 from .meshtastic_tcp import async_setup_tcp_proxy, async_unload_tcp_proxy
 from .renumber import (
-    async_load_notify_node_keys,
+    async_load_notify_node_state,
     async_remove_notify_node_keys,
     async_save_notify_node_keys,
     canonical_node_num,
@@ -241,6 +241,7 @@ def _rewrite_renumbered_unique_ids(  # noqa: PLR0913
     followed: Mapping[int, int],
     gateway_refused: Mapping[int, int],
     owned_notify_nums: set[int],
+    moved_notify_sources: set[int] | None = None,
 ) -> set[int]:
     """Rewrite renumbered unique ids; return the old numbers whose notify entity actually moved."""
     moved_notify_nums: set[int] = set()
@@ -260,6 +261,11 @@ def _rewrite_renumbered_unique_ids(  # noqa: PLR0913
         notify_num = notify_node_num(unique_id)
         if notify_num is not None and unique_id in node_unique_ids and notify_num not in owned_notify_nums:
             # another gateway's notify entity is never moved by this entry
+            continue
+        if notify_num is not None and unique_id in node_unique_ids and notify_num in (moved_notify_sources or set()):
+            # a live move already took this number's notify entity to the new number;
+            # any entity here now is a successor radio's, and only the device, the
+            # other entities and the selection migrate by the retained mapping
             continue
         if unique_id in node_unique_ids:
             new_unique_id = node_unique_ids[unique_id]
@@ -323,9 +329,28 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
     # followed too: by the key kept for them, or, for entities from before keys were kept, by the
     # old node DB entry the radio may still hold. Only this entry's own notify entities start
     # a follow here; another gateway's entity is never moved by this entry
-    stored_notify_keys = await async_load_notify_node_keys(hass, entry.entry_id)
+    stored_notify_keys, stored_moved = await async_load_notify_node_state(hass, entry.entry_id)
     notify_by_num, owned_notify_nums = _notify_entities_by_num(hass, entry)
+    # stores written before live-move mappings were kept apart hold the moved peer's
+    # key at both numbers; where the database now holds a different radio at the old
+    # number, that old entry is the mapping, not the identity of the entity there
+    for num, key in list(stored_notify_keys.items()):
+        canonical = canonical_node_num(key)
+        db_key = node_public_key(nodes.get(num))
+        if (
+            canonical is not None
+            and canonical != num
+            and stored_notify_keys.get(canonical) == key
+            and db_key is not None
+            and db_key != key
+            and num not in stored_moved
+        ):
+            stored_moved[num] = (key, canonical)
+            del stored_notify_keys[num]
     known_keys: dict[int, str | None] = {el["id"]: el.get("public_key") for el in filter_nodes}
+    for num, (key, _new_num) in stored_moved.items():
+        if known_keys.get(num) is None:
+            known_keys[num] = key
     for num, key in stored_notify_keys.items():
         # a node selected without a stored filter key still has its saved notify key; a saved
         # key for another gateway's notify entity is not this entry's evidence, though
@@ -385,8 +410,23 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
         else {}
     )
     moved_notify_nums = _rewrite_renumbered_unique_ids(
-        hass, entry, entries, entity_registry, followed, gateway_refused, owned_notify_nums
+        hass, entry, entries, entity_registry, followed, gateway_refused, owned_notify_nums, set(stored_moved)
     )
+    # a live-move mapping is spent once setup migrates by it; it is kept while the
+    # move is refused, or while a selection or device at the old number still waits
+    # for the peer to reappear at its new number. With nothing left to migrate it
+    # goes, so a successor at the old number inherits nothing
+    retained_moved = {
+        num: mapping
+        for num, mapping in stored_moved.items()
+        if num not in followed
+        and (
+            num in renumbered
+            or num in selected_nums
+            or device_registry.async_get_device_by_identifier((DOMAIN, str(num)), entry.entry_id) is not None
+        )
+    }
+    refused = {old: new for old, new in renumbered.items() if old not in followed and old != old_gateway_num}
 
     # keep each selected node's key so a later renumber is followed even after the radio forgets the old entry
     new_filter_nodes = []
@@ -435,6 +475,9 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
         {cast("int", el["id"]) for el in new_filter_nodes},
         {cast("int", el["id"]): el["public_key"] for el in new_filter_nodes if el.get("public_key")},
         moved_notify_nums,
+        retained_moved,
+        stored_moved,
+        refused,
     )
     return keep_device_nums
 
@@ -457,6 +500,9 @@ async def _async_keep_notify_node_keys(  # noqa: PLR0912, PLR0913
     selected_nums: set[int],
     selected_keys: Mapping[int, str],
     moved_notify_nums: set[int],
+    retained_moved: Mapping[int, tuple[str, int]],
+    stored_moved: Mapping[int, tuple[str, int]],
+    refused: Mapping[int, int],
 ) -> None:
     """Keep the public key of every node with a notify entity, so its renumber can be followed."""
     notify_by_num, notify_entity_nums = _notify_entities_by_num(hass, entry)
@@ -467,7 +513,15 @@ async def _async_keep_notify_node_keys(  # noqa: PLR0912, PLR0913
 
     keys: dict[int, str] = {}
     for num, key in stored_keys.items():
+        if num in stored_moved and stored_moved[num][0] == key:
+            # the live-move mapping carries this key now; an identity entry at the
+            # old number would authorize moving a successor's entity there
+            continue
         mapped = followed.get(num, num)
+        if num in stored_moved:
+            # this identity is a successor radio's at the vacated number; the
+            # mapping migrating the device and selection must not carry it along
+            mapped = num
         # an unmoved number keeps its recorded key: a different key there is a
         # different radio, and recording it would link it to the existing entity.
         # The same goes for a notify entity the rewrite could not move because its
@@ -477,14 +531,31 @@ async def _async_keep_notify_node_keys(  # noqa: PLR0912, PLR0913
         keys[mapped] = (
             key if mapped == num else node_public_key(nodes.get(mapped)) or node_public_key(nodes.get(num)) or key
         )
-    # a missing key is seeded from the retained filter key before the node DB: the
-    # DB may hold a replacement radio at the selected number, and recording its key
-    # would let the live path move the selected peer's entity to the replacement.
-    # A saved key, already in keys above, always wins
+    # a missing key is seeded from the retained filter key, never from the node DB
+    # for an entity that already exists: that entity may predate kept keys, and the
+    # radio the DB now lists at its number may be a replacement whose later renumber
+    # would then carry the existing automation to it. The DB key is only recorded
+    # for a number with no entity yet, whose entity the platform setup that follows
+    # creates for that very radio. A saved key, already in keys above, always wins
     for num in notify_entity_nums:
-        if num not in keys and (entity_key := selected_keys.get(num) or node_public_key(nodes.get(num))):
+        if num not in keys and (entity_key := selected_keys.get(num)):
             keys[num] = entity_key
     stale_nums = stale_renumbered_nums(nodes)
+    # a refused move keeps its key at the old number, where its entity stays, and
+    # setup must not seed the canonical number either: a key recorded there for an
+    # entity setup itself would create turns a temporary device collision into a
+    # permanent notify collision that blocks the retry
+    refused_targets = {
+        new
+        for old, new in refused.items()
+        if old in notify_entity_nums and new not in notify_by_num and notify_mode == ConfigOptionNotifyPlatformNodes.ALL
+    }
+    for old, new in refused.items():
+        if old in notify_entity_nums and new not in notify_by_num:
+            if old not in keys and (refused_key := node_public_key(nodes.get(new)) or node_public_key(nodes.get(old))):
+                keys[old] = refused_key
+            if new in refused_targets and keys.get(new) == keys.get(old):
+                del keys[new]
     if notify_mode == ConfigOptionNotifyPlatformNodes.ALL:
         # every node in the DB gets a notify entity from the platform setup that follows,
         # except a stale pre-renumber entry the DB still holds next to its canonical twin
@@ -492,12 +563,16 @@ async def _async_keep_notify_node_keys(  # noqa: PLR0912, PLR0913
             if (
                 num not in keys
                 and num not in stale_nums
-                and (node_key := selected_keys.get(num) or node_public_key(node))
+                and num not in refused_targets
+                and (node_key := selected_keys.get(num) or (None if num in notify_by_num else node_public_key(node)))
             ):
                 keys[num] = node_key
     elif notify_mode == ConfigOptionNotifyPlatformNodes.SELECTED:
         for num in selected_nums:
-            if num not in keys and (selected_key := selected_keys.get(num) or node_public_key(nodes.get(num))):
+            if num not in keys and (
+                selected_key := selected_keys.get(num)
+                or (None if num in notify_by_num else node_public_key(nodes.get(num)))
+            ):
                 keys[num] = selected_key
 
     # a key is only worth keeping while its notify entity exists, or the platform will recreate
@@ -511,8 +586,8 @@ async def _async_keep_notify_node_keys(  # noqa: PLR0912, PLR0913
         keep = notify_entity_nums
     keys = {num: key for num, key in keys.items() if num in keep}
 
-    if keys != dict(stored_keys):
-        await async_save_notify_node_keys(hass, entry.entry_id, keys)
+    if keys != dict(stored_keys) or dict(retained_moved) != dict(stored_moved):
+        await async_save_notify_node_keys(hass, entry.entry_id, keys, moved=retained_moved)
 
 
 def _is_gateway_renumber(
