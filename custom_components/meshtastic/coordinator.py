@@ -53,16 +53,19 @@ def meshtastic_api_event_callback(f):  # noqa: ANN001, ANN201
             if config_entry_id != self.config_entry.entry_id:
                 return None
 
-            if not self.data:
+            if self.data is None:
                 if not self._logged_preinit_event_drop:
                     self._logger.debug("Received event before coordinator initialization; dropping pre-init events")
                     self._logged_preinit_event_drop = True
                 return None
 
             node_id = event_data.get(ATTR_EVENT_MESHTASTIC_API_NODE, None)
-            if node_id is None or node_id not in self.data:
+            if node_id is None or (node_id not in self.data and node_id not in self._selected_node_nums()):
                 # Expected for every mesh node excluded by the node filter, which is
                 # most of them on a busy mesh. Logging it drowns out everything else.
+                # A selected node missing from the data is different: a reboot can
+                # rebuild the node DB without it, and its next announcement is how
+                # it rejoins instead of staying dropped until the hourly poll.
                 return None
 
             data = event_data.get(ATTR_EVENT_MESHTASTIC_API_DATA, None)
@@ -177,11 +180,17 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             return
         self.async_set_updated_data(data)
 
+    def _selected_node_nums(self) -> list[int]:
+        if self.config_entry is None:
+            return []
+        return [el["id"] for el in self.config_entry.options.get(CONF_OPTION_FILTER_NODES, [])]
+
     @meshtastic_api_event_callback
     async def _api_node_updated(self, node_id: int, node_data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
-        if self.data[node_id] != node_data:
+        if self.data.get(node_id) != node_data:
             data = deepcopy(self.data)
-            data[node_id].update(node_data)
+            # a selected node rejoining after a reboot starts from its announcement
+            data.setdefault(node_id, {}).update(node_data)
             self.async_set_updated_data(data)
 
     @meshtastic_api_event_callback
@@ -210,13 +219,13 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             return
 
         new_metrics = data
-        existing_metrics = self.data[node_id].get(metric_type, None)
+        existing_metrics = self.data.get(node_id, {}).get(metric_type, None)
         if existing_metrics == new_metrics:
             self._logger.debug("Received telemetry identical to existing metrics, ignoring event")
             return
 
         updated = deepcopy(self.data)
-        updated[node_id][metric_type] = new_metrics
+        updated.setdefault(node_id, {})[metric_type] = new_metrics
         self.async_set_updated_data(updated)
 
     @meshtastic_api_event_callback
@@ -227,13 +236,13 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         **kwargs,  # noqa: ANN003, ARG002
     ) -> None:
         new_position = data
-        existing_position = self.data[node_id].get("position", {})
+        existing_position = self.data.get(node_id, {}).get("position", {})
         if existing_position == new_position:
             self._logger.debug("Received position identical to existing position, ignoring event")
             return
 
         updated = deepcopy(self.data)
-        updated[node_id]["position"] = new_position
+        updated.setdefault(node_id, {})["position"] = new_position
         self.async_set_updated_data(updated)
 
     async def _node_updated(self, event: Event) -> None:
@@ -273,8 +282,7 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         try:
             node_infos = await self.config_entry.runtime_data.client.async_get_all_nodes()
 
-            filter_nodes = self.config_entry.options.get(CONF_OPTION_FILTER_NODES, [])
-            filter_node_nums = [el["id"] for el in filter_nodes]
+            filter_node_nums = self._selected_node_nums()
             data = {
                 node_num: deepcopy(node_info)
                 for node_num, node_info in node_infos.items()

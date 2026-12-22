@@ -11,7 +11,7 @@ from custom_components.meshtastic.aiomeshtastic import MeshInterface
 from custom_components.meshtastic.aiomeshtastic import interface as interface_module
 from custom_components.meshtastic.aiomeshtastic.connection import ClientApiConnection
 from custom_components.meshtastic.aiomeshtastic.interface import ConnectionState
-from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2
+from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2
 
 
 class FakeRadio(ClientApiConnection):
@@ -27,6 +27,8 @@ class FakeRadio(ClientApiConnection):
         self.stall_next_disconnect = False
         self.disconnect_started = asyncio.Event()
         self.reconnected = asyncio.Event()
+        # packets streamed before the completion response of each config request, in order
+        self.config_stream_packets: list[list[mesh_pb2.FromRadio]] = []
         self._connected = False
         self._from_radio: asyncio.Queue[mesh_pb2.FromRadio] = asyncio.Queue()
 
@@ -56,10 +58,19 @@ class FakeRadio(ClientApiConnection):
 
     async def _send_packet(self, packet: bytes) -> bool:
         to_radio = mesh_pb2.ToRadio.FromString(packet)
-        if to_radio.HasField("want_config_id") and self.ignore_config_requests:
-            self.ignore_config_requests -= 1
-        elif to_radio.HasField("want_config_id"):
-            self._from_radio.put_nowait(mesh_pb2.FromRadio(config_complete_id=to_radio.want_config_id))
+        if to_radio.HasField("want_config_id"):
+            self.config_requests += 1
+            if self.ignore_config_requests:
+                self.ignore_config_requests -= 1
+                return True
+            if self.config_stream_packets:
+                for stream_packet in self.config_stream_packets.pop(0):
+                    self._from_radio.put_nowait(stream_packet)
+            if self.incomplete_config_requests:
+                # the exchange stops before its completion response
+                self.incomplete_config_requests -= 1
+            else:
+                self._from_radio.put_nowait(mesh_pb2.FromRadio(config_complete_id=to_radio.want_config_id))
         return True
 
     async def request_config(
@@ -67,15 +78,73 @@ class FakeRadio(ClientApiConnection):
         minimal: bool = False,  # noqa: FBT001, FBT002
         on_packet: Callable[[mesh_pb2.FromRadio], Awaitable[None]] | None = None,
     ) -> bool:
-        self.config_requests += 1
         if self.incomplete_config_requests:
-            # the stream ended cleanly before a matching config_complete_id arrived
+            # the stream ended cleanly before a matching config_complete_id arrived;
+            # the startup path sends want_config itself, so it is counted there
+            self.config_requests += 1
             self.incomplete_config_requests -= 1
             return False
         return await super().request_config(minimal=minimal, on_packet=on_packet)
 
     def receive(self, packet: mesh_pb2.FromRadio) -> None:
         self._from_radio.put_nowait(packet)
+
+
+def node_packet(num: int, long_name: str, public_key: bytes | None = None) -> mesh_pb2.FromRadio:
+    packet = mesh_pb2.FromRadio()
+    packet.node_info.num = num
+    packet.node_info.user.id = f"!{num:08x}"
+    packet.node_info.user.long_name = long_name
+    if public_key is not None:
+        packet.node_info.user.public_key = public_key
+    return packet
+
+
+def timestamp_packet(from_id: int, rx_time: int) -> mesh_pb2.FromRadio:
+    packet = mesh_pb2.FromRadio()
+    mesh_packet = packet.packet
+    mesh_packet.__setattr__("from", from_id)
+    mesh_packet.rx_time = rx_time
+    mesh_packet.rx_snr = 1.5
+    mesh_packet.decoded.portnum = portnums_pb2.PortNum.TEXT_MESSAGE_APP
+    mesh_packet.decoded.payload = b"hi"
+    return packet
+
+
+def collect_node_updates(interface: MeshInterface) -> list[tuple[int, dict]]:
+    events: list[tuple[int, dict]] = []
+
+    async def listener(node: object, info: dict) -> None:
+        events.append((node.id, info))  # type: ignore[attr-defined]
+
+    interface.add_packet_app_listener(portnums_pb2.PortNum.NODEINFO_APP, listener, as_dict=True)
+    return events
+
+
+async def settle() -> None:
+    for _ in range(10):
+        await asyncio.sleep(0)
+
+
+def scripted_reconnect(
+    radio: FakeRadio,
+    attempts: list[tuple[list[mesh_pb2.FromRadio], bool, Callable[[], None] | None]],
+) -> None:
+    """Answer each reconnect config request by feeding packets to its callback, as the stream would."""
+
+    async def request_config(
+        minimal: bool = False,  # noqa: FBT001, FBT002, ARG001
+        on_packet: Callable[[mesh_pb2.FromRadio], Awaitable[None]] | None = None,
+    ) -> bool:
+        packets, completed, check = attempts.pop(0)
+        for packet in packets:
+            if on_packet is not None:
+                await on_packet(packet)
+        if check is not None:
+            check()
+        return completed
+
+    radio.request_config = request_config  # type: ignore[method-assign]
 
 
 async def test_reconnects_after_radio_reboot() -> None:
@@ -266,20 +335,30 @@ async def test_a_restart_survives_the_old_transport_failing_to_disconnect() -> N
 async def test_an_incomplete_config_exchange_does_not_signal_readiness() -> None:
     radio = FakeRadio()
     radio.incomplete_config_requests = 1
+    radio.config_stream_packets = [[node_packet(0x2222, "Partial")]]
     interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
-    await radio.connect()
+    await interface.start()
     try:
-        await interface._start_config()
+        for _ in range(500):
+            if 0x2222 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
 
-        # the rebuilt node database is partial, so nothing may treat it as ready to publish
+        # the packet loop applied the partial rebuild, but the exchange never
+        # completed, so nothing may treat it as ready to publish
+        assert 0x2222 in interface._node_database
         assert not interface._connected_node_ready.is_set()
+        assert radio.config_requests == 1
 
-        await interface._start_config()
+        # the stream ending fails the pending exchange; the reconnect that
+        # follows completes its own exchange before readiness is signalled
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
 
         assert interface._connected_node_ready.is_set()
         assert radio.config_requests == 2
     finally:
-        await radio.disconnect()
+        await interface.stop()
 
 
 async def test_an_incomplete_config_exchange_after_a_reboot_is_retried_not_published(
@@ -333,23 +412,25 @@ async def test_reconnect_retries_an_incomplete_config_exchange_before_reporting_
     assert states == [ConnectionState.RECONNECTING, ConnectionState.CONNECTED]
 
 
-async def test_config_packet_rebuilds_the_node_database() -> None:
+async def test_reconnect_exchange_rebuilds_the_node_database(monkeypatch: pytest.MonkeyPatch) -> None:
     """
-    A config exchange consumed in the callback must apply its node records.
+    A completed reconnect exchange must commit its node records.
 
     The packet loop is not listening during reconnect recovery, so without this
     CONNECTED can publish over a node database the exchange never rebuilt.
     """
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
     radio = FakeRadio()
-    interface = MeshInterface(radio)
-    packet = mesh_pb2.FromRadio()
-    packet.node_info.num = 0x12345678
-    packet.node_info.user.id = "!12345678"
-    packet.node_info.user.long_name = "Peer"
+    radio.config_stream_packets = [[node_packet(0x12345678, "Peer")]]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    interface._is_running.set()
+    events = collect_node_updates(interface)
 
-    await interface._process_config_packet(packet)
+    await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+    await settle()
 
     assert interface._node_database[0x12345678]["user"]["longName"] == "Peer"
+    assert [node_id for node_id, _ in events] == [0x12345678]
 
 
 async def test_a_reboot_during_stop_does_not_start_a_replacement_restart() -> None:
@@ -381,4 +462,174 @@ async def test_a_reboot_during_stop_does_not_start_a_replacement_restart() -> No
         assert radio.connects == 1
     finally:
         interface._cancel_task = type(interface)._cancel_task.__get__(interface)  # type: ignore[method-assign]
+        await interface.stop()
+
+
+async def test_a_failed_reconnect_attempt_discards_its_node_and_gateway_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    interface._is_running.set()
+    interface._connected_node_ready.set()
+    interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=0x1111)
+    interface._node_database = {
+        0x1111: {"num": 0x1111, "user": {"id": "!00001111", "longName": "Gateway"}},
+        0x2222: {"num": 0x2222, "user": {"id": "!00002222", "longName": "Known"}},
+    }
+    events = collect_node_updates(interface)
+
+    def mid_attempt() -> None:
+        # nothing from the unfinished exchange may be visible or notified yet:
+        # the cache keeps serving the last confirmed snapshot
+        assert 0x3333 not in interface._node_database
+        assert interface._node_database[0x2222]["user"]["longName"] == "Known"
+        assert interface._connected_node_info is not None
+        assert interface._connected_node_info.my_node_num == 0x1111
+        assert interface._connected_node_ready.is_set()
+        assert events == []
+
+    scripted_reconnect(
+        radio,
+        [
+            (
+                [
+                    mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x9999)),
+                    node_packet(0x3333, "Peer A"),
+                    node_packet(0x2222, "Renamed mid-attempt"),
+                    timestamp_packet(0x2222, 123456),
+                ],
+                False,
+                mid_attempt,
+            ),
+            # the successful retry carries only Peer B and the gateway; Peer A
+            # from the failed attempt must not carry over into it
+            (
+                [
+                    mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+                    node_packet(0x4444, "Peer B"),
+                ],
+                True,
+                None,
+            ),
+        ],
+    )
+
+    await asyncio.wait_for(interface._reconnect_while_running(), timeout=5)
+    await settle()
+
+    assert 0x3333 not in interface._node_database
+    assert interface._node_database[0x4444]["user"]["longName"] == "Peer B"
+    # valid node data from before the failed attempt is preserved as it was
+    assert interface._node_database[0x2222] == {"num": 0x2222, "user": {"id": "!00002222", "longName": "Known"}}
+    assert interface._connected_node_info is not None
+    assert interface._connected_node_info.my_node_num == 0x1111
+    assert [node_id for node_id, _ in events] == [0x4444]
+    assert interface.connection_state == ConnectionState.CONNECTED
+
+
+async def test_reconnect_notifies_only_new_and_changed_nodes_once_after_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    interface._is_running.set()
+    interface._connected_node_ready.set()
+    gateway_key = bytes(range(32))
+    interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=0x1111)
+    interface._node_database = {
+        0x1111: {"num": 0x1111, "user": {"id": "!00001111", "longName": "Gateway"}},
+        0x2222: {"num": 0x2222, "user": {"id": "!00002222", "longName": "Unchanged"}},
+        0x3333: {"num": 0x3333, "user": {"id": "!00003333", "longName": "Old name"}},
+        0x4444: {"num": 0x4444, "user": {"id": "!00004444", "longName": "Timestamped"}},
+    }
+    events = collect_node_updates(interface)
+
+    def mid_attempt() -> None:
+        assert events == []
+        assert 0x5555 not in interface._node_database
+        assert interface._node_database[0x3333]["user"]["longName"] == "Old name"
+
+    scripted_reconnect(
+        radio,
+        [
+            (
+                [
+                    # the gateway renumbered while the link was down: its key now sits at the new number
+                    mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x9999)),
+                    node_packet(0x9999, "Gateway", gateway_key),
+                    node_packet(0x2222, "Unchanged"),
+                    node_packet(0x3333, "Middle name"),
+                    node_packet(0x5555, "New node"),
+                    node_packet(0x3333, "New name"),
+                    timestamp_packet(0x4444, 123456),
+                    timestamp_packet(0x6666, 123456),
+                ],
+                True,
+                mid_attempt,
+            )
+        ],
+    )
+
+    await asyncio.wait_for(interface._reconnect_while_running(), timeout=5)
+    await settle()
+
+    # new, changed and renumbered-gateway nodes notify exactly once, with the final
+    # record; the unchanged node and the unknown timestamp sender do not notify
+    assert [node_id for node_id, _ in events] == [0x9999, 0x3333, 0x5555, 0x4444]
+    assert dict(events)[0x3333]["user"]["longName"] == "New name"
+    assert interface._node_database[0x4444]["lastHeard"] == 123456
+    assert 0x6666 not in interface._node_database
+    connected = interface.connected_node()
+    assert connected is not None
+    assert connected["num"] == 0x9999
+
+
+async def test_startup_readiness_waits_for_the_packet_loop_and_never_regresses() -> None:
+    radio = FakeRadio()
+    radio.config_stream_packets = [
+        [node_packet(0x2222, "Older"), node_packet(0x2222, "Newer"), timestamp_packet(0x2222, 123456)]
+    ]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    events = collect_node_updates(interface)
+    gate = asyncio.Event()
+    loop_entered = asyncio.Event()
+    process_node_info = interface._process_node_info
+    gated = False
+
+    async def delayed_packet_loop(packet: mesh_pb2.FromRadio) -> None:
+        nonlocal gated
+        if not gated:
+            gated = True
+            loop_entered.set()
+            await gate.wait()
+        await process_node_info(packet)
+
+    interface._process_node_info = delayed_packet_loop  # type: ignore[method-assign]
+    await interface.start()
+    try:
+        await asyncio.wait_for(loop_entered.wait(), timeout=5)
+        # a listener joining while the loop is behind still sees the records it has not applied
+        late_events = collect_node_updates(interface)
+        await asyncio.sleep(0.1)
+
+        # the exchange has completed in the callback, but the packet loop has applied
+        # nothing yet, so readiness must not publish over the empty rebuild
+        assert not interface._connected_node_ready.is_set()
+        assert 0x2222 not in interface._node_database
+
+        gate.set()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        assert interface._node_database[0x2222]["user"]["longName"] == "Newer"
+        assert interface._node_database[0x2222]["lastHeard"] == 123456
+        # one notification per packet, in stream order: no duplicate timestamp
+        # notification from the config callback, no older record after the newer one
+        assert [info["user"]["longName"] for _, info in events] == ["Older", "Newer", "Newer"]
+        assert [info["user"]["longName"] for _, info in late_events] == ["Older", "Newer", "Newer"]
+    finally:
+        gate.set()
         await interface.stop()

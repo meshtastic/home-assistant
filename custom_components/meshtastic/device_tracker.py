@@ -100,9 +100,7 @@ class MeshtasticDeviceTracker(MeshtasticNodeEntity, TrackerEntity):
         self._async_update_attrs()
 
     def _async_update_attrs(self) -> None:
-        self._attr_available = (
-            self.node_id in self.coordinator.data and "position" in self.coordinator.data[self.node_id]
-        )
+        self._attr_available = self._can_update_attrs() and "position" in self.coordinator.data[self.node_id]
         if not self._attr_available:
             return
 
