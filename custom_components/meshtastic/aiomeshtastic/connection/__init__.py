@@ -8,7 +8,7 @@ import contextlib
 import logging
 import random
 from abc import abstractmethod
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import Any, Self
@@ -134,7 +134,7 @@ class ClientApiConnection:
     ) -> None:
         await self.disconnect()
 
-    async def listen(self, on_start: Coroutine | None = None) -> AsyncIterable[mesh_pb2.FromRadio]:
+    async def listen(self, on_start: Coroutine | None = None) -> AsyncGenerator[mesh_pb2.FromRadio, None]:
         if not self.is_connected:
             if on_start is not None:
                 on_start.close()

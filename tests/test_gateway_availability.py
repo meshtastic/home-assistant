@@ -8,7 +8,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from datetime import timedelta
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, call, patch
 
@@ -405,3 +405,22 @@ async def test_selected_node_missing_from_coordinator_rejoins_on_telemetry(
     await hass.async_block_till_done()
 
     assert coordinator.data[NODE]["deviceMetrics"] == {"batteryLevel": 87}
+
+
+async def test_selected_node_numbers_follow_replaced_options(
+    coordinator: tuple[MeshtasticDataUpdateCoordinator, FakeClient],
+) -> None:
+    """Memoised selected numbers must not go stale when options are replaced."""
+    coordinator, _client = coordinator
+    assert set(coordinator._selected_node_nums()) == {NODE}
+    assert set(coordinator._selected_node_nums()) == {NODE}
+
+    # async_update_entry replaces the options mapping wholesale; the mock entry
+    # is not registered with hass, so replace it the same way directly
+    object.__setattr__(
+        coordinator.config_entry,
+        "options",
+        MappingProxyType({CONF_OPTION_FILTER_NODES: [{"id": 5678}, {"name": "no id"}]}),
+    )
+
+    assert set(coordinator._selected_node_nums()) == {5678}

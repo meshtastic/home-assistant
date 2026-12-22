@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection, Mapping
 from copy import deepcopy
 from datetime import timedelta
 from functools import wraps
@@ -27,7 +28,6 @@ from .api import (
 from .const import CONF_OPTION_FILTER_NODES, DOMAIN, LOGGER
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
     from datetime import datetime
 
     from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, _DataT
@@ -111,6 +111,12 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         self._link_generation = 0
         self._cancel_link_grace: CALLBACK_TYPE | None = None
         self._logged_preinit_event_drop = False
+        # selected node numbers, memoised on the options object they came from:
+        # every event for an unselected node asks, and on a busy mesh that is
+        # most events, so rebuilding the list each time is wasted work. Options
+        # are replaced wholesale when they change, and holding the object here
+        # keeps the identity check honest.
+        self._selected_node_nums_cache: tuple[Mapping[str, Any], frozenset[int]] | None = None
         self._remove_event_listeners = []
         self._remove_event_listeners.append(
             hass.bus.async_listen(EVENT_MESHTASTIC_API_NODE_UPDATED, self._api_node_updated)
@@ -180,10 +186,22 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             return
         self.async_set_updated_data(data)
 
-    def _selected_node_nums(self) -> list[int]:
+    def _selected_node_nums(self) -> Collection[int]:
         if self.config_entry is None:
-            return []
-        return [el["id"] for el in self.config_entry.options.get(CONF_OPTION_FILTER_NODES, [])]
+            return ()
+        options = self.config_entry.options
+        cache = self._selected_node_nums_cache
+        if cache is None or cache[0] is not options:
+            cache = (
+                options,
+                frozenset(
+                    el["id"]
+                    for el in options.get(CONF_OPTION_FILTER_NODES, [])
+                    if isinstance(el, Mapping) and isinstance(el.get("id"), int)
+                ),
+            )
+            self._selected_node_nums_cache = cache
+        return cache[1]
 
     @meshtastic_api_event_callback
     async def _api_node_updated(self, node_id: int, node_data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
