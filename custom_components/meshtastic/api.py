@@ -286,8 +286,9 @@ class MeshtasticApiClient:
         For a caller that only reads a few fields on every update: unlike ``async_get_all_nodes``
         there is no deepcopy of the whole DB and no position transform. The outer mapping snapshots
         which nodes exist and each node is a read-only proxy over the live DB entry, so consume the
-        view immediately and do not mutate nested values. The DB only changes in async interface
-        code on the event loop, so a synchronous scan cannot see it change half-way through.
+        view immediately and do not mutate nested values. Call this from the event loop: the DB
+        only changes in async interface code there, so a synchronous scan cannot see it change
+        half-way through.
         """
         return MappingProxyType(
             {node_id: MappingProxyType(node_info) for node_id, node_info in self._interface.nodes().items()}
