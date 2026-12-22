@@ -94,6 +94,29 @@ def test_online_attributes_capped_at_most_recent_50() -> None:
     assert [node["num"] for node in attrs["online_nodes"]] == list(range(1, 51))
 
 
+def test_online_attributes_duplicate_names_carry_their_node_id() -> None:
+    """Same long name twice must still tell apart, the way notify entities do; unique names stay plain."""
+    now = dt.datetime(2026, 12, 17, 12, 0, tzinfo=dt.UTC)
+    nodes = {
+        1: make_node(1, "Base", lastHeard=int((now - dt.timedelta(minutes=1)).timestamp())),
+        2: make_node(2, "Base", lastHeard=int((now - dt.timedelta(minutes=2)).timestamp())),
+        3: make_node(3, "Unique", lastHeard=int((now - dt.timedelta(minutes=3)).timestamp())),
+        # a name that itself reads like a suffixed duplicate must not collide with one either
+        4: make_node(4, "Base (!00000001)", lastHeard=int((now - dt.timedelta(minutes=4)).timestamp())),
+    }
+
+    attrs = _online_node_attributes(nodes, now)
+
+    assert attrs["online_node_names"] == [
+        "Base (!00000001)",
+        "Base (!00000002)",
+        "Unique",
+        "Base (!00000001) (!00000004)",
+    ]
+    # the structured list keeps the plain names; only the names list disambiguates
+    assert [node["long_name"] for node in attrs["online_nodes"]] == ["Base", "Base", "Unique", "Base (!00000001)"]
+
+
 def test_nodes_view_is_read_only_and_listing_does_not_mutate_the_db() -> None:
     """The sensor scans a read-only view: no deepcopy, no position transform, no writes back."""
     now = dt.datetime(2026, 12, 17, 12, 0, tzinfo=dt.UTC)

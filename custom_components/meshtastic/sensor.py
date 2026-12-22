@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime as dt
 import typing
+from collections import Counter
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -79,9 +80,28 @@ ONLINE_NODE_LIST_MAX = 50
 ONLINE_NODE_CLOCK_SKEW = dt.timedelta(minutes=5)
 
 
+def _online_node_names(online: list[dict[str, Any]]) -> list[str]:
+    """
+    Name each listed node, telling duplicates apart with their node id.
+
+    Long names are not unique on a mesh, so nodes that share one carry their id,
+    the same convention as the notify entities; a unique name stays plain.
+    """
+    names = [node["long_name"] or node["short_name"] or node["node_id"] for node in online]
+    with_id = [f"{name} ({node['node_id']})" for name, node in zip(names, online, strict=True)]
+    # repeated because a name can itself read like another node's name with its id
+    while True:
+        counts = Counter(names)
+        alike = [index for index, name in enumerate(names) if counts[name] > 1 and name != with_id[index]]
+        if not alike:
+            return names
+        for index in alike:
+            names[index] = with_id[index]
+
+
 def _online_node_attributes(nodes: Mapping[int, Mapping[str, Any]], now: dt.datetime) -> dict[str, Any]:
     """List the nodes heard within the online window, most recently heard first."""
-    online = []
+    online: list[tuple[dt.datetime, dict[str, Any]]] = []
     for node_id, node_info in nodes.items():
         last_heard = node_info.get("lastHeard")
         if not isinstance(last_heard, int | float) or not last_heard:
@@ -89,21 +109,27 @@ def _online_node_attributes(nodes: Mapping[int, Mapping[str, Any]], now: dt.date
         heard_at = dt.datetime.fromtimestamp(last_heard, tz=dt.UTC)
         if now - heard_at >= ONLINE_NODE_WINDOW or heard_at - now > ONLINE_NODE_CLOCK_SKEW:
             continue
-        user = node_info.get("user", {})
+        user = node_info.get("user") or {}
         online.append(
-            {
-                "node_id": f"!{node_id:08x}",
-                "num": node_id,
-                "short_name": user.get("shortName"),
-                "long_name": user.get("longName"),
-                "last_heard": heard_at.isoformat(),
-            }
+            (
+                heard_at,
+                {
+                    "node_id": f"!{node_id:08x}",
+                    "num": node_id,
+                    "short_name": user.get("shortName"),
+                    "long_name": user.get("longName"),
+                    "last_heard": heard_at.isoformat(),
+                },
+            )
         )
-    online.sort(key=lambda node: node["last_heard"], reverse=True)
-    online = online[:ONLINE_NODE_LIST_MAX]
+    # node number breaks last-heard ties, so the order (and who makes the cap) does not
+    # depend on the gateway DB's iteration order
+    online.sort(key=lambda item: item[1]["num"])
+    online.sort(key=lambda item: item[0], reverse=True)
+    listed = [node for _heard_at, node in online[:ONLINE_NODE_LIST_MAX]]
     return {
-        "online_nodes": online,
-        "online_node_names": [node["long_name"] or node["short_name"] or node["node_id"] for node in online],
+        "online_nodes": listed,
+        "online_node_names": _online_node_names(listed),
     }
 
 
