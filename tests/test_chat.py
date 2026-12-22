@@ -1154,6 +1154,26 @@ async def test_connection_marks_the_packet_as_a_reply() -> None:
     assert sent[-1].decoded.reply_id == 0
 
 
+@pytest.mark.parametrize(("configured", "sent_with"), [(5, 5), (0, 0), (9, 7)])
+async def test_message_without_acknowledgement_uses_the_hop_limit_of_the_radio(configured: int, sent_with: int) -> None:
+    """Firmware fills in a missing limit only when an acknowledgement is requested; else no node would relay it."""
+    sent: list[mesh_pb2.MeshPacket] = []
+
+    class Connection(ClientApiConnection):
+        async def send_packet(self, to_radio: mesh_pb2.ToRadio) -> bool:
+            sent.append(to_radio.packet)
+            return True
+
+    connection = Connection.__new__(Connection)
+    connection._current_packet_id = None
+    interface = MeshInterface(connection=connection)
+    interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY)
+    interface._connected_node_local_config.lora.hop_limit = configured
+
+    await interface.send_text_message("hi")
+    assert (sent[-1].want_ack, sent[-1].hop_limit) == (False, sent_with)
+
+
 async def test_reply_is_sent_with_the_packet_id_and_kept_with_the_quote(
     hass: HomeAssistant, chat_setup: ChatSetup
 ) -> None:
