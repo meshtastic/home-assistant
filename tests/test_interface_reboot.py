@@ -95,24 +95,6 @@ async def test_reconnects_after_radio_reboot() -> None:
         await interface.stop()
 
 
-async def test_a_restart_survives_the_old_transport_failing_to_disconnect() -> None:
-    # a serial port that vanished with the reboot can refuse the disconnect; the restart must go on
-    radio = FakeRadio()
-    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
-    await interface.start()
-    try:
-        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
-        radio.fail_next_disconnect = True
-        radio.receive(mesh_pb2.FromRadio(rebooted=True))
-
-        await asyncio.wait_for(radio.reconnected.wait(), timeout=5)
-        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
-        assert interface.is_running
-        assert interface.connection_state == ConnectionState.CONNECTED
-    finally:
-        await interface.stop()
-
-
 async def test_a_packet_stream_subscriber_keeps_receiving_after_a_reboot() -> None:
     radio = FakeRadio()
     interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
@@ -263,35 +245,21 @@ async def test_stop_releases_the_transport_when_it_cancels_a_restart_mid_teardow
         await interface.stop()
 
 
-async def test_a_reboot_during_stop_does_not_start_a_replacement_restart() -> None:
+async def test_a_restart_survives_the_old_transport_failing_to_disconnect() -> None:
+    # a serial port that vanished with the reboot can refuse the disconnect; the restart must go on
     radio = FakeRadio()
     interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
     await interface.start()
     try:
         await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
-        radio.stall_next_disconnect = True
+        radio.fail_next_disconnect = True
         radio.receive(mesh_pb2.FromRadio(rebooted=True))
-        await asyncio.wait_for(radio.disconnect_started.wait(), timeout=5)
-        restart = interface._reboot_restart
-        cancel = interface._cancel_task
 
-        async def cancel_with_a_reboot_arriving(task: asyncio.Task) -> None:
-            await cancel(task)
-            if task is restart:
-                # a rebooted packet processed while stop() waits for the old restart to end
-                await interface._process_connected_node_packets(mesh_pb2.FromRadio(rebooted=True))
-                await asyncio.sleep(0.05)
-
-        interface._cancel_task = cancel_with_a_reboot_arriving  # type: ignore[method-assign]
-
-        await interface.stop()
-        await asyncio.sleep(0.1)
-
-        assert not interface.is_running
-        assert not radio.is_connected
-        assert radio.connects == 1
+        await asyncio.wait_for(radio.reconnected.wait(), timeout=5)
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        assert interface.is_running
+        assert interface.connection_state == ConnectionState.CONNECTED
     finally:
-        interface._cancel_task = type(interface)._cancel_task.__get__(interface)  # type: ignore[method-assign]
         await interface.stop()
 
 
@@ -382,3 +350,35 @@ async def test_config_packet_rebuilds_the_node_database() -> None:
     await interface._process_config_packet(packet)
 
     assert interface._node_database[0x12345678]["user"]["longName"] == "Peer"
+
+
+async def test_a_reboot_during_stop_does_not_start_a_replacement_restart() -> None:
+    radio = FakeRadio()
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    await interface.start()
+    try:
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        radio.stall_next_disconnect = True
+        radio.receive(mesh_pb2.FromRadio(rebooted=True))
+        await asyncio.wait_for(radio.disconnect_started.wait(), timeout=5)
+        restart = interface._reboot_restart
+        cancel = interface._cancel_task
+
+        async def cancel_with_a_reboot_arriving(task: asyncio.Task) -> None:
+            await cancel(task)
+            if task is restart:
+                # a rebooted packet processed while stop() waits for the old restart to end
+                await interface._process_connected_node_packets(mesh_pb2.FromRadio(rebooted=True))
+                await asyncio.sleep(0.05)
+
+        interface._cancel_task = cancel_with_a_reboot_arriving  # type: ignore[method-assign]
+
+        await interface.stop()
+        await asyncio.sleep(0.1)
+
+        assert not interface.is_running
+        assert not radio.is_connected
+        assert radio.connects == 1
+    finally:
+        interface._cancel_task = type(interface)._cancel_task.__get__(interface)  # type: ignore[method-assign]
+        await interface.stop()
