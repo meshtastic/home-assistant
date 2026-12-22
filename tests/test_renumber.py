@@ -359,9 +359,22 @@ async def test_a_refused_gateway_renumber_still_moves_the_entry_to_the_new_numbe
         serial_number="!occupied",
         via_device_id=peer_device.id,
     )
-    entity_registry.async_get_or_create(
-        "meshtastic", DOMAIN, f"{entry.entry_id}_gateway_{GATEWAY_NUM}", config_entry=entry
-    )
+    for entity_id, domain, unique_id in (
+        ("meshtastic.old_gateway", "meshtastic", f"{entry.entry_id}_gateway_{GATEWAY_NUM}"),
+        ("meshtastic.old_channel", "meshtastic", f"{entry.entry_id}_channel_{GATEWAY_NUM}_0"),
+        ("meshtastic.old_messages", "meshtastic", f"{entry.entry_id}_messages_{GATEWAY_NUM}_dm"),
+        # the destination device's own node entity: kept, not deleted by gateway cleanup
+        ("sensor.occupied_snr", "sensor", f"{entry.entry_id}_sensor_{NEW_GATEWAY}_node_snr"),
+        # the old gateway number's node entity: not merged, stays on the old number
+        ("sensor.old_gateway_snr", "sensor", f"{entry.entry_id}_sensor_{GATEWAY_NUM}_node_snr"),
+    ):
+        entity_registry.async_get_or_create(
+            domain,
+            DOMAIN,
+            unique_id,
+            suggested_object_id=entity_id.split(".")[1],
+            config_entry=entry,
+        )
     fake_client.nodes = {
         NEW_GATEWAY: make_node(NEW_GATEWAY, "Gateway", GATEWAY_KEY),
         PEER_NUM: make_node(PEER_NUM, "Peer", PEER_KEY),
@@ -379,6 +392,28 @@ async def test_a_refused_gateway_renumber_still_moves_the_entry_to_the_new_numbe
     assert destination.via_device_id is None
     assert entry.unique_id == str(NEW_GATEWAY)
     assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+    # the entry followed the gateway, so its gateway, channel and messages entities
+    # keep their entity ids at the new number; node entities are not merged
+    assert (
+        entity_registry.async_get_entity_id("meshtastic", DOMAIN, f"{entry.entry_id}_gateway_{NEW_GATEWAY}")
+        == "meshtastic.old_gateway"
+    )
+    assert (
+        entity_registry.async_get_entity_id("meshtastic", DOMAIN, f"{entry.entry_id}_channel_{NEW_GATEWAY}_0")
+        == "meshtastic.old_channel"
+    )
+    assert (
+        entity_registry.async_get_entity_id("meshtastic", DOMAIN, f"{entry.entry_id}_messages_{NEW_GATEWAY}_dm")
+        == "meshtastic.old_messages"
+    )
+    assert (
+        entity_registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_sensor_{NEW_GATEWAY}_node_snr")
+        == "sensor.occupied_snr"
+    )
+    assert (
+        entity_registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_sensor_{GATEWAY_NUM}_node_snr")
+        == "sensor.old_gateway_snr"
+    )
 
 
 async def test_a_missing_old_device_with_the_new_number_taken_still_follows(
@@ -445,3 +480,26 @@ async def test_a_refused_renumber_with_both_numbers_selected_still_refreshes_bot
     new = device_registry.async_get_device_by_identifier((DOMAIN, str(NEW_PEER)), entry.entry_id)
     assert (old.name, old.serial_number) == ("Peer", f"!{PEER_NUM:08x}")
     assert (new.name, new.serial_number) == ("Peer new", f"!{NEW_PEER:08x}")
+
+
+async def test_a_refused_renumber_keeps_the_detected_nodes_key(hass: HomeAssistant, fake_client: FakeClient) -> None:
+    # refused move with a different radio now at the old number: the stored key must stay
+    # the detected node's, or the refusal cannot be found again on the next setup
+    entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY}]})
+    entry.add_to_hass(hass)
+    device_registry = dr.async_get(hass)
+    for num in (PEER_NUM, NEW_PEER):
+        device_registry.async_get_or_create(
+            config_entry_id=entry.entry_id, identifiers={(DOMAIN, str(num))}, name="Peer"
+        )
+    fake_client.nodes = {
+        GATEWAY_NUM: make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY),
+        PEER_NUM: make_node(PEER_NUM, "Other radio", GATEWAY_KEY),
+        NEW_PEER: make_node(NEW_PEER, "Peer", PEER_KEY),
+    }
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.options[CONF_OPTION_FILTER_NODES] == [{"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY}]
+    assert device_registry.async_get_device_by_identifier((DOMAIN, str(NEW_PEER)), entry.entry_id) is not None

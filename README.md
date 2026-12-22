@@ -460,8 +460,9 @@ node database holds the same public key at the new number, and the gateway is fo
 connection. Devices and entities move to the new number in place, so entity ids and the automations that
 use them keep working. The integration also stores each selected node's key, so a later move is still
 followed after the gateway forgets the old number. If the new
-number already has a device of its own, the two devices are not merged and their entities stay where
-they are; the entry itself still follows the gateway's new number.
+number already has a device of its own, the two devices are not merged and their node entities stay
+where they are; the entry and its gateway, channel and messages entities still follow the gateway's
+new number.
 
 A node whose key changes as well, through a full device reset, a flash erase or a key regenerate or
 import, is a new identity. Nothing links it to the old one, so it shows up as a new node to select.
