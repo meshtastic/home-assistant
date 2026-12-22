@@ -13,15 +13,19 @@ from unittest.mock import AsyncMock, patch
 import probatio as vol
 import pytest
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.setup import async_setup_component
-from pytest_homeassistant.common import MockConfigEntry
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant.common import MockConfigEntry, async_fire_time_changed
 
 from custom_components.meshtastic.aiomeshtastic.interface import ConnectionState
 from custom_components.meshtastic.api import MeshtasticApiClientError
-from custom_components.meshtastic.chat import DATA_CHAT
+from custom_components.meshtastic.chat import DATA_CHAT, SIGNAL_CHAT_UPDATE
 from custom_components.meshtastic.const import CHAT_SENT_BY_MAX_LENGTH, DOMAIN
+from custom_components.meshtastic.coordinator import GATEWAY_LINK_GRACE_PERIOD
 from custom_components.meshtastic.frontend import CHAT_PANEL_URL_PATH
 from custom_components.meshtastic.ha_frontend import locate_dir
 
@@ -31,18 +35,24 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Generator
 
     from homeassistant.core import HomeAssistant
-    from pytest_homeassistant.typing import ClientSessionGenerator
+    from pytest_homeassistant.typing import ClientSessionGenerator, WebSocketGenerator
 
 
 class FakeApiClient(FakeClient):
     def __init__(self, *args: Any, **kwargs: Any) -> None:  # noqa: ARG002
         super().__init__()
         self.metadata = {}
+        self.connection_state = ConnectionState.CONNECTED
+        self.state_listeners: list[Callable[[ConnectionState], None]] = []
 
-    connection_state = ConnectionState.CONNECTED
+    def add_connection_state_listener(self, listener: Callable[[ConnectionState], None]) -> Callable[[], None]:
+        self.state_listeners.append(listener)
+        return lambda: self.state_listeners.remove(listener)
 
-    def add_connection_state_listener(self, listener: Any) -> Callable[[], None]:  # noqa: ARG002
-        return lambda: None
+    def set_connection_state(self, state: ConnectionState) -> None:
+        self.connection_state = state
+        for listener in list(self.state_listeners):
+            listener(state)
 
     async def connect(self) -> None:
         return
@@ -409,3 +419,71 @@ async def test_node_added_in_the_options_gets_its_tracker(hass: HomeAssistant) -
     assert f"{entry.entry_id}_device_tracker_{ANNA}_node_position" in _tracker_unique_ids(hass)
     details = await hass.data[DATA_CHAT][entry.entry_id].async_node_details(ANNA)
     assert details["device_id"] is not None
+
+
+@pytest.mark.usefixtures("fake_api")
+async def test_chat_gateway_is_unavailable_while_the_radio_is_off(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    """The cached node database still answers then, so only the state of the link tells."""
+    entry = _entry({"chat": {"enable": True}})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    client = entry.runtime_data.client
+    ws = await hass_ws_client(hass)
+
+    async def gateway() -> dict[str, Any]:
+        await ws.send_json_auto_id({"type": "meshtastic/chat/gateways"})
+        return (await ws.receive_json())["result"][0]
+
+    client.set_connection_state(ConnectionState.RECONNECTING)
+    assert (await gateway())["available"] is True  # a drop that recovers right away is not reported
+
+    async_fire_time_changed(hass, dt_util.utcnow() + GATEWAY_LINK_GRACE_PERIOD)
+    await hass.async_block_till_done()
+    offline = await gateway()
+    assert offline["available"] is False
+    assert [node["num"] for node in offline["nodes"]] == [ANNA]  # its conversations stay in the list
+
+    client.set_connection_state(ConnectionState.CONNECTED)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert (await gateway())["available"] is True
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.usefixtures("fake_api")
+async def test_chat_announces_when_the_gateway_goes_and_returns(hass: HomeAssistant) -> None:
+    entry = _entry({"chat": {"enable": True}})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    client = entry.runtime_data.client
+    updates: list[dict[str, Any]] = []
+
+    @callback
+    def record(update: dict[str, Any]) -> None:
+        updates.append(update)
+
+    remove = async_dispatcher_connect(hass, SIGNAL_CHAT_UPDATE, record)
+    changed = {"entry_id": entry.entry_id, "kind": "gateway"}
+
+    client.set_connection_state(ConnectionState.RECONNECTING)
+    async_fire_time_changed(hass, dt_util.utcnow() + GATEWAY_LINK_GRACE_PERIOD)
+    await hass.async_block_till_done()
+    assert updates == [changed]
+
+    client.set_connection_state(ConnectionState.CONNECTED)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert updates == [changed, changed]
+
+    # node updates reach the same listeners but change nothing here
+    entry.runtime_data.coordinator.async_update_listeners()
+    await hass.async_block_till_done()
+    assert updates == [changed, changed]
+
+    remove()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()

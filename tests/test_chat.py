@@ -246,6 +246,7 @@ def _make_entry(hass: HomeAssistant, client: FakeClient, **chat_options: Any) ->
     entry.add_to_hass(hass)
     entry.runtime_data = SimpleNamespace(
         client=client,
+        coordinator=SimpleNamespace(gateway_available=True, async_add_listener=lambda _listener: lambda: None),
         gateway_node={"num": GATEWAY, "user": {"id": "!00004904", "longName": "Home Gateway", "shortName": "4904"}},
     )
     return entry

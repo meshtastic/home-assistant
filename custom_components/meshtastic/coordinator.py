@@ -127,6 +127,11 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             except Exception:
                 self._logger.debug("Could not remove event listeners", exc_info=True)
 
+    @property
+    def gateway_available(self) -> bool:
+        """Whether the gateway link is up, or down for less than the grace period."""
+        return not self._gateway_unavailable
+
     @callback
     def async_connection_state_changed(self, state: ConnectionState) -> None:
         if state == ConnectionState.CONNECTED:

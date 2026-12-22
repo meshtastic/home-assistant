@@ -277,6 +277,8 @@ class MeshtasticChat:
             chat_options(entry).get(CONF_OPTION_CHAT_HISTORY_SIZE, CONF_OPTION_CHAT_HISTORY_SIZE_DEFAULT)
         )
         self._unsubscribe: CALLBACK_TYPE | None = None
+        self._unsubscribe_coordinator: CALLBACK_TYPE | None = None
+        self._gateway_available = True
         self._pending: set[asyncio.Task] = set()
 
     @property
@@ -307,6 +309,10 @@ class MeshtasticChat:
     def gateway_id(self) -> int | None:
         return self.gateway_node.get("num")
 
+    @property
+    def gateway_available(self) -> bool:
+        return self.entry.runtime_data.coordinator.gateway_available
+
     async def async_setup(self) -> None:
         data = await self._store.async_load()
         if data:
@@ -317,11 +323,18 @@ class MeshtasticChat:
                     if message.get("status") == MessageStatus.SENDING:
                         message["status"] = MessageStatus.NO_ACK
         self._unsubscribe = self.hass.bus.async_listen(EVENT_MESHTASTIC_API_TEXT_MESSAGE, self._on_text_message)
+        self._gateway_available = self.gateway_available
+        self._unsubscribe_coordinator = self.entry.runtime_data.coordinator.async_add_listener(
+            self._on_coordinator_update
+        )
 
     async def async_unload(self) -> None:
         if self._unsubscribe:
             self._unsubscribe()
             self._unsubscribe = None
+        if self._unsubscribe_coordinator:
+            self._unsubscribe_coordinator()
+            self._unsubscribe_coordinator = None
         for task in list(self._pending):
             task.cancel()
         if self._pending:
@@ -356,6 +369,14 @@ class MeshtasticChat:
         if len(messages) > self._history_size:
             del messages[: len(messages) - self._history_size]
         self._publish("message", conversation, message)
+
+    @callback
+    def _on_coordinator_update(self) -> None:
+        """Tell open panels when the gateway goes or returns; most coordinator updates are node data."""
+        if self.gateway_available == self._gateway_available:
+            return
+        self._gateway_available = self.gateway_available
+        async_dispatcher_send(self.hass, SIGNAL_CHAT_UPDATE, {"entry_id": self.entry.entry_id, "kind": "gateway"})
 
     @callback
     def _on_text_message(self, event: Event) -> None:
@@ -1138,7 +1159,8 @@ async def websocket_chat_gateways(
         user = gateway.get("user", {})
         try:
             targets = await chat.async_targets()
-            available = True
+            # the targets come from a cache that outlives the link, so loading them proves nothing
+            available = chat.gateway_available
         except Exception:
             _LOGGER.debug("Failed to load chat targets", exc_info=True)
             targets = {"channels": [], "nodes": []}

@@ -700,6 +700,12 @@ class MeshtasticChatPanel extends HTMLElement {
   }
 
   _onUpdate(update) {
+    if (update.kind === "gateway") {
+      // the gateway's connection was lost or came back
+      this._loadGateways();
+      return;
+    }
+
     const gateway = this._gateways.find((g) => g.entry_id === update.entry_id);
     const key = `${update.entry_id}|${update.conversation}`;
 
