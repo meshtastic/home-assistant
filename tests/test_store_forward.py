@@ -97,8 +97,6 @@ async def test_broadcast_replay_becomes_channel_text_message(hass: HomeAssistant
     # the replay packet is addressed to the requesting gateway; rr says it was a broadcast
     assert data["to"] == {"node": None, "channel": 1}
     assert data["store_forward"] is True
-    assert data["original_id"] == ORIGINAL_ID
-    assert data["rx_time"] is None  # original time is not transmitted with a replay
     assert events[0].data["message_id"] == ORIGINAL_ID
 
 
@@ -164,7 +162,6 @@ async def test_replay_identity_is_the_original_id_not_the_fresh_header_id(hass: 
     events = await fire(client, hass, packet)
 
     assert events[0].data["message_id"] == ORIGINAL_ID
-    assert events[0].data["data"]["original_id"] == ORIGINAL_ID
 
 
 async def test_old_router_replay_without_original_id_uses_header_id(hass: HomeAssistant) -> None:
@@ -178,7 +175,6 @@ async def test_old_router_replay_without_original_id_uses_header_id(hass: HomeAs
 
     assert len(events) == 1
     assert events[0].data["message_id"] == ORIGINAL_ID
-    assert events[0].data["data"]["original_id"] == ORIGINAL_ID
 
 
 async def test_message_received_live_is_not_fired_again_when_replayed(hass: HomeAssistant) -> None:
@@ -233,8 +229,8 @@ def live_packet(text: str = "missed you", packet_id: int = ORIGINAL_ID) -> Simpl
     )
 
 
-async def test_live_copy_after_replay_still_reaches_live_consumers(hass: HomeAssistant) -> None:
-    """History first must not swallow the live occurrence automations would have seen."""
+async def test_live_copy_after_replay_is_not_fired_again(hass: HomeAssistant) -> None:
+    """One message, one event: the replay already delivered it, flagged."""
     client = bare_client(hass)
     events = []
     hass.bus.async_listen(api.EVENT_MESHTASTIC_API_TEXT_MESSAGE, events.append)
@@ -244,10 +240,8 @@ async def test_live_copy_after_replay_still_reaches_live_consumers(hass: HomeAss
     )
     await client._on_text_message(SimpleNamespace(id=PEER_NUM), live_packet())
     await hass.async_block_till_done()
-    assert len(events) == 2
+    assert len(events) == 1
     assert events[0].data["data"]["store_forward"] is True
-    assert events[1].data["data"]["store_forward"] is False
-    assert events[1].data["data"]["live_after_replay"] is True
 
 
 async def test_off_target_direct_replay_is_dropped_and_not_remembered(hass: HomeAssistant) -> None:

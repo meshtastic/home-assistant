@@ -146,7 +146,6 @@ async def test_text_message_events_carry_the_sender_id_and_hop_count(
         hop_limit=5,
         rx_snr=6.25,
         rx_rssi=-90,
-        rx_time=0,
         via_mqtt=False,
         xeddsa_signed=False,
         decoded=SimpleNamespace(reply_id=0, emoji=0),
@@ -291,3 +290,26 @@ async def test_replay_packet_does_not_refresh_sender_last_heard() -> None:
     setattr(live, "from", PEER_NUM)
     await interface._process_node_info(mesh_pb2.FromRadio(packet=live))
     assert interface._node_database[PEER_NUM]["lastHeard"] == old + 100_000
+    # an older live packet never moves it backwards
+    stale = mesh_pb2.MeshPacket(
+        id=44,
+        to=GATEWAY_NUM,
+        rx_time=old,
+        rx_snr=5.5,
+        decoded=mesh_pb2.Data(portnum=portnums_pb2.TEXT_MESSAGE_APP, payload=b"hi"),
+    )
+    setattr(stale, "from", PEER_NUM)
+    await interface._process_node_info(mesh_pb2.FromRadio(packet=stale))
+    assert interface._node_database[PEER_NUM]["lastHeard"] == old + 100_000
+    # a live router heartbeat is contact with the router, so it does refresh
+    heartbeat = storeforward_pb2.StoreAndForward(rr=storeforward_pb2.StoreAndForward.ROUTER_HEARTBEAT)
+    heartbeat_packet = mesh_pb2.MeshPacket(
+        id=45,
+        to=GATEWAY_NUM,
+        rx_time=old + 200_000,
+        rx_snr=5.5,
+        decoded=mesh_pb2.Data(portnum=portnums_pb2.STORE_FORWARD_APP, payload=heartbeat.SerializeToString()),
+    )
+    setattr(heartbeat_packet, "from", PEER_NUM)
+    await interface._process_node_info(mesh_pb2.FromRadio(packet=heartbeat_packet))
+    assert interface._node_database[PEER_NUM]["lastHeard"] == old + 200_000

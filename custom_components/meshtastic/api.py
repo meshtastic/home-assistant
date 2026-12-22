@@ -183,8 +183,8 @@ class MeshtasticApiClient:
         # (sender, packet id, text): the text matters because the protocol only
         # guarantees packet ids are unique for a few minutes, so a later distinct
         # message reusing an id must not be discarded as a replay of the first
-        # value: True when first delivered as a replay (a later live copy then
-        # fires flagged live_after_replay; live-live repeats keep existing behaviour)
+        # value: True when first delivered as a replay, so a later live copy of
+        # the same message is not fired again (live-live repeats keep existing behaviour)
         self._store_forward_seen: dict[tuple[int | None, int, str], bool] = {}
         # The gateway connects before the entry attaches its logbook and Mesh Chat
         # listeners, and the bus only reaches current listeners. Text events are
@@ -615,22 +615,19 @@ class MeshtasticApiClient:
             to_node = packet.to_id
         assert packet.mesh_packet is not None  # noqa: S101  (dereferenced next)
         # A live copy arriving after its Store & Forward replay is the same
-        # message for history consumers, but it is still the live occurrence:
-        # device triggers and live-only automations rejected the replay, so
-        # swallowing this copy would take away the one event they act on.
-        # Fire it flagged live_after_replay; logbook skips its log entry and
-        # Mesh Chat deduplicates it against the replay already in history.
-        live_after_replay = bool(
-            packet.mesh_packet.id
-            and self._already_delivered(packet.from_id, packet.mesh_packet.id, packet.app_payload, replay_only=True)
-        )
+        # message already delivered flagged store_forward; firing it again
+        # would deliver one message twice.
+        if packet.mesh_packet.id and self._already_delivered(
+            packet.from_id, packet.mesh_packet.id, packet.app_payload, replay_only=True
+        ):
+            _LOGGER.debug("Ignoring live copy of packet %s already delivered as a replay", packet.mesh_packet.id)
+            return
         self._fire_text_message(
             node,
             packet,
             packet.app_payload,
             to_node=to_node,
             to_channel=to_channel,
-            live_after_replay=live_after_replay,
             remember=(
                 (packet.from_id, packet.mesh_packet.id, packet.app_payload, False) if packet.mesh_packet.id else None
             ),
@@ -694,7 +691,7 @@ class MeshtasticApiClient:
             to_node=to_node,
             to_channel=to_channel,
             store_forward=True,
-            original_id=original_id or None,
+            message_id=original_id or None,
             remember=(packet.from_id, original_id, message, True) if original_id else None,
         )
 
@@ -755,8 +752,7 @@ class MeshtasticApiClient:
         to_node: int | None,
         to_channel: int | None,
         store_forward: bool = False,
-        original_id: int | None = None,
-        live_after_replay: bool = False,
+        message_id: int | None = None,
         remember: tuple[int | None, int, str, bool] | None = None,
     ) -> None:
         assert packet.mesh_packet is not None  # noqa: S101  (dereferenced below)
@@ -781,29 +777,20 @@ class MeshtasticApiClient:
                 "hop_limit": packet.mesh_packet.hop_limit,
                 "rx_snr": packet.mesh_packet.rx_snr,
                 "rx_rssi": packet.mesh_packet.rx_rssi,
-                # a replay's header rx_time is when the gateway received the replay,
-                # not the original message (the original time is not transmitted),
-                # so report it as unknown rather than as the original time
-                "rx_time": None if store_forward else getattr(packet.mesh_packet, "rx_time", None) or None,
                 "via_mqtt": packet.mesh_packet.via_mqtt,
                 "xeddsa_signed": packet.mesh_packet.xeddsa_signed,
                 # 0 means not a reply; emoji is a flag marking the text as a reaction to reply_id
                 "reply_id": packet.mesh_packet.decoded.reply_id or None,
                 "is_reaction": bool(packet.mesh_packet.decoded.emoji),
-                # a Store & Forward replay of a message the gateway missed;
-                # original_id is its original packet id
+                # true for a Store & Forward replay of a message the gateway missed
                 "store_forward": store_forward,
-                "original_id": original_id,
-                # the live copy of a message already delivered as a replay:
-                # live for automations, already in history for chat/logbook
-                "live_after_replay": live_after_replay,
             },
         )
 
         # a replay's identity is the original message: current firmware sends it under a
         # fresh header id with the original in original_id, older routers keep the
         # original as the header id and leave original_id unset
-        event_data["message_id"] = original_id or packet.mesh_packet.id
+        event_data["message_id"] = message_id or packet.mesh_packet.id
         if not getattr(self, "_text_consumers_ready", True):
             if not hasattr(self, "_pending_text_events"):
                 self._pending_text_events = []
