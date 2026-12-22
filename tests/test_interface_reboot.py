@@ -11,7 +11,7 @@ from custom_components.meshtastic.aiomeshtastic import MeshInterface
 from custom_components.meshtastic.aiomeshtastic import interface as interface_module
 from custom_components.meshtastic.aiomeshtastic.connection import ClientApiConnection
 from custom_components.meshtastic.aiomeshtastic.interface import ConnectionState
-from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2
+from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2
 
 
 class FakeRadio(ClientApiConnection):
@@ -257,3 +257,21 @@ async def test_a_reboot_during_stop_does_not_start_a_replacement_restart() -> No
     finally:
         interface._cancel_task = type(interface)._cancel_task.__get__(interface)  # type: ignore[method-assign]
         await interface.stop()
+
+
+async def test_store_forward_packet_does_not_freshen_sender_last_heard() -> None:
+    """A replayed Store & Forward packet is history; a live packet still freshens."""
+    interface = MeshInterface(connection=FakeRadio(), no_nodes=True, enable_mqtt_proxy=False)
+    peer = 0x1234ABCD
+    interface._node_database[peer] = {"num": peer, "lastHeard": 1000}
+
+    def packet(portnum: portnums_pb2.PortNum.ValueType, rx_time: int) -> mesh_pb2.FromRadio:
+        mesh_packet = mesh_pb2.MeshPacket(id=7, rx_time=rx_time, decoded=mesh_pb2.Data(portnum=portnum))
+        setattr(mesh_packet, "from", peer)
+        return mesh_pb2.FromRadio(packet=mesh_packet)
+
+    await interface._process_node_info(packet(portnums_pb2.PortNum.STORE_FORWARD_APP, 2000))
+    assert interface._node_database[peer]["lastHeard"] == 1000
+
+    await interface._process_node_info(packet(portnums_pb2.PortNum.TEXT_MESSAGE_APP, 3000))
+    assert interface._node_database[peer]["lastHeard"] == 3000

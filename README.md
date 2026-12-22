@@ -449,8 +449,9 @@ report its last known position as current; it is unavailable only while the gate
 itself is unreachable. After a restart or reload, a tracker whose gateway holds no
 recent timestamp for the node stays unknown until the node is next heard from.
 When a tracker goes unknown it also leaves its zone, so "left home" automations
-fire. Routers only send position every 12 hours by default, so theirs will often
-read unknown.
+may fire; the zone-leave trigger does not fire on unknown, so use a state trigger
+to unknown if you need that. Routers only send position every 12 hours by
+default, so theirs will often read unknown.
 
 ### Node numbers on firmware 2.8
 
