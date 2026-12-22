@@ -468,22 +468,61 @@ async def test_chat_announces_when_the_gateway_goes_and_returns(hass: HomeAssist
         updates.append(update)
 
     remove = async_dispatcher_connect(hass, SIGNAL_CHAT_UPDATE, record)
-    changed = {"entry_id": entry.entry_id, "kind": "gateway"}
+    gone = {"entry_id": entry.entry_id, "kind": "gateway", "available": False}
+    returned = {"entry_id": entry.entry_id, "kind": "gateway", "available": True}
 
     client.set_connection_state(ConnectionState.RECONNECTING)
     async_fire_time_changed(hass, dt_util.utcnow() + GATEWAY_LINK_GRACE_PERIOD)
     await hass.async_block_till_done()
-    assert updates == [changed]
+    assert updates == [gone]
 
     client.set_connection_state(ConnectionState.CONNECTED)
     await hass.async_block_till_done(wait_background_tasks=True)
-    assert updates == [changed, changed]
+    assert updates == [gone, returned]
 
     # node updates reach the same listeners but change nothing here
     entry.runtime_data.coordinator.async_update_listeners()
     await hass.async_block_till_done()
-    assert updates == [changed, changed]
+    assert updates == [gone, returned]
 
     remove()
     assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.usefixtures("fake_api")
+async def test_chat_gateways_report_the_link_as_it_is_when_they_answer(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    """A gateway that is slow to load its targets must not hold back an outdated state of another one."""
+    first = _entry({"chat": {"enable": True}})
+    slow = _entry({"chat": {"enable": True}})
+    first.add_to_hass(hass)
+    slow.add_to_hass(hass)
+    # setting up the domain sets up both gateways
+    assert await hass.config_entries.async_setup(first.entry_id)
+    await hass.async_block_till_done()
+    loading = asyncio.Event()
+    loaded = asyncio.Event()
+
+    async def get_channels() -> list[dict[str, Any]]:
+        loading.set()
+        await loaded.wait()
+        return []
+
+    ws = await hass_ws_client(hass)
+    with patch.object(slow.runtime_data.client, "async_get_channels", get_channels):
+        await ws.send_json_auto_id({"type": "meshtastic/chat/gateways"})
+        await asyncio.wait_for(loading.wait(), timeout=5)
+        first.runtime_data.client.set_connection_state(ConnectionState.RECONNECTING)
+        async_fire_time_changed(hass, dt_util.utcnow() + GATEWAY_LINK_GRACE_PERIOD)
+        await asyncio.sleep(0)
+        assert first.runtime_data.coordinator.gateway_available is False
+        loaded.set()
+        result = (await ws.receive_json())["result"]
+
+    assert {g["entry_id"]: g["available"] for g in result} == {first.entry_id: False, slow.entry_id: True}
+
+    assert await hass.config_entries.async_unload(first.entry_id)
+    assert await hass.config_entries.async_unload(slow.entry_id)
     await hass.async_block_till_done()

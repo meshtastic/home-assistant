@@ -700,13 +700,17 @@ class MeshtasticChatPanel extends HTMLElement {
   }
 
   _onUpdate(update) {
+    const gateway = this._gateways.find((g) => g.entry_id === update.entry_id);
     if (update.kind === "gateway") {
-      // the gateway's connection was lost or came back
-      this._loadGateways();
+      // Its connection was lost or came back. Loading the gateways can wait for a radio that is still starting and
+      // scrolls the thread to its end, so that is only done when the last load came back without channels.
+      if (gateway) gateway.available = update.available;
+      if (update.available && !(gateway && gateway.channels.length)) this._loadGateways();
+      this._renderList();
+      this._updateComposer();
       return;
     }
 
-    const gateway = this._gateways.find((g) => g.entry_id === update.entry_id);
     const key = `${update.entry_id}|${update.conversation}`;
 
     if (update.kind === "cleared") {

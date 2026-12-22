@@ -376,7 +376,11 @@ class MeshtasticChat:
         if self.gateway_available == self._gateway_available:
             return
         self._gateway_available = self.gateway_available
-        async_dispatcher_send(self.hass, SIGNAL_CHAT_UPDATE, {"entry_id": self.entry.entry_id, "kind": "gateway"})
+        async_dispatcher_send(
+            self.hass,
+            SIGNAL_CHAT_UPDATE,
+            {"entry_id": self.entry.entry_id, "kind": "gateway", "available": self._gateway_available},
+        )
 
     @callback
     def _on_text_message(self, event: Event) -> None:
@@ -1154,13 +1158,13 @@ async def websocket_chat_gateways(
     hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
 ) -> None:
     result = []
-    for entry_id, chat in _chats_for_user(hass, connection.user).items():
+    chats = _chats_for_user(hass, connection.user)
+    for entry_id, chat in chats.items():
         gateway = chat.gateway_node
         user = gateway.get("user", {})
         try:
             targets = await chat.async_targets()
-            # the targets come from a cache that outlives the link, so loading them proves nothing
-            available = chat.gateway_available
+            available = True
         except Exception:
             _LOGGER.debug("Failed to load chat targets", exc_info=True)
             targets = {"channels": [], "nodes": []}
@@ -1186,6 +1190,10 @@ async def websocket_chat_gateways(
                 **targets,
             }
         )
+    # The targets come from a cache that outlives the link, so loading them proves nothing. Read the link last:
+    # one gateway can take a while to load, and the answer must not undo a newer update of another one.
+    for item, chat in zip(result, chats.values(), strict=True):
+        item["available"] = item["available"] and chat.gateway_available
     connection.send_result(msg["id"], result)
 
 
