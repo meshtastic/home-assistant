@@ -353,12 +353,6 @@ async def _add_node_entities(  # noqa: PLR0913
         num
         for num in stale_renumbered_nums(nodes)
         if not (num in refused_renumbers and should_create_node(num) and not should_create_node(refused_renumbers[num]))
-        # a refused move keeps the old entity where it is: suppressing it as stale while
-        # only it is registered would activate the new number and strand its automation,
-        # even when the new number is itself an eligible target; both can coexist
-        and not (
-            num in refused_renumbers and _notify_registered(num) and not _notify_registered(refused_renumbers[num])
-        )
         # both numbers registered means the rewrite never adopted the old entity (the
         # canonical id was already taken): suppressing the old number would leave its
         # automation with no live target, on every reload
@@ -384,11 +378,13 @@ async def _add_node_entities(  # noqa: PLR0913
         if node_id not in stale_nums and should_create_node(node_id)
     ]
     # a refused renumber whose old number the radio has forgotten still has its entity and
-    # its automation: instantiate the old target even when the new number is itself an
-    # eligible live target; the two entities have their own unique ids and can coexist
+    # its automation: instantiate the old target instead of neither, when the new number
+    # is not itself an eligible live target
     filter_names = {el["id"]: el.get("name") for el in config_entry.options.get(CONF_OPTION_FILTER_NODES, [])}
-    for old_num in refused_renumbers:
+    for old_num, new_num in refused_renumbers.items():
         if old_num in nodes or not should_create_node(old_num):
+            continue
+        if should_create_node(new_num) and new_num in nodes:
             continue
         name = filter_names.get(old_num)
         if not name:

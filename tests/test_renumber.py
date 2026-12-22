@@ -641,13 +641,6 @@ async def test_an_occupied_destination_is_refused_even_without_an_old_device(
     assert destination is not None
     assert destination.id == occupied.id
     assert destination.name == "Occupied"
-    # the refused old target stays live even though both numbers are in the DB and the
-    # new number is an eligible notify target: suppressing it as stale would strand the
-    # automation on an entity nothing instantiates
-    state = hass.states.get("notify.mesh_peer")
-    assert state is not None
-    assert state.state != "unavailable"
-    assert state.attributes["node_id"] == PEER_NUM
 
 
 async def test_startup_keeps_the_old_target_when_the_rewrite_was_blocked(
@@ -778,36 +771,6 @@ async def test_a_live_move_of_a_selected_peer_leaves_the_rest_for_setup_to_migra
     assert entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{NEW_PEER}") == notify_id
 
 
-async def test_a_refused_old_target_is_instantiated_when_the_radio_forgot_it(
-    hass: HomeAssistant, fake_client: FakeClient
-) -> None:
-    # the move was refused (occupied destination) and the old number is gone from the
-    # DB: the old notify target is instantiated even though the new number is eligible
-    entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": GATEWAY_NUM, "name": "Gateway"}]})
-    entry.add_to_hass(hass)
-    await async_save_notify_node_keys(hass, entry.entry_id, {PEER_NUM: PEER_KEY})
-    device_registry = dr.async_get(hass)
-    entity_registry = er.async_get(hass)
-    device_registry.async_get_or_create(
-        config_entry_id=entry.entry_id, identifiers={(DOMAIN, str(NEW_PEER))}, name="Occupied"
-    )
-    entity_registry.async_get_or_create(
-        "notify", DOMAIN, f"meshtastic_node_{PEER_NUM}", suggested_object_id="mesh_peer", config_entry=entry
-    )
-    fake_client.nodes = {
-        GATEWAY_NUM: make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY),
-        NEW_PEER: make_node(NEW_PEER, "Peer", PEER_KEY),
-    }
-
-    assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
-
-    state = hass.states.get("notify.mesh_peer")
-    assert state is not None
-    assert state.state != "unavailable"
-    assert state.attributes["node_id"] == PEER_NUM
-
-
 async def test_a_different_radio_at_the_canonical_number_does_not_suppress_a_node(
     hass: HomeAssistant, fake_client: FakeClient
 ) -> None:
@@ -860,3 +823,58 @@ async def test_an_unmoved_selected_node_without_a_filter_key_keeps_its_stored_ke
     await hass.async_block_till_done()
 
     assert entry.options[CONF_OPTION_FILTER_NODES] == [{"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY}]
+
+
+async def test_an_unselected_gateway_keeps_its_named_device_across_setups(
+    hass: HomeAssistant,
+    fake_client: FakeClient,  # noqa: ARG001
+) -> None:
+    entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer"}]})
+    entry.add_to_hass(hass)
+    device_registry = dr.async_get(hass)
+    entity_registry = er.async_get(hass)
+    # left over from when the gateway was selected: its node entities go, the rest stay
+    seeded = {
+        "sensor.gateway_snr": ("sensor", f"{entry.entry_id}_sensor_{GATEWAY_NUM}_node_snr"),
+        "binary_sensor.gateway_online": ("binary_sensor", f"{entry.entry_id}_binary_sensor_{GATEWAY_NUM}_online"),
+        "device_tracker.gateway": ("device_tracker", f"{entry.entry_id}_device_tracker_{GATEWAY_NUM}_position"),
+        "meshtastic.gateway": ("meshtastic", f"{entry.entry_id}_gateway_{GATEWAY_NUM}"),
+        "meshtastic.channel": ("meshtastic", f"{entry.entry_id}_channel_{GATEWAY_NUM}_0"),
+        "meshtastic.messages": ("meshtastic", f"{entry.entry_id}_messages_{GATEWAY_NUM}_dm"),
+    }
+    for entity_id, (domain, unique_id) in seeded.items():
+        entity_registry.async_get_or_create(
+            domain, DOMAIN, unique_id, suggested_object_id=entity_id.split(".")[1], config_entry=entry
+        )
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    remaining = {e.unique_id for e in er.async_entries_for_config_entry(entity_registry, entry.entry_id)}
+    assert not any(
+        f"_{platform}_{GATEWAY_NUM}_" in unique_id
+        for unique_id in remaining
+        for platform in ("sensor", "binary_sensor", "device_tracker")
+    )
+    assert f"{entry.entry_id}_gateway_{GATEWAY_NUM}" in remaining
+    assert f"{entry.entry_id}_channel_{GATEWAY_NUM}_0" in remaining
+    assert f"{entry.entry_id}_messages_{GATEWAY_NUM}_dm" in remaining
+    await hass.async_block_till_done()
+    gateway = device_registry.async_get_device_by_identifier((DOMAIN, str(GATEWAY_NUM)), entry.entry_id)
+    assert gateway is not None
+    assert gateway.name == "Gateway"
+    # the gateway entities carry only identifiers, so without a device setup of its own the device
+    # is nameless in the registry and loses these on every setup
+    assert gateway.serial_number == f"!{GATEWAY_NUM:08x}"
+    assert gateway.sw_version == "2.8.0"
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    again = device_registry.async_get_device_by_identifier((DOMAIN, str(GATEWAY_NUM)), entry.entry_id)
+    assert again is not None
+    assert again.id == gateway.id
+    assert again.name == "Gateway"
+    assert again.serial_number == gateway.serial_number
+    assert again.sw_version == gateway.sw_version
