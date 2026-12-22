@@ -23,8 +23,10 @@ const MARKER_STYLES = loadStyleSheet("chat-map-marker.css");
 const STORAGE_KEY = "meshtastic-chat";
 const HISTORY_LIMIT = 200;
 const TARGET_REFRESH_MS = 120 * 1000;
+const TARGET_RETRY_MS = 10 * 1000;
 const TOOLTIP_DELAY_MS = 350;
 const OFFLINE_TEXT = "The gateway is not connected. History is still available.";
+const CHANNELS_LOADING_TEXT = "Waiting for the channels of the gateway. History is still available.";
 
 const STATUS_ICONS = {
   sending: { icon: "mdi:clock-outline", label: "Sending" },
@@ -560,6 +562,11 @@ class MeshtasticChatPanel extends HTMLElement {
     this._persisted = loadState();
     this._persisted.lastRead = this._persisted.lastRead || {};
     this._refreshTimer = null;
+    this._retryTimer = null;
+    this._loadsStarted = 0;
+    this._loadShown = 0;
+    this._linkChanges = new Map();
+    this._messagesHtml = null;
     this._unsubscribe = null;
     this._initialized = false;
     this._loadError = null;
@@ -661,20 +668,33 @@ class MeshtasticChatPanel extends HTMLElement {
   _stopRefresh() {
     if (this._refreshTimer) window.clearInterval(this._refreshTimer);
     this._refreshTimer = null;
+    window.clearTimeout(this._retryTimer);
   }
 
   async _loadGateways() {
+    this._loadsStarted += 1;
+    const load = this._loadsStarted;
     try {
       const gateways = await this._hass.callWS({ type: "meshtastic/chat/gateways" });
+      if (load < this._loadShown) return;
+      this._loadShown = load;
       for (const gateway of gateways) {
-        if (gateway.targets_loaded !== false) continue;
-        // the radio was still starting: keep the channels and nodes that were loaded before
-        const loaded = this._gateways.find((g) => g.entry_id === gateway.entry_id);
-        if (loaded) Object.assign(gateway, { channels: loaded.channels, nodes: loaded.nodes });
+        if (gateway.targets_loaded === false) {
+          const loaded = this._gateways.find((g) => g.entry_id === gateway.entry_id);
+          if (loaded) Object.assign(gateway, { channels: loaded.channels, nodes: loaded.nodes });
+        } else if (load <= this._linkChanges.get(gateway.entry_id)) {
+          gateway.targets_loaded = false;
+        }
       }
       this._gateways = gateways;
       this._loadError = null;
+      window.clearTimeout(this._retryTimer);
+      if (this.isConnected && gateways.some((g) => g.available && g.targets_loaded === false)) {
+        this._retryTimer = window.setTimeout(() => this._loadGateways(), TARGET_RETRY_MS);
+      }
     } catch (err) {
+      if (load < this._loadShown) return;
+      this._loadShown = load;
       this._loadError = errorText(err);
       this._gateways = [];
     }
@@ -711,9 +731,9 @@ class MeshtasticChatPanel extends HTMLElement {
   _onUpdate(update) {
     const gateway = this._gateways.find((g) => g.entry_id === update.entry_id);
     if (update.kind === "gateway") {
-      // Its connection was lost or came back. The channels may have changed in the meantime.
       const atEnd = this._isAtEnd();
-      if (gateway) gateway.available = update.available;
+      this._linkChanges.set(update.entry_id, this._loadsStarted);
+      if (gateway) Object.assign(gateway, { available: update.available, targets_loaded: false });
       this._renderList();
       this._updateComposer();
       if (atEnd) this._messagesEl.scrollTop = this._messagesEl.scrollHeight;
@@ -784,6 +804,15 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _gateway() {
     return this._gateways.find((g) => g.entry_id === this._entryId);
+  }
+
+  _gatewayNotice(gateway) {
+    if (!gateway.available) return OFFLINE_TEXT;
+    return gateway.targets_loaded === false ? CHANNELS_LOADING_TEXT : "";
+  }
+
+  _isUnconfirmedChannel(gateway, conversation) {
+    return gateway.targets_loaded === false && conversation.startsWith("channel:");
   }
 
   _defaultConversation(gateway) {
@@ -1062,7 +1091,7 @@ class MeshtasticChatPanel extends HTMLElement {
   async _clearConversation() {
     const gateway = this._gateway();
     const info = this._conversationInfo(gateway, this._conversation);
-    if (!gateway || !info) return;
+    if (!gateway || !info || this._isUnconfirmedChannel(gateway, this._conversation)) return;
     const name = info.kind === "channel" ? info.name : info.long_name;
     // eslint-disable-next-line no-alert
     if (!window.confirm(`Delete the stored history of "${name}" in Home Assistant? Messages on devices are not affected.`)) {
@@ -1436,6 +1465,11 @@ class MeshtasticChatPanel extends HTMLElement {
   }
 
   async _applyChannel(message, details, busyLabel) {
+    const gateway = this._gateway();
+    if (gateway && this._gatewayNotice(gateway)) {
+      this._showError(this._gatewayNotice(gateway));
+      return;
+    }
     details.busy = busyLabel;
     this._renderDetails();
     let result;
@@ -1780,7 +1814,7 @@ class MeshtasticChatPanel extends HTMLElement {
           <header class="thread-header"></header>
           <div class="messages" role="log" aria-live="polite"></div>
           <div class="error" role="alert" hidden></div>
-          <p class="offline" role="status" hidden>${OFFLINE_TEXT}</p>
+          <p class="offline" role="status" hidden></p>
           <div class="reply-bar" hidden>
             <ha-icon icon="mdi:reply"></ha-icon>
             <div class="reply-bar-text"><span class="reply-bar-name"></span><span class="reply-bar-snippet"></span></div>
@@ -2205,11 +2239,10 @@ class MeshtasticChatPanel extends HTMLElement {
           (others.map(nodeItem).join("") || nothing(allOthers))
         : "";
 
-    const unavailable = gateway.available
-      ? ""
-      : `<p class="empty warning">${OFFLINE_TEXT}</p>`;
+    const notice = this._gatewayNotice(gateway);
+    const unavailable = notice ? `<p class="empty warning">${notice}</p>` : "";
 
-    const canCreate = gateway.can_manage_channels && (gateway.free_channel_indexes || []).length > 0;
+    const canCreate = gateway.can_manage_channels && !notice && (gateway.free_channel_indexes || []).length > 0;
     const own = gateway.gateway || {};
     const gatewayOpen = this._details && this._details.kind === "node" && this._details.id === own.num;
     const gatewayRow =
@@ -2285,7 +2318,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
     if (!gateway || !info) {
       this._headerEl.innerHTML = "";
-      this._messagesEl.innerHTML = `<p class="empty center">Select a channel or node to start chatting.</p>`;
+      this._setMessagesHtml(`<p class="empty center">Select a channel or node to start chatting.</p>`);
       this._updateComposer();
       return;
     }
@@ -2339,6 +2372,12 @@ class MeshtasticChatPanel extends HTMLElement {
     this._updateComposer();
   }
 
+  _setMessagesHtml(html) {
+    if (html === this._messagesHtml) return;
+    this._messagesHtml = html;
+    this._messagesEl.innerHTML = html;
+  }
+
   _isAtEnd() {
     const scroller = this._messagesEl;
     return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
@@ -2354,11 +2393,11 @@ class MeshtasticChatPanel extends HTMLElement {
     const atBottom = this._isAtEnd();
 
     if (!messages) {
-      scroller.innerHTML = `<p class="empty center">Loading…</p>`;
+      this._setMessagesHtml(`<p class="empty center">Loading…</p>`);
       return;
     }
     if (!messages.length) {
-      scroller.innerHTML = `<p class="empty center">No messages yet. Messages received or sent from here will appear in this conversation.</p>`;
+      this._setMessagesHtml(`<p class="empty center">No messages yet. Messages received or sent from here will appear in this conversation.</p>`);
       return;
     }
 
@@ -2416,7 +2455,7 @@ class MeshtasticChatPanel extends HTMLElement {
         </div>`;
     }
 
-    scroller.innerHTML = html;
+    this._setMessagesHtml(html);
     if (stickToBottom || atBottom) scroller.scrollTop = scroller.scrollHeight;
   }
 
@@ -2434,13 +2473,17 @@ class MeshtasticChatPanel extends HTMLElement {
   _updateComposer() {
     if (!this._textarea) return;
     const gateway = this._gateway();
-    const enabled = !!(gateway && this._conversation && gateway.available);
+    const unconfirmed = !!(gateway && this._conversation && this._isUnconfirmedChannel(gateway, this._conversation));
+    const enabled = !!(gateway && this._conversation && gateway.available && !unconfirmed);
     const text = this._textarea.value.trim();
     const length = gateway ? this._composedLength(text) : 0;
     const max = gateway ? gateway.max_bytes : 200;
     const tooLong = length > max;
 
-    this._offlineEl.hidden = !gateway || gateway.available;
+    this._offlineEl.hidden = !gateway || (gateway.available && !unconfirmed);
+    this._offlineEl.textContent = gateway ? this._gatewayNotice(gateway) : "";
+    const clearButton = this._headerEl.querySelector("[data-action=clear]");
+    if (clearButton) clearButton.disabled = unconfirmed;
     this._textarea.disabled = !enabled;
     this._emojiButton.disabled = !enabled;
     this._sendButton.disabled = !enabled || !text || tooLong || !!this._sending;

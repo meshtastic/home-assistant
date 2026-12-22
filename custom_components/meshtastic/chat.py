@@ -376,6 +376,10 @@ class MeshtasticChat:
         if self.gateway_available == self._gateway_available:
             return
         self._gateway_available = self.gateway_available
+        self.publish_gateway()
+
+    @callback
+    def publish_gateway(self) -> None:
         async_dispatcher_send(
             self.hass,
             SIGNAL_CHAT_UPDATE,
@@ -1100,6 +1104,7 @@ async def async_setup_chat(hass: HomeAssistant, entry: MeshtasticConfigEntry) ->
     await chat.async_setup()
     chats[entry.entry_id] = chat
     _async_register_websocket_commands(hass)
+    chat.publish_gateway()
     return chat
 
 

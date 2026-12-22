@@ -491,6 +491,31 @@ async def test_chat_announces_when_the_gateway_goes_and_returns(hass: HomeAssist
 
 
 @pytest.mark.usefixtures("fake_api")
+async def test_chat_announces_the_gateway_when_its_entry_is_reloaded(hass: HomeAssistant) -> None:
+    entry = _entry({"chat": {"enable": True}})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    entry.runtime_data.client.set_connection_state(ConnectionState.RECONNECTING)
+    async_fire_time_changed(hass, dt_util.utcnow() + GATEWAY_LINK_GRACE_PERIOD)
+    await hass.async_block_till_done()
+    updates: list[tuple[dict[str, Any], bool]] = []
+
+    @callback
+    def record(update: dict[str, Any]) -> None:
+        updates.append((update, entry.entry_id in hass.data[DATA_CHAT]))
+
+    remove = async_dispatcher_connect(hass, SIGNAL_CHAT_UPDATE, record)
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert updates == [({"entry_id": entry.entry_id, "kind": "gateway", "available": True}, True)]
+
+    remove()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.usefixtures("fake_api")
 async def test_chat_gateways_report_the_link_as_it_is_when_they_answer(
     hass: HomeAssistant, hass_ws_client: WebSocketGenerator
 ) -> None:
