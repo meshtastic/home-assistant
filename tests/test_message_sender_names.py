@@ -45,9 +45,6 @@ def _client(nodes: dict[int, MeshNode]) -> MeshtasticApiClient:
     client._config_entry_id = "entry"
     client._interface = SimpleNamespace(connected_node=lambda: {"num": GATEWAY_NUM}, find_node=find_node)
     client._store_forward_seen = {}
-    client._text_consumers_ready = True
-    client._pending_text_events = []
-    client._pending_text_keys = {}
     return client
 
 

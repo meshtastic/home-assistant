@@ -216,10 +216,6 @@ async def _async_setup_connected_entry(
     if chat_enabled(entry):
         await async_setup_meshtastic_chat(hass, entry)
 
-    # logbook and Mesh Chat listeners are attached now; text that arrived while
-    # setting up was buffered by the client rather than published into the gap
-    client.mark_text_consumers_ready()
-
 
 async def _async_follow_renumbered_nodes(
     hass: HomeAssistant,
@@ -482,7 +478,6 @@ async def async_unload_entry(
 
 async def async_remove_entry(hass: HomeAssistant, entry: MeshtasticConfigEntry) -> None:
     await MeshtasticChat.async_remove_store(hass, entry.entry_id)
-    await MeshtasticApiClient.async_remove_store_forward_store(hass, entry.entry_id)
 
 
 async def async_reload_entry(

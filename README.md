@@ -194,7 +194,7 @@ On text messages, `hop_start` minus `hop_limit` is the number of hops the messag
 set `hop_start` (it is 0 otherwise). `rx_snr` and `rx_rssi` are as measured by the gateway, `via_mqtt` is true
 when the message came in over MQTT, and `xeddsa_signed` is true only when firmware verified the sender's
 signature. `reply_id` is the `message_id` the message replies to, or empty, and `is_reaction` is true when
-the message is an emoji reaction to that message. `store_forward` is true when the message is a Store & Forward replay of a message the gateway missed; its `message_id` is the original packet id, and a message already received is not fired again when it is replayed. `beacon` holds `message` and, when offered, `offerChannel`, `offerRegion`, `offerPreset` and
+the message is an emoji reaction to that message. `store_forward` is true when the message is a Store & Forward replay of a message the gateway missed; its `message_id` is the original packet id. A replay still fires this flagged event (so Mesh Chat, the logbook and listeners that opt in see it), but it does not fire the device triggers, so an old message cannot run an automation. Deduplication is in memory only: a message already received since the gateway entry started is not fired again when it is replayed, but after a restart or entry reload the same replay can fire again, still flagged. `beacon` holds `message` and, when offered, `offerChannel`, `offerRegion`, `offerPreset` and
 `offerFrequencySlot`.
 
 #### Examples

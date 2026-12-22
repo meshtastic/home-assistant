@@ -1027,25 +1027,23 @@ class MeshInterface:
 
         # rx_time is 0 on packets the radio could not timestamp; writing it would
         # clobber a good lastHeard with the epoch.
-        if p.from_id and p.rx_time and not self._store_forward_blocks_last_heard(p):
-            # Receipt of a Store & Forward replay is not contact with the
-            # original sender: its header time describes the replay reaching
-            # this gateway, so it must not refresh the sender's lastHeard (the
-            # tracker judges location freshness from it). A live router
-            # heartbeat is contact with the router, so it still updates.
-            # Never move lastHeard backwards either.
-            known = self._node_database.get(p.from_id, {}).get("lastHeard") or 0
-            if p.rx_time >= known:
-                await self._node_database_update(p.from_id, lastHeard=p.rx_time, snr=p.rx_snr)
+        if p.from_id and p.rx_time and not self._is_store_forward_text_replay(p):
+            # Receipt of a replayed text is not contact with the original
+            # sender: its header time describes the replay reaching this
+            # gateway, so it must not refresh the sender's lastHeard (the
+            # tracker judges location freshness from it). Every other packet,
+            # Store & Forward heartbeat/history/stats included, is live
+            # contact and updates as before.
+            await self._node_database_update(p.from_id, lastHeard=p.rx_time, snr=p.rx_snr)
 
     @staticmethod
-    def _store_forward_blocks_last_heard(p: Packet[Any]) -> bool:
+    def _is_store_forward_text_replay(p: Packet[Any]) -> bool:
         if p.port_num != portnums_pb2.PortNum.STORE_FORWARD_APP:
             return False
         payload = p.app_payload
-        return not (
-            isinstance(payload, storeforward_pb2.StoreAndForward)
-            and payload.rr == storeforward_pb2.StoreAndForward.ROUTER_HEARTBEAT
+        return isinstance(payload, storeforward_pb2.StoreAndForward) and payload.rr in (
+            storeforward_pb2.StoreAndForward.ROUTER_TEXT_DIRECT,
+            storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST,
         )
 
     def _get_or_create_node(self, node_num: int) -> MutableMapping[str, Any]:
