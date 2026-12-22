@@ -366,14 +366,14 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
         num = followed.get(el["id"], el["id"])
         # a different key at an unmoved number is a different radio: keep the recorded
         # identity instead of linking the selection to the replacement
-        key = (
-            el.get("public_key")
-            if num == el["id"] and el.get("public_key")
+        selected_key: str | None = (
+            el.get("public_key") or stored_notify_keys.get(num)
+            if num == el["id"] and (el.get("public_key") or stored_notify_keys.get(num))
             else node_public_key(nodes.get(num))
             or node_public_key(nodes.get(renumbered.get(el["id"], el["id"])))
             or el.get("public_key")
         )
-        new_filter_nodes.append({**el, "id": num} | ({"public_key": key} if key else {}))
+        new_filter_nodes.append({**el, "id": num} | ({"public_key": selected_key} if selected_key else {}))
 
     updates: dict[str, Any] = {}
     if new_filter_nodes != filter_nodes:
