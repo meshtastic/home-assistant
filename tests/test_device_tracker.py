@@ -90,14 +90,14 @@ async def test_tracker_goes_unknown_when_the_node_goes_quiet(
         PEER_NUM,
         "Peer",
         position=POSITION,
-        lastHeard=int((dt_util.utcnow() - timedelta(minutes=90)).timestamp()),
+        lastHeard=int((dt_util.utcnow() - timedelta(minutes=119)).timestamp()),
     )
 
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert _tracker_state(hass, entry, PEER_NUM) not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
 
-    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=31))
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=2))
     await hass.async_block_till_done()
 
     assert _tracker_state(hass, entry, PEER_NUM) == STATE_UNKNOWN
@@ -238,8 +238,10 @@ async def test_replayed_stored_position_does_not_refresh_last_heard(
     """
     Firmware replays stored positions after a reconnect; that is history.
 
-    The replay carries the position's original timestamp, so it must not mark
-    a long-gone node fresh. A genuinely new position does recover the tracker.
+    The replay must not mark a long-gone node fresh, and neither must a
+    position timestamp from a sender clock running fast: the position's own
+    time is not gateway receipt evidence. A live position packet, judged by
+    its rxTime, does recover the tracker.
     """
     heard_at = dt_util.utcnow() - timedelta(hours=3)
     fake_client.nodes[PEER_NUM] = make_node(
@@ -261,13 +263,31 @@ async def test_replayed_stored_position_does_not_refresh_last_heard(
     await hass.async_block_till_done()
     assert _tracker_state(hass, entry, PEER_NUM) == STATE_UNKNOWN
 
-    # a live position broadcast with a current timestamp recovers it
+    # a position timestamped in the future by a fast sender clock is not
+    # receipt evidence either; it must not keep the tracker fresh
     hass.bus.async_fire(
         EVENT_MESHTASTIC_API_POSITION,
         {
             "config_entry_id": entry.entry_id,
             "node": PEER_NUM,
-            "data": {**POSITION, "time": int(dt_util.utcnow().timestamp())},
+            "data": {**POSITION, "time": int((dt_util.utcnow() + timedelta(days=1)).timestamp())},
+        },
+    )
+    await hass.async_block_till_done()
+    assert _tracker_state(hass, entry, PEER_NUM) == STATE_UNKNOWN
+    assert entry.runtime_data.coordinator.data[PEER_NUM]["lastHeard"] == int(heard_at.timestamp())
+
+    # a live position packet recovers it, judged by the packet's rxTime
+    hass.bus.async_fire(
+        EVENT_MESHTASTIC_API_PACKET,
+        {
+            "config_entry_id": entry.entry_id,
+            "node": PEER_NUM,
+            "data": {
+                "from": PEER_NUM,
+                "rxTime": int(dt_util.utcnow().timestamp()),
+                "decoded": {"portnum": "POSITION_APP"},
+            },
         },
     )
     await hass.async_block_till_done()
@@ -301,6 +321,80 @@ async def test_replayed_telemetry_packet_does_not_refresh_but_live_repeat_does(
         )
         await hass.async_block_till_done()
         assert (_tracker_state(hass, entry, PEER_NUM) != STATE_UNKNOWN) is expected_known
+
+
+async def test_future_rx_time_is_clamped_to_receipt(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    """A gateway clock running fast must not keep a tracker fresh for the skew plus two hours."""
+    heard_at = dt_util.utcnow() - timedelta(hours=3)
+    fake_client.nodes[PEER_NUM] = make_node(PEER_NUM, "Peer", position=POSITION, lastHeard=int(heard_at.timestamp()))
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _tracker_state(hass, entry, PEER_NUM) == STATE_UNKNOWN
+
+    before = int(time.time())
+    hass.bus.async_fire(
+        EVENT_MESHTASTIC_API_PACKET,
+        {
+            "config_entry_id": entry.entry_id,
+            "node": PEER_NUM,
+            "data": {
+                "from": PEER_NUM,
+                "rxTime": before + 86400,
+                "decoded": {"portnum": "TEXT_MESSAGE_APP"},
+            },
+        },
+    )
+    await hass.async_block_till_done()
+    last_heard = entry.runtime_data.coordinator.data[PEER_NUM]["lastHeard"]
+    assert before <= last_heard <= int(time.time())
+    assert _tracker_state(hass, entry, PEER_NUM) not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
+
+
+async def test_replayed_status_without_rx_time_does_not_refresh(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    """
+    Firmware also replays stored node status after a reconnect.
+
+    When the stored last_heard is not a wall-clock time the replay carries
+    no rxTime at all; receipt alone must not mark the node heard now.
+    """
+    heard_at = dt_util.utcnow() - timedelta(hours=3)
+    fake_client.nodes[PEER_NUM] = make_node(PEER_NUM, "Peer", position=POSITION, lastHeard=int(heard_at.timestamp()))
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _tracker_state(hass, entry, PEER_NUM) == STATE_UNKNOWN
+
+    hass.bus.async_fire(
+        EVENT_MESHTASTIC_API_PACKET,
+        {
+            "config_entry_id": entry.entry_id,
+            "node": PEER_NUM,
+            "data": {"from": PEER_NUM, "decoded": {"portnum": "NODE_STATUS_APP"}},
+        },
+    )
+    await hass.async_block_till_done()
+    assert _tracker_state(hass, entry, PEER_NUM) == STATE_UNKNOWN
+    assert entry.runtime_data.coordinator.data[PEER_NUM]["lastHeard"] == int(heard_at.timestamp())
+
+
+async def test_future_snapshot_last_heard_is_clamped(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    """A node DB lastHeard ahead of this clock is clamped on refresh, not kept as-is."""
+    fake_client.nodes[PEER_NUM] = make_node(
+        PEER_NUM,
+        "Peer",
+        position=POSITION,
+        lastHeard=int((dt_util.utcnow() + timedelta(days=1)).timestamp()),
+    )
+    before = int(time.time())
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    last_heard = entry.runtime_data.coordinator.data[PEER_NUM]["lastHeard"]
+    assert before <= last_heard <= int(time.time())
 
 
 async def test_coordinator_preserves_local_receipt_across_snapshots(
