@@ -8,7 +8,7 @@ import contextlib
 import logging
 import random
 from abc import abstractmethod
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import Any, Self
@@ -134,7 +134,7 @@ class ClientApiConnection:
     ) -> None:
         await self.disconnect()
 
-    async def listen(self, on_start: Coroutine | None = None) -> AsyncIterable[mesh_pb2.FromRadio]:
+    async def listen(self, on_start: Coroutine | None = None) -> AsyncGenerator[mesh_pb2.FromRadio, None]:
         if not self.is_connected:
             if on_start is not None:
                 on_start.close()
@@ -234,20 +234,34 @@ class ClientApiConnection:
             msg = "Heartbeat failed"
             raise ClientApiConnectionInterruptedError(msg)
 
+    def next_want_config_id(self, minimal: bool = False) -> int:  # noqa: FBT001, FBT002
+        """Allocate the want_config_id for a configuration request, before it is sent."""
+        if minimal:
+            return self._CONFIG_ID_MINIMAL
+        # not using 0 as config id as it is default for config_complete_id
+        want_config_id = random.randint(1, 0xFFFFFFFF)  # noqa: S311
+        if want_config_id == self._CONFIG_ID_MINIMAL:
+            want_config_id += 1
+        return want_config_id
+
+    async def send_want_config(self, want_config_id: int) -> None:
+        """
+        Ask the radio for its configuration under an allocated want_config_id.
+
+        The caller must already be listening for the reply and must register
+        its interest in the id before sending: this only sends the request, so
+        a caller whose packet loop owns the stream can watch that stream for
+        the matching config_complete_id instead of opening a second consumer
+        that would race the loop applying the same records.
+        """
+        await self.send_packet(mesh_pb2.ToRadio(want_config_id=want_config_id))
+
     async def request_config(
         self,
         minimal: bool = False,  # noqa: FBT001, FBT002
         on_packet: Callable[[mesh_pb2.FromRadio], Awaitable[None]] | None = None,
     ) -> bool:
-        start_config_packet = mesh_pb2.ToRadio()
-
-        if minimal:
-            start_config_packet.want_config_id = self._CONFIG_ID_MINIMAL
-        else:
-            # not using 0 as config id as it is default for config_complete_id
-            start_config_packet.want_config_id = random.randint(1, 0xFFFFFFFF)  # noqa: S311
-            if start_config_packet.want_config_id == self._CONFIG_ID_MINIMAL:
-                start_config_packet.want_config_id += 1
+        start_config_packet = mesh_pb2.ToRadio(want_config_id=self.next_want_config_id(minimal))
 
         async for packet in self.listen(on_start=self.send_packet(start_config_packet)):
             if on_packet is not None:
