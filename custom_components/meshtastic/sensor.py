@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime as dt
 import typing
+from collections import Counter
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -41,6 +42,8 @@ from homeassistant.const import (
     UnitOfTime,
     UnitOfVolumetricFlux,
 )
+from homeassistant.helpers.event import async_call_later
+from homeassistant.util import dt as dt_util
 
 from . import LOGGER, helpers
 from .entity import MeshtasticNodeEntity
@@ -49,7 +52,7 @@ from .field_metadata import device_role_attributes
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
-    from homeassistant.core import HomeAssistant
+    from homeassistant.core import CALLBACK_TYPE, HomeAssistant
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
     from homeassistant.helpers.typing import StateType
 
@@ -58,6 +61,76 @@ if TYPE_CHECKING:
 
 
 PARALLEL_UPDATES = 0
+
+# Firmware counts a node online for two hours after it was last heard
+# (NUM_ONLINE_SECS in NodeDB.cpp); the list behind the count uses the same window.
+ONLINE_NODE_WINDOW = dt.timedelta(hours=2)
+# The list covers every node in the gateway cache, but coordinator updates only
+# cover selected nodes, so recheck periodically for unselected nodes becoming
+# fresh (or expiring) without a coordinator update.
+ONLINE_NODE_RECHECK = dt.timedelta(minutes=5)
+# On a busy public mesh the list could hold a couple of hundred entries,
+# rebuilt on every update and pushed to every frontend; cap it at the most
+# recently heard. The count itself stays firmware's, uncapped.
+ONLINE_NODE_LIST_MAX = 50
+# The last-heard times come from the gateway's clock, Home Assistant's window
+# from its own. Allow small clock skew between them, but do not list a time
+# well in the future yet. Expiry still uses the reported time, so a gateway
+# clock running ahead can keep a node listed past two hours after it was heard.
+ONLINE_NODE_CLOCK_SKEW = dt.timedelta(minutes=5)
+
+
+def _online_node_names(online: list[dict[str, Any]]) -> list[str]:
+    """
+    Name each listed node, telling duplicates apart with their node id.
+
+    Long names are not unique on a mesh, so nodes that share one carry their id,
+    the same convention as the notify entities; a unique name stays plain.
+    """
+    names = [node["long_name"] or node["short_name"] or node["node_id"] for node in online]
+    with_id = [f"{name} ({node['node_id']})" for name, node in zip(names, online, strict=True)]
+    # repeated because a name can itself read like another node's name with its id
+    while True:
+        counts = Counter(names)
+        alike = [index for index, name in enumerate(names) if counts[name] > 1 and name != with_id[index]]
+        if not alike:
+            return names
+        for index in alike:
+            names[index] = with_id[index]
+
+
+def _online_node_attributes(nodes: Mapping[int, Mapping[str, Any]], now: dt.datetime) -> dict[str, Any]:
+    """List the nodes heard within the online window, most recently heard first."""
+    online: list[tuple[dt.datetime, dict[str, Any]]] = []
+    for node_id, node_info in nodes.items():
+        last_heard = node_info.get("lastHeard")
+        if not isinstance(last_heard, int | float) or not last_heard:
+            continue
+        heard_at = dt.datetime.fromtimestamp(last_heard, tz=dt.UTC)
+        if now - heard_at >= ONLINE_NODE_WINDOW or heard_at - now > ONLINE_NODE_CLOCK_SKEW:
+            continue
+        user = node_info.get("user") or {}
+        online.append(
+            (
+                heard_at,
+                {
+                    "node_id": f"!{node_id:08x}",
+                    "num": node_id,
+                    "short_name": user.get("shortName"),
+                    "long_name": user.get("longName"),
+                    "last_heard": heard_at.isoformat(),
+                },
+            )
+        )
+    # node number breaks last-heard ties, so the order (and who makes the cap) does not
+    # depend on the gateway DB's iteration order
+    online.sort(key=lambda item: item[1]["num"])
+    online.sort(key=lambda item: item[0], reverse=True)
+    listed = [node for _heard_at, node in online[:ONLINE_NODE_LIST_MAX]]
+    return {
+        "online_nodes": listed,
+        "online_node_names": _online_node_names(listed),
+    }
 
 
 def _build_sensors(nodes: Mapping[int, Mapping[str, Any]], runtime_data: MeshtasticData) -> Iterable[MeshtasticSensor]:
@@ -99,9 +172,13 @@ class MeshtasticSensor(MeshtasticNodeEntity, SensorEntity):
         node_id: int,
     ) -> None:
         super().__init__(coordinator, gateway, node_id, SENSOR_DOMAIN, entity_description)
-        if entity_description.attributes_fn is not None:
-            # known already; without this the attributes wait for the next coordinator update
-            self._attr_extra_state_attributes = entity_description.attributes_fn(self)
+        self._cancel_online_expiry: CALLBACK_TYPE | None = None
+        self.online_attributes_now: dt.datetime | None = None
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        # The coordinator already holds the data; don't show unknown until the next update.
+        self._async_update_attrs()
 
     @callback
     def _async_update_attrs(self) -> None:
@@ -110,12 +187,68 @@ class MeshtasticSensor(MeshtasticNodeEntity, SensorEntity):
         self._attr_available = self._attr_native_value is not None
         if self.entity_description.attributes_fn is not None:
             self._attr_extra_state_attributes = self.entity_description.attributes_fn(self)
+        # Only the gateway's Online Nodes sensor carries the peer list (it has
+        # the attributes_fn); a remote node's sensor keeps its count and no timer.
+        if self.entity_description.key == "stats_nodes_online" and self.entity_description.attributes_fn is not None:
+            self._schedule_online_expiry()
+
+    @callback
+    def _schedule_online_expiry(self, *, recheck_only: bool = False) -> None:
+        """Refresh when the next listed node leaves the online window, even if nothing is heard."""
+        if self._cancel_online_expiry is not None:
+            self._cancel_online_expiry()
+            self._cancel_online_expiry = None
+        if getattr(self, "hass", None) is None:
+            return
+        online = [] if recheck_only else self._attr_extra_state_attributes.get("online_nodes", [])
+        now = self.online_attributes_now or dt_util.utcnow()
+        delay = ONLINE_NODE_RECHECK.total_seconds()
+        if online:
+            next_expiry = min(dt.datetime.fromisoformat(node["last_heard"]) + ONLINE_NODE_WINDOW for node in online)
+            delay = min(delay, max((next_expiry - now).total_seconds(), 0) + 1)
+        self._cancel_online_expiry = async_call_later(self.hass, delay, self._online_node_expired)
+
+    @callback
+    def _online_node_expired(self, now: dt.datetime) -> None:
+        self._cancel_online_expiry = None
+        # Recompute as of the expiry moment the timer was armed for.
+        self.online_attributes_now = now
+        try:
+            if self._can_update_attrs():
+                self._async_update_attrs()
+            else:
+                # A rebuilt snapshot can omit the gateway; reading its count
+                # would raise, and the list must resume when it rejoins.
+                self._schedule_online_expiry(recheck_only=True)
+        finally:
+            self.online_attributes_now = None
+        if self.platform is not None:
+            self.async_write_ha_state()
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self._cancel_online_expiry is not None:
+            self._cancel_online_expiry()
+            self._cancel_online_expiry = None
+        await super().async_will_remove_from_hass()
 
     @property
     def available(self) -> bool:
         return super().available and (
             self._attr_available if self.entity_description.key.startswith("environment_") else True
         )
+
+
+class MeshtasticOnlineNodesSensor(MeshtasticSensor):
+    """
+    The Online Nodes count, with the peer list behind it kept out of Recorder.
+
+    The list names identifiable peers; Recorder stores the count only, while the
+    live attributes still reach the UI and automations. This must be a subclass:
+    Home Assistant combines _unrecorded_attributes when the class is created, so
+    setting it per instance would have no effect.
+    """
+
+    _unrecorded_attributes = frozenset({"online_nodes", "online_node_names"})
 
 
 def _build_node_sensors(
@@ -341,7 +474,19 @@ def _build_local_stats_sensors(
 ) -> Iterable[MeshtasticSensor]:
     coordinator = runtime_data.coordinator
     gateway = runtime_data.client.get_own_node()
+    gateway_num = runtime_data.gateway_node.get("num")
     nodes_with_local_stats = {node_id: node_info for node_id, node_info in nodes.items() if "localStats" in node_info}
+
+    def online_attributes(device: MeshtasticSensor) -> dict[str, Any]:
+        # The gateway-only decision is made when the sensor is built; a
+        # reconnect can land on a different radio while the previous gateway
+        # record remains, and its peer list is not this entity's to publish.
+        if runtime_data.client.get_own_node().get("num") != device.node_id:
+            return {"online_nodes": [], "online_node_names": []}
+        return _online_node_attributes(
+            runtime_data.client.get_nodes_view(),
+            device.online_attributes_now or dt_util.utcnow(),
+        )
 
     entities = []
     try:
@@ -454,7 +599,9 @@ def _build_local_stats_sensors(
         ]
 
         entities += [
-            MeshtasticSensor(
+            # The peer list is the gateway's node DB, so only its sensor carries
+            # it; a remote node reporting local stats keeps its existing count.
+            (MeshtasticOnlineNodesSensor if node_id == gateway_num else MeshtasticSensor)(
                 coordinator=coordinator,
                 entity_description=MeshtasticSensorEntityDescription(
                     key="stats_nodes_online",
@@ -463,6 +610,9 @@ def _build_local_stats_sensors(
                     value_fn=lambda device: (
                         device.coordinator.data[device.node_id].get("localStats", {}).get("numOnlineNodes", None)
                     ),
+                    # The count is firmware's, over the whole node DB, so the list is too:
+                    # every known node heard within the window, selected or not.
+                    attributes_fn=online_attributes if node_id == gateway_num else None,
                 ),
                 gateway=gateway,
                 node_id=node_id,
