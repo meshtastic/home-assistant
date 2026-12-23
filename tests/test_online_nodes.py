@@ -253,3 +253,38 @@ async def test_unselected_node_appears_on_recheck_when_list_empty(
     state = hass.states.get(entity_id)
     assert state is not None
     assert state.attributes["online_node_names"] == ["Unselected"]
+
+
+async def test_remote_online_nodes_sensor_keeps_count_without_gateway_list(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    """A remote node reporting local stats keeps its own count, not the gateway's peer list."""
+    fake_client.nodes[GATEWAY_NUM] = make_node(
+        GATEWAY_NUM, "Gateway", localStats={"numOnlineNodes": 2, "numTotalNodes": 5}
+    )
+    fake_client.nodes[PEER_NUM] = make_node(
+        PEER_NUM,
+        "Peer",
+        lastHeard=_epoch(dt.timedelta(minutes=10)),
+        localStats={"numOnlineNodes": 7, "numTotalNodes": 9},
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    registry = er.async_get(hass)
+    gateway_id = registry.async_get_entity_id(
+        "sensor", DOMAIN, f"{entry.entry_id}_sensor_{GATEWAY_NUM}_stats_nodes_online"
+    )
+    peer_id = registry.async_get_entity_id("sensor", DOMAIN, f"{entry.entry_id}_sensor_{PEER_NUM}_stats_nodes_online")
+    assert gateway_id is not None
+    assert peer_id is not None
+
+    gateway_state = hass.states.get(gateway_id)
+    assert gateway_state is not None
+    assert gateway_state.attributes["online_node_names"] == ["Peer"]
+
+    peer_state = hass.states.get(peer_id)
+    assert peer_state is not None
+    assert peer_state.state == "7"
+    assert "online_nodes" not in peer_state.attributes
+    assert "online_node_names" not in peer_state.attributes

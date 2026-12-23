@@ -187,7 +187,9 @@ class MeshtasticSensor(MeshtasticNodeEntity, SensorEntity):
         self._attr_available = self._attr_native_value is not None
         if self.entity_description.attributes_fn is not None:
             self._attr_extra_state_attributes = self.entity_description.attributes_fn(self)
-        if self.entity_description.key == "stats_nodes_online":
+        # Only the gateway's Online Nodes sensor carries the peer list (it has
+        # the attributes_fn); a remote node's sensor keeps its count and no timer.
+        if self.entity_description.key == "stats_nodes_online" and self.entity_description.attributes_fn is not None:
             self._schedule_online_expiry()
 
     @callback
@@ -467,6 +469,7 @@ def _build_local_stats_sensors(
 ) -> Iterable[MeshtasticSensor]:
     coordinator = runtime_data.coordinator
     gateway = runtime_data.client.get_own_node()
+    gateway_num = runtime_data.gateway_node.get("num")
     nodes_with_local_stats = {node_id: node_info for node_id, node_info in nodes.items() if "localStats" in node_info}
 
     entities = []
@@ -580,7 +583,9 @@ def _build_local_stats_sensors(
         ]
 
         entities += [
-            MeshtasticOnlineNodesSensor(
+            # The peer list is the gateway's node DB, so only its sensor carries
+            # it; a remote node reporting local stats keeps its existing count.
+            (MeshtasticOnlineNodesSensor if node_id == gateway_num else MeshtasticSensor)(
                 coordinator=coordinator,
                 entity_description=MeshtasticSensorEntityDescription(
                     key="stats_nodes_online",
@@ -591,10 +596,14 @@ def _build_local_stats_sensors(
                     ),
                     # The count is firmware's, over the whole node DB, so the list is too:
                     # every known node heard within the window, selected or not.
-                    attributes_fn=lambda device: _online_node_attributes(
-                        runtime_data.client.get_nodes_view(),
-                        device.online_attributes_now or dt_util.utcnow(),
-                    ),
+                    attributes_fn=(
+                        lambda device: _online_node_attributes(
+                            runtime_data.client.get_nodes_view(),
+                            device.online_attributes_now or dt_util.utcnow(),
+                        )
+                    )
+                    if node_id == gateway_num
+                    else None,
                 ),
                 gateway=gateway,
                 node_id=node_id,
