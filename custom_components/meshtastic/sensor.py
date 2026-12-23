@@ -196,14 +196,14 @@ class MeshtasticSensor(MeshtasticNodeEntity, SensorEntity):
             self._schedule_online_expiry()
 
     @callback
-    def _schedule_online_expiry(self) -> None:
+    def _schedule_online_expiry(self, *, recheck_only: bool = False) -> None:
         """Refresh when the next listed node leaves the online window, even if nothing is heard."""
         if self._cancel_online_expiry is not None:
             self._cancel_online_expiry()
             self._cancel_online_expiry = None
         if getattr(self, "hass", None) is None:
             return
-        online = self._attr_extra_state_attributes.get("online_nodes", [])
+        online = [] if recheck_only else self._attr_extra_state_attributes.get("online_nodes", [])
         now = self.online_attributes_now or dt_util.utcnow()
         delay = ONLINE_NODE_RECHECK.total_seconds()
         if online:
@@ -217,7 +217,12 @@ class MeshtasticSensor(MeshtasticNodeEntity, SensorEntity):
         # Recompute as of the expiry moment the timer was armed for.
         self.online_attributes_now = now
         try:
-            self._async_update_attrs()
+            if self._can_update_attrs():
+                self._async_update_attrs()
+            else:
+                # A rebuilt snapshot can omit the gateway; reading its count
+                # would raise, and the list must resume when it rejoins.
+                self._schedule_online_expiry(recheck_only=True)
         finally:
             self.online_attributes_now = None
         if self.platform is not None:
@@ -475,6 +480,17 @@ def _build_local_stats_sensors(
     gateway_num = runtime_data.gateway_node.get("num")
     nodes_with_local_stats = {node_id: node_info for node_id, node_info in nodes.items() if "localStats" in node_info}
 
+    def online_attributes(device: MeshtasticSensor) -> dict[str, Any]:
+        # The gateway-only decision is made when the sensor is built; a
+        # reconnect can land on a different radio while the previous gateway
+        # record remains, and its peer list is not this entity's to publish.
+        if runtime_data.client.get_own_node().get("num") != device.node_id:
+            return {"online_nodes": [], "online_node_names": []}
+        return _online_node_attributes(
+            runtime_data.client.get_nodes_view(),
+            device.online_attributes_now or dt_util.utcnow(),
+        )
+
     entities = []
     try:
         entities += [
@@ -599,14 +615,7 @@ def _build_local_stats_sensors(
                     ),
                     # The count is firmware's, over the whole node DB, so the list is too:
                     # every known node heard within the window, selected or not.
-                    attributes_fn=(
-                        lambda device: _online_node_attributes(
-                            runtime_data.client.get_nodes_view(),
-                            device.online_attributes_now or dt_util.utcnow(),
-                        )
-                    )
-                    if node_id == gateway_num
-                    else None,
+                    attributes_fn=online_attributes if node_id == gateway_num else None,
                 ),
                 gateway=gateway,
                 node_id=node_id,

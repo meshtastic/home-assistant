@@ -288,3 +288,44 @@ async def test_remote_online_nodes_sensor_keeps_count_without_gateway_list(
     assert peer_state.state == "7"
     assert "online_nodes" not in peer_state.attributes
     assert "online_node_names" not in peer_state.attributes
+
+
+async def test_online_list_not_published_when_connected_radio_changed(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    """A reconnect to a different radio must not publish its peers under the old gateway entity."""
+    entity_id = await _setup_online_sensor(hass, entry, fake_client)
+
+    # The transport reconnects to the peer radio; the old gateway record remains
+    # in the coordinator snapshot, so the entity still updates.
+    fake_client.gateway_num = PEER_NUM
+    entry.runtime_data.coordinator.async_update_listeners()
+    await hass.async_block_till_done()
+
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.attributes["online_node_names"] == []
+    assert state.attributes["online_nodes"] == []
+
+
+async def test_expiry_timer_survives_gateway_missing_from_snapshot(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    """The expiry timer must not raise or stop when a rebuilt snapshot omits the gateway."""
+    entity_id = await _setup_online_sensor(hass, entry, fake_client)
+    fake_client.nodes[PEER_NUM] = make_node(PEER_NUM, "Peer", lastHeard=_epoch(dt.timedelta(hours=1, minutes=59)))
+    entry.runtime_data.coordinator.async_update_listeners()
+    await hass.async_block_till_done()
+
+    gateway_record = entry.runtime_data.coordinator.data.pop(GATEWAY_NUM)
+    async_fire_time_changed(hass, dt_util.utcnow() + dt.timedelta(minutes=2))
+    await hass.async_block_till_done()
+
+    # Gateway rejoins the snapshot; the recheck refreshes the list, Peer expired.
+    entry.runtime_data.coordinator.data[GATEWAY_NUM] = gateway_record
+    async_fire_time_changed(hass, dt_util.utcnow() + dt.timedelta(minutes=8))
+    await hass.async_block_till_done()
+
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.attributes["online_node_names"] == ["Unselected"]
