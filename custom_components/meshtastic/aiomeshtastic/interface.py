@@ -1584,6 +1584,11 @@ class MeshInterface:
                 # the stream ended before the exchange completed, so the node database just cleared
                 # above is only partly rebuilt; signalling readiness would let the coordinator
                 # replace its snapshot with the partial rebuild and strand the omitted nodes.
+                # The packet loop already applied the records this exchange streamed before it
+                # failed. Nothing confirmed them, so discard them; a reconnect that completed
+                # meanwhile has set readiness and owns the database, so it is left alone.
+                if not self._connected_node_ready.is_set():
+                    self._node_database = {}
                 self._logger.debug("Config exchange did not complete, node not ready")
 
     def _add_background_task(self, coro: Awaitable[None], name: str | None = None) -> asyncio.Task:

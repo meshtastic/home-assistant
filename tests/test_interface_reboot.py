@@ -452,6 +452,45 @@ async def test_reconnect_retries_an_incomplete_config_exchange_before_reporting_
     assert states == [ConnectionState.RECONNECTING, ConnectionState.CONNECTED]
 
 
+async def test_an_interrupted_startup_exchange_leaves_no_peers_behind() -> None:
+    """
+    A peer seen only in an interrupted startup exchange must not survive a successful retry.
+
+    The startup packet loop applies the exchange's records live, before it completes. When the
+    stream drops first, those records were never confirmed, so the retry's snapshot must hold
+    only the gateway and Peer B. Simulated radio only.
+    """
+    radio = FakeRadio()
+    radio.incomplete_config_requests = 1
+    radio.config_stream_packets = [
+        [node_packet(0x1111, "Gateway"), node_packet(0x3333, "Peer A")],
+        # the completed retry carries only the gateway and Peer B
+        [node_packet(0x1111, "Gateway"), node_packet(0x4444, "Peer B")],
+    ]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    await interface.start()
+    try:
+        for _ in range(500):
+            if 0x3333 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        # Peer A was applied by the packet loop while the exchange was still unfinished
+        assert 0x3333 in interface._node_database
+        assert not interface._connected_node_ready.is_set()
+
+        # the stream drops before the matching config_complete_id arrives
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        assert radio.config_requests == 2
+        assert 0x3333 not in interface._node_database
+        assert interface._node_database[0x4444]["user"]["longName"] == "Peer B"
+        assert interface._node_database[0x1111]["user"]["longName"] == "Gateway"
+    finally:
+        await interface.stop()
+
+
 async def test_reconnect_exchange_rebuilds_the_node_database(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     A completed reconnect exchange must commit its node records.
