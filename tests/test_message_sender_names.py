@@ -44,6 +44,7 @@ def _client(nodes: dict[int, MeshNode]) -> MeshtasticApiClient:
     client._hass = MagicMock()
     client._config_entry_id = "entry"
     client._interface = SimpleNamespace(connected_node=lambda: {"num": GATEWAY_NUM}, find_node=find_node)
+    client._store_forward_seen = {}
     return client
 
 
