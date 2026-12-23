@@ -259,6 +259,7 @@ class MeshInterface:
         expected_gateway_node_num: int | None = None,
         gateway_identity_conflicted: bool = False,
         on_gateway_key_learned: Callable[[str], None] | None = None,
+        on_gateway_identity_pinned: Callable[[int, str | None], None] | None = None,
     ) -> None:
         """Initialize radio state, packet listeners, and optional MQTT proxy lifecycle state."""
         self._logger = LOGGER.getChild(self.__class__.__name__)
@@ -305,6 +306,7 @@ class MeshInterface:
         self._expected_gateway_node_num = expected_gateway_node_num
         self._gateway_identity_conflicted = gateway_identity_conflicted
         self._on_gateway_key_learned = on_gateway_key_learned
+        self._on_gateway_identity_pinned = on_gateway_identity_pinned
         self._gateway_identity_version = 0
         self._identity_refused = asyncio.Event()
 
@@ -420,6 +422,16 @@ class MeshInterface:
         """Whether a different gateway was refused; terminal for this interface."""
         return self._identity_refused.is_set()
 
+    @property
+    def gateway_identity_version(self) -> int:
+        """Version of the expected gateway identity; bumps whenever the pin changes."""
+        return self._gateway_identity_version
+
+    @property
+    def expected_gateway_identity(self) -> tuple[int | None, str | None]:
+        """The (node number, public key) reconnects are currently judged against."""
+        return self._expected_gateway_node_num, self._expected_gateway_public_key
+
     def _has_expected_gateway_identity(self) -> bool:
         # conflicted persisted evidence is an expected identity too: something
         # must be proven, even though no single number or key is known yet
@@ -491,7 +503,19 @@ class MeshInterface:
                 self._gateway_identity_conflicted,
             ):
                 self._gateway_identity_version += 1
+                self._report_pinned_gateway_identity(proven=proven)
         return matches
+
+    def _report_pinned_gateway_identity(self, *, proven: bool) -> None:
+        # a proven pin (a same-key renumber, say) must reach the entry, or
+        # a reload judges a keyless gateway against the stale number this
+        # interface already moved past
+        if not proven or self._expected_gateway_node_num is None or self._on_gateway_identity_pinned is None:
+            return
+        try:
+            self._on_gateway_identity_pinned(self._expected_gateway_node_num, self._expected_gateway_public_key)
+        except Exception:
+            self._logger.warning("Could not persist the pinned gateway identity", exc_info=True)
 
     def confirm_gateway_identity(self, node_num: int, public_key: str | None) -> None:
         """
@@ -1428,10 +1452,14 @@ class MeshInterface:
         # Once the staged exchange identifies a different gateway, though,
         # nothing from that connection is delivered: the attempt is refused
         # whole when it ends, instead of publishing the replacement meanwhile.
+        # Packets are still staged while mismatched, never discarded: a
+        # confirmation landing mid-exchange can reverse the verdict, and the
+        # commit must then apply the whole exchange, not whatever arrived
+        # after the confirmation.
         self._rejudge_staged_identity_if_stale(exchange)
-        if exchange.identity_mismatched:
-            return
-        if packet.HasField("rebooted") or packet.HasField("mqttClientProxyMessage"):
+        if not exchange.identity_mismatched and (
+            packet.HasField("rebooted") or packet.HasField("mqttClientProxyMessage")
+        ):
             await self._process_connected_node_packets(packet)
             await self._deliver_to_packet_stream_listeners(packet)
             return

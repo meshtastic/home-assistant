@@ -161,7 +161,9 @@ async def test_setup_moves_devices_entities_and_options_to_the_new_numbers(
     await hass.async_block_till_done()
 
     assert entry.state is ConfigEntryState.LOADED
-    assert entry.unique_id == str(NEW_GATEWAY)
+    # devices and entities follow the canonical renumber, but with no old
+    # key to match it is not proof, so the entry's unique id does not move
+    assert entry.unique_id == str(GATEWAY_NUM)
     assert entry.options[CONF_OPTION_FILTER_NODES] == [
         {"id": NEW_GATEWAY, "name": "Gateway", "public_key": GATEWAY_KEY},
         {"id": NEW_PEER, "name": "Peer", "public_key": PEER_KEY},
@@ -1011,7 +1013,8 @@ async def test_a_refused_gateway_renumber_still_moves_the_entry_to_the_new_numbe
     hass: HomeAssistant, fake_client: FakeClient
 ) -> None:
     # the unselected gateway renumbered onto a number whose device already exists; the devices
-    # are not merged, but the entry follows the gateway's number and stores its key
+    # are not merged and its entities follow, but with no old key to match
+    # the renumber is not proof, so the entry's identity does not move
     entry = make_entry({CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY}]})
     entry.add_to_hass(hass)
     device_registry = dr.async_get(hass)
@@ -1059,9 +1062,10 @@ async def test_a_refused_gateway_renumber_still_moves_the_entry_to_the_new_numbe
     # the gateway device is always set up, so its name and serial are refreshed in place
     assert destination.name == "Gateway"
     assert destination.serial_number == f"!{NEW_GATEWAY:08x}"
-    assert destination.via_device_id is None
-    assert entry.unique_id == str(NEW_GATEWAY)
-    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+    # an unproven load does not rewire the occupied device either
+    assert destination.via_device_id == peer_device.id
+    assert entry.unique_id == str(GATEWAY_NUM)
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
     # the entry followed the gateway, so its gateway, channel and messages entities
     # keep their entity ids at the new number; node entities are not merged
     assert (

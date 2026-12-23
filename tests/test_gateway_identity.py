@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from custom_components.meshtastic.aiomeshtastic import MeshInterface
 from custom_components.meshtastic.aiomeshtastic import interface as interface_module
 from custom_components.meshtastic.aiomeshtastic.interface import ConnectionState
-from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2
+from custom_components.meshtastic.aiomeshtastic.protobuf import channel_pb2, mesh_pb2, portnums_pb2
 
 from .test_interface_reboot import (
     FakeRadio,
@@ -997,5 +997,75 @@ async def test_confirmation_mid_exchange_making_it_mismatched_is_rejudged_when_i
         assert interface.identity_refused
         assert interface.connection_state == ConnectionState.FAILED
         assert len(attempts) == 1
+    finally:
+        await interface.stop()
+
+
+async def test_packets_staged_while_mismatched_are_committed_when_confirmation_reverses_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a reconnect identifies a keyless gateway at its renumbered number and
+    # is judged mismatched, so channel and peer records after it are not
+    # delivered; setup then confirms that number mid-exchange and the
+    # completion rejudges it matching. The records staged while mismatched
+    # must be committed, not discarded, or channel settings stay stale and
+    # the new peer is missing from a snapshot reported ready
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = await start_gateway(radio)
+    try:
+        channel = mesh_pb2.FromRadio(channel=channel_pb2.Channel(index=0, role=channel_pb2.Channel.Role.PRIMARY))
+        channel.channel.settings.name = "Renumbered"
+        attempts: list[tuple[list[mesh_pb2.FromRadio], bool, Callable[[], None] | None]] = [
+            (
+                [*gateway_exchange(OTHER_NUM, None), node_packet(PEER_NUM, "New peer"), channel],
+                True,
+                lambda: interface.confirm_gateway_identity(OTHER_NUM, GATEWAY_KEY),
+            )
+        ]
+        scripted_reconnect(radio, attempts)
+
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert not interface.identity_refused
+        assert interface._connected_node_ready.is_set()
+        assert PEER_NUM in interface._node_database
+        channels = interface.connected_node_channels()
+        assert channels is not None
+        assert [c.settings.name for c in channels] == ["Renumbered"]
+    finally:
+        await interface.stop()
+
+
+async def test_same_key_renumber_pin_is_reported_for_persistence(monkeypatch: pytest.MonkeyPatch) -> None:
+    # a same-key renumber on reconnect moves the client's known number;
+    # that pin is reported so the entry can persist it, or a reload would
+    # judge the gateway keyless at its new number against the old one
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    pinned: list[tuple[int, str | None]] = []
+    radio = FakeRadio()
+    radio.config_stream_packets = [gateway_exchange(GATEWAY_NUM, GATEWAY_KEY_BYTES)]
+    interface = MeshInterface(
+        connection=radio,
+        no_nodes=True,
+        enable_mqtt_proxy=False,
+        expected_gateway_public_key=GATEWAY_KEY,
+        expected_gateway_node_num=GATEWAY_NUM,
+        on_gateway_identity_pinned=lambda num, key: pinned.append((num, key)),
+    )
+    await interface.start()
+    try:
+        assert await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+        assert pinned == []
+
+        scripted_reconnect(radio, [(gateway_exchange(OTHER_NUM, GATEWAY_KEY_BYTES), True, None)])
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert not interface.identity_refused
+        assert pinned == [(OTHER_NUM, GATEWAY_KEY)]
+        assert interface.expected_gateway_identity == (OTHER_NUM, GATEWAY_KEY)
     finally:
         await interface.stop()

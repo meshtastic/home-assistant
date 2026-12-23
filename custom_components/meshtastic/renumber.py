@@ -85,11 +85,15 @@ def known_gateway_node_num(hass: HomeAssistant, entry: ConfigEntry) -> int | Non
     unique id may be an endpoint or nothing, and a renumber can leave a numeric
     unique id stale. The gateway's own entities are the next evidence: they are
     created at the number the gateway actually reported at setup. When the two
-    disagree, the number the saved key renumbers to wins; with a saved key the
-    unique id was confirmed alongside it (creation, reconfigure, Supervisor
-    move), so it wins over entities a renumber has not rewritten yet; without
-    one, key saving was gated on the unique id matching, so entities at a
-    different number mean the unique id is the stale half. A selected node
+    disagree and a key is saved, the unique id wins: it was confirmed
+    alongside that key (creation, reconfigure, Supervisor move, a proven
+    renumber), so it is explicit confirmation, where entities are
+    historical evidence a renumber may not have rewritten yet -- entities
+    still sitting at the number the key renumbers to must not override a
+    different number reconfigure just confirmed for that same key, or a
+    keyless reload refuses the gateway reconfigure accepted. Without a
+    saved key, key saving was gated on the unique id matching, so entities
+    at a different number mean the unique id is the stale half. A selected node
     carrying the saved key, then a lone gateway device (selected peers point
     at it as their via device, the gateway itself has none), fill in when
     neither the unique id nor the entities know a number. A lone device does
@@ -117,7 +121,7 @@ def known_gateway_node_num(hass: HomeAssistant, entry: ConfigEntry) -> int | Non
         entity_num = None
     known_num: int | None
     if entity_num is not None and unique_num is not None and entity_num != unique_num:
-        known_num = canonical if canonical in (entity_num, unique_num) else unique_num if saved_key else entity_num
+        known_num = unique_num if saved_key else entity_num
     else:
         known_num = entity_num if entity_num is not None else unique_num
     if known_num is None and saved_key:

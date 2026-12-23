@@ -142,6 +142,7 @@ class MeshtasticApiClient:
         expected_gateway_node_num: int | None = None,
         gateway_identity_conflicted: bool = False,
         on_gateway_key_learned: Callable[[str], None] | None = None,
+        on_gateway_identity_pinned: Callable[[int, str | None], None] | None = None,
     ) -> None:
         self._logger = LOGGER.getChild(self.__class__.__name__)
         self._connected = asyncio.Event()
@@ -180,6 +181,7 @@ class MeshtasticApiClient:
             expected_gateway_node_num=expected_gateway_node_num,
             gateway_identity_conflicted=gateway_identity_conflicted,
             on_gateway_key_learned=on_gateway_key_learned,
+            on_gateway_identity_pinned=on_gateway_identity_pinned,
         )
         self._packet_processor: asyncio.Task | None = None
         self._background_tasks: set[asyncio.Task] = set()
@@ -268,6 +270,14 @@ class MeshtasticApiClient:
 
     def add_connection_state_listener(self, listener: Callable[[ConnectionState], None]) -> Callable[[], None]:
         return self._interface.add_connection_state_listener(listener)
+
+    @property
+    def gateway_identity_version(self) -> int:
+        return self._interface.gateway_identity_version
+
+    @property
+    def expected_gateway_identity(self) -> tuple[int | None, str | None]:
+        return self._interface.expected_gateway_identity
 
     def confirm_gateway_identity(self, node_num: int, public_key: str | None) -> None:
         """Adopt the gateway identity entry setup proved and persisted."""

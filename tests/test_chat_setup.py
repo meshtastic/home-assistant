@@ -44,6 +44,8 @@ class FakeApiClient(FakeClient):
         self.metadata = {}
         self.connection_state = ConnectionState.CONNECTED
         self.state_listeners: list[Callable[[ConnectionState], None]] = []
+        self.gateway_identity_version = 0
+        self.expected_gateway_identity: tuple[int | None, str | None] = (GATEWAY, None)
 
     identity_refused = False
 
@@ -53,6 +55,9 @@ class FakeApiClient(FakeClient):
 
     def confirm_gateway_identity(self, node_num: int, public_key: str | None) -> None:
         self.confirmed_identity = (node_num, public_key)
+        if self.expected_gateway_identity != (node_num, public_key):
+            self.expected_gateway_identity = (node_num, public_key)
+            self.gateway_identity_version += 1
 
     def set_connection_state(self, state: ConnectionState) -> None:
         self.connection_state = state
