@@ -166,7 +166,9 @@ class FakeClient:
             enabled = [i for i in enabled if i in indexes]
         if not enabled:
             return None
-        return f"https://meshtastic.org/e/{'?add=true' if add else ''}#" + "-".join(str(i) for i in enabled)
+        return f"https://meshtastic.org/e/{'?add=true' if add else ''}#" + "-".join(
+            f"{i}{self.channels[i]['settings']['name']}" for i in enabled
+        )
 
     async def async_get_all_nodes(self) -> dict[int, dict[str, Any]]:
         return {
@@ -951,6 +953,40 @@ async def test_websocket_channel_set_permissions(  # noqa: PLR0913
         response = await ws.receive_json()
         assert response["error"]["code"] == "unknown_error"
         assert response["error"]["message"] == "No acknowledgement received"
+    await async_unload_chat(hass, entry)
+
+
+async def test_websocket_channel_set_refuses_a_replaced_channel(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    client = FakeClient()
+    entry = _make_entry(hass, client, require_admin=False, channel_management="admin")
+    await async_setup_chat(hass, entry)
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": "meshtastic/chat/channel", "entry_id": entry.entry_id, "index": 1})
+    opened = (await ws.receive_json())["result"]["url"]
+
+    # both slots are taken by another channel while the editor and the new channel form stay open
+    client.channels[1] = FakeClient._channel(1, "SECONDARY", "New", "AQ==")
+    client.channels[2] = FakeClient._channel(2, "SECONDARY", "Taken", "AQ==")
+    stale = [
+        {"index": 1, "role": "DISABLED", "expected_url": opened},
+        {"index": 1, "name": "Old2", "expected_url": opened},
+        {"index": 2, "role": "SECONDARY", "name": "Mine", "expected_url": None},
+    ]
+    command = {"type": "meshtastic/chat/channel/set", "entry_id": entry.entry_id}
+    for message_id, change in enumerate(stale, 2):
+        await ws.send_json({"id": message_id, **command, **change})
+        response = await ws.receive_json()
+        assert response["error"]["code"] == "invalid_format"
+        assert "changed since it was opened" in response["error"]["message"]
+    assert client.written_channels == []
+
+    current = client.channel_url([1], add=True)
+    await ws.send_json({"id": 5, **command, "index": 1, "role": "DISABLED", "expected_url": current})
+    assert (await ws.receive_json())["success"]
+    await ws.send_json({"id": 6, **command, "index": 1, "name": "Mine", "expected_url": None})
+    assert (await ws.receive_json())["success"]
     await async_unload_chat(hass, entry)
 
 

@@ -695,7 +695,8 @@ channel list gets a **+** to create a channel in a free slot.
   shared on the channel.
 - Edit: rename, change the key, the MQTT flags or the position precision; disable a secondary channel (the stored
   history stays). Every change is summarised in a confirmation dialog before it is sent, and the gateway applies it
-  immediately without a reboot.
+  immediately without a reboot. If the slot holds a different channel by then, nothing is changed and you are asked
+  to open the channel again.
 - The primary channel can be renamed and its flags changed, but its key and role stay as they are: a wrong primary
   key cuts the gateway off the mesh, so that change is left to the Meshtastic app on the device.
 - Share: the QR code and link contain the channel settings including the key, in the same format the Meshtastic
