@@ -452,6 +452,98 @@ async def test_reconnect_retries_an_incomplete_config_exchange_before_reporting_
     assert states == [ConnectionState.RECONNECTING, ConnectionState.CONNECTED]
 
 
+async def test_an_interrupted_startup_exchange_leaves_no_peers_behind() -> None:
+    """
+    A peer seen only in an interrupted startup exchange must not survive a successful retry.
+
+    The startup packet loop applies the exchange's records live, before it completes. When the
+    stream drops first, those records were never confirmed, so the retry's snapshot must hold
+    only the gateway and Peer B. Simulated radio only.
+    """
+    radio = FakeRadio()
+    radio.incomplete_config_requests = 1
+    radio.config_stream_packets = [
+        [node_packet(0x1111, "Gateway"), node_packet(0x3333, "Peer A")],
+        # the completed retry carries only the gateway and Peer B
+        [node_packet(0x1111, "Gateway"), node_packet(0x4444, "Peer B")],
+    ]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    await interface.start()
+    try:
+        for _ in range(500):
+            if 0x3333 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        # Peer A was applied by the packet loop while the exchange was still unfinished
+        assert 0x3333 in interface._node_database
+        assert not interface._connected_node_ready.is_set()
+
+        # the stream drops before the matching config_complete_id arrives
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        assert radio.config_requests == 2
+        assert 0x3333 not in interface._node_database
+        assert interface._node_database[0x4444]["user"]["longName"] == "Peer B"
+        assert interface._node_database[0x1111]["user"]["longName"] == "Gateway"
+    finally:
+        await interface.stop()
+
+
+async def test_a_reconnect_that_commits_before_the_startup_exchange_returns_drops_its_peers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A startup peer must not survive a reconnect that commits before the interrupted startup exchange returns.
+
+    The stream failure fails the startup wait, but the reconnect commits and sets readiness first.
+    Peer A, applied by the packet loop during the unfinished startup exchange, was never confirmed,
+    so the reconnect's commit must start from an empty database. Simulated radio only.
+    """
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    interface._is_running.set()
+    startup = asyncio.create_task(interface._start_config())
+    try:
+        for _ in range(500):
+            if interface._pending_config_completions:
+                break
+            await asyncio.sleep(0.01)
+        startup_completion = next(iter(interface._pending_config_completions.values()))
+        # the packet loop applied Peer A while the startup exchange was still unfinished
+        interface._apply_node_info_record(node_packet(0x3333, "Peer A"))
+
+        def stream_drops_and_retry_commits() -> None:
+            # the drop fails the startup wait; the retry's commit runs before the startup coroutine resumes
+            startup_completion.set_result(False)
+
+        scripted_reconnect(
+            radio,
+            [
+                (
+                    [node_packet(0x1111, "Gateway"), node_packet(0x4444, "Peer B")],
+                    True,
+                    stream_drops_and_retry_commits,
+                )
+            ],
+        )
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await asyncio.wait_for(startup, timeout=5)
+        await settle()
+
+        assert interface._connected_node_ready.is_set()
+        assert 0x3333 not in interface._node_database
+        assert interface._node_database[0x4444]["user"]["longName"] == "Peer B"
+        assert interface._node_database[0x1111]["user"]["longName"] == "Gateway"
+    finally:
+        if not startup.done():
+            startup.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await startup
+
+
 async def test_reconnect_exchange_rebuilds_the_node_database(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     A completed reconnect exchange must commit its node records.

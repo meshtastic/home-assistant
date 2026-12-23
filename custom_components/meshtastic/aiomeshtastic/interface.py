@@ -1511,6 +1511,12 @@ class MeshInterface:
                     timeout=_CONFIG_EXCHANGE_TIMEOUT_S,
                 )
                 if configured:
+                    # Without readiness, the database holds only what a startup exchange the stream cut
+                    # short applied live. Nothing confirmed those records, so the commit starts from an
+                    # empty database. Readiness set means the database is a confirmed snapshot, which
+                    # the commit merges into so previously confirmed peers survive a normal reconnect.
+                    if not self._connected_node_ready.is_set():
+                        self._node_database = {}
                     await self._commit_staged_reconnect_packets(staged)
             except asyncio.CancelledError:
                 # stop() cancels whoever drives the reconnect; swallowing it
