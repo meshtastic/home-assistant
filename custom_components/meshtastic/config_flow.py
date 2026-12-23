@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, cast
 import homeassistant.helpers.config_validation as cv
 import probatio as vol
 from homeassistant import config_entries, data_entry_flow
+from homeassistant.const import CONF_PORT
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, IntegrationError
 from homeassistant.helpers.selector import (
@@ -31,6 +32,7 @@ from .const import (
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
     CONF_CONNECTION_TYPE,
+    CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_ADD_ANOTHER_NODE,
     CONF_OPTION_CHAT,
     CONF_OPTION_CHAT_CHANNEL_MANAGEMENT,
@@ -56,6 +58,8 @@ from .const import (
     CONF_OPTION_NOTIFY_PLATFORM_NODES,
     CONF_OPTION_NOTIFY_PLATFORM_NODES_DEFAULT,
     CONF_OPTION_TCP_PROXY,
+    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
+    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT,
     CONF_OPTION_TCP_PROXY_ENABLE,
     CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT,
     CONF_OPTION_TCP_PROXY_PORT,
@@ -65,6 +69,7 @@ from .const import (
     CURRENT_CONFIG_VERSION_MAJOR,
     DOMAIN,
     LOGGER,
+    ZEROCONF_PROXY_PROPERTY,
     ConfigOptionNotifyPlatformNodes,
     ConnectionType,
 )
@@ -73,12 +78,13 @@ from .renumber import is_same_gateway, node_public_key
 if TYPE_CHECKING:
     import asyncio
     from collections.abc import Callable, Mapping
-    from typing import Any
+    from typing import Any, Self
 
     from habluetooth import BluetoothServiceInfo
     from homeassistant.components.usb import UsbServiceInfo
     from homeassistant.config_entries import ConfigEntry, ConfigFlowResult
     from homeassistant.core import HomeAssistant
+    from homeassistant.helpers.service_info.hassio import HassioServiceInfo
     from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
 _LOGGER = LOGGER.getChild(__name__)
@@ -97,7 +103,7 @@ def _step_user_data_connection_tcp_schema_factory(host: str | None = "", port: i
     return vol.Schema(
         {
             vol.Required(CONF_CONNECTION_TCP_HOST, default=host): cv.string,
-            vol.Required(CONF_CONNECTION_TCP_PORT, default=port or TcpConnection.DEFAULT_TCP_PORT): cv.positive_int,
+            vol.Required(CONF_CONNECTION_TCP_PORT, default=port or TcpConnection.DEFAULT_TCP_PORT): cv.port,
         }
     )
 
@@ -211,9 +217,18 @@ def _build_meshtastic_tcp_schema(
                 default=options.get(CONF_OPTION_TCP_PROXY_ENABLE, CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT),
             ): cv.boolean,
             vol.Required(
+                CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
+                default=options.get(
+                    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
+                    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT,
+                ),
+            ): cv.boolean,
+            vol.Required(
                 CONF_OPTION_TCP_PROXY_PORT,
-                default=options.get(CONF_OPTION_TCP_PROXY_PORT, CONF_OPTION_TCP_PROXY_PORT_DEFAULT),
-            ): cv.positive_int,
+                # a stored 0 predates cv.port and already means the default
+                # port to the server; show that effective port, not 0
+                default=options.get(CONF_OPTION_TCP_PROXY_PORT) or CONF_OPTION_TCP_PROXY_PORT_DEFAULT,
+            ): cv.port,
         }
     )
 
@@ -292,18 +307,21 @@ async def validate_tcp_proxy_port(hass: HomeAssistant, config_entry: ConfigEntry
         ]
     other_tcp_proxies = [e.options.get(CONF_OPTION_TCP_PROXY, {}) for e in other_active_entries]
 
+    # a stored 0 predates cv.port and already means the default port to
+    # the server, so conflicts and changes are judged on effective ports
     other_ports = {
-        c.get(CONF_OPTION_TCP_PROXY_PORT, CONF_OPTION_TCP_PROXY_PORT_DEFAULT)
+        c.get(CONF_OPTION_TCP_PROXY_PORT) or CONF_OPTION_TCP_PROXY_PORT_DEFAULT
         for c in other_tcp_proxies
         if c.get(CONF_OPTION_TCP_PROXY_ENABLE, CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT)
     }
 
-    port = data[CONF_OPTION_TCP_PROXY].get(CONF_OPTION_TCP_PROXY_PORT, CONF_OPTION_TCP_PROXY_PORT_DEFAULT)
+    port = data[CONF_OPTION_TCP_PROXY].get(CONF_OPTION_TCP_PROXY_PORT) or CONF_OPTION_TCP_PROXY_PORT_DEFAULT
     if port in other_ports:
         return False
 
-    port_changed = config_entry is None or port != config_entry.options.get(CONF_OPTION_TCP_PROXY, {}).get(
-        CONF_OPTION_TCP_PROXY_PORT, CONF_OPTION_TCP_PROXY_PORT_DEFAULT
+    port_changed = config_entry is None or port != (
+        config_entry.options.get(CONF_OPTION_TCP_PROXY, {}).get(CONF_OPTION_TCP_PROXY_PORT)
+        or CONF_OPTION_TCP_PROXY_PORT_DEFAULT
     )
     if port_changed:
         try:
@@ -341,9 +359,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult | None:
         try:
             assert user_input is not None  # noqa: S101 - data.update(None) below would raise
-            data = dict(self.data)
-            data.update(user_input)
-            gateway_node, nodes = await validate_input_for_connection(self.hass, data, no_nodes=no_full_load)
+            self.data.update(user_input)
+            gateway_node, nodes = await validate_input_for_connection(self.hass, dict(self.data), no_nodes=no_full_load)
         except CannotConnectError:
             errors["base"] = "cannot_connect"
         except Exception:
@@ -351,12 +368,16 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors["base"] = "unknown"
         else:
             # Checks that the device is actually unique, otherwise abort
-            await self.async_set_unique_id(str(gateway_node["num"]))
-            self._abort_if_unique_id_configured(updates=user_input)
+            entry = await self.async_set_unique_id(str(gateway_node["num"]))
+            updates = (
+                self._supervisor_connection_updates(entry, gateway_node)
+                if self.source == config_entries.SOURCE_HASSIO
+                else user_input
+            )
+            self._abort_if_unique_id_configured(updates=updates)
 
             self.gateway_node = gateway_node
             self.nodes = nodes
-            self.data.update(user_input)
             self.options = {CONF_OPTION_FILTER_NODES: []}
 
             # Now call the second step but set user_input to None for the first time to force data entry in step 2
@@ -471,9 +492,86 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    def is_matching(self, other_flow: Self) -> bool:
+        """Keep matching the app endpoint after the unique ID becomes the node number."""
+        return self.source == other_flow.source == config_entries.SOURCE_HASSIO and self.data == other_flow.data
+
+    def _supervisor_connection_updates(
+        self, entry: ConfigEntry | None, gateway: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Only move an existing TCP entry after confirming its identity."""
+        key = node_public_key(gateway)
+        if entry is None:
+            # When both the number and address changed, let the user select the entry to move.
+            if key and any(
+                candidate.data.get(CONF_CONNECTION_TYPE) == ConnectionType.TCP.value
+                and _known_gateway_identity(candidate)[1] == key
+                for candidate in self._async_current_entries()
+            ):
+                raise data_entry_flow.AbortFlow(reason="gateway_renumbered")
+            return None
+
+        if entry.data.get(CONF_CONNECTION_TYPE) != ConnectionType.TCP.value:
+            return None
+        known_num, known_key = _known_gateway_identity(entry)
+        if (known_key and key != known_key) or (not known_key and known_num != gateway["num"]):
+            raise data_entry_flow.AbortFlow(reason="different_device")
+        # The confirmation form has no fields. Use the validated endpoint.
+        return self.data
+
+    async def async_step_hassio(self, discovery_info: HassioServiceInfo) -> ConfigFlowResult:
+        """Offer the TCP gateway served by a Supervisor app."""
+        # Supervisor assigns the internal hostname. Ignore any host in the app's payload.
+        host = discovery_info.slug.replace("_", "-")
+        try:
+            port = cv.port(discovery_info.config.get(CONF_PORT, TcpConnection.DEFAULT_TCP_PORT))
+        except vol.Invalid:
+            return self.async_abort(reason="invalid_discovery_port")
+
+        self.data = {
+            CONF_CONNECTION_TYPE: ConnectionType.TCP.value,
+            CONF_CONNECTION_TCP_HOST: host,
+            CONF_CONNECTION_TCP_PORT: port,
+        }
+        self.context["title_placeholders"] = {"name": discovery_info.name}
+
+        if self.hass.config_entries.flow.async_has_matching_flow(self):
+            return self.async_abort(reason="already_in_progress", translation_domain="homeassistant")
+
+        # Use the endpoint until confirmation gives us the gateway's node number.
+        await self.async_set_unique_id(f"{host}:{port}")
+        self._abort_if_unique_id_configured()
+        return await self.async_step_hassio_confirm()
+
+    async def async_step_hassio_confirm(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Wait for confirmation before taking the radio's single client connection."""
+        # A manual setup may have finished while the discovery card was open.
+        self._async_abort_entries_match(self.data)
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            result = await self._handle_connection_user_input(errors, user_input)
+            if result is not None:
+                return result
+
+        return self.async_show_form(
+            step_id="hassio_confirm",
+            data_schema=vol.Schema({}),
+            description_placeholders={
+                "name": self.context["title_placeholders"]["name"],
+                "host": self.data[CONF_CONNECTION_TCP_HOST],
+                "port": str(self.data[CONF_CONNECTION_TCP_PORT]),
+            },
+            errors=errors,
+        )
+
     async def async_step_zeroconf(self, discovery_info: ZeroconfServiceInfo) -> ConfigFlowResult:
         self._zeroconf_discovery_info = discovery_info
         if discovery_info.type == "_http._tcp.local." and discovery_info.name != "Meshtastic._http._tcp.local.":
+            return self.async_abort(reason="not_meshtastic_device")
+
+        # A TCP proxy advertises itself like a radio so apps can find it;
+        # it is not a new gateway, including another instance's proxy.
+        if discovery_info.properties.get(ZEROCONF_PROXY_PROPERTY):
             return self.async_abort(reason="not_meshtastic_device")
 
         if discovery_info.type == "_meshtastic._tcp.local.":
@@ -529,6 +627,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 port=self.data.get(CONF_CONNECTION_TCP_PORT, None),
             ),
             description_placeholders=self.context["title_placeholders"],
+            errors=errors,
         )
 
     async def async_step_usb(self, discovery_info: UsbServiceInfo) -> ConfigFlowResult:
@@ -583,6 +682,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 device=self.data.get(CONF_CONNECTION_SERIAL_PORT, ""),
             ),
             description_placeholders=self.context["title_placeholders"],
+            errors=errors,
         )
 
     async def async_step_node(
@@ -742,7 +842,7 @@ def _known_gateway_identity(entry: ConfigEntry) -> tuple[int | None, str | None]
     known_num = live_node.get("num") if live_node else None
     if known_num is None and entry.unique_id and entry.unique_id.isdigit():
         known_num = int(entry.unique_id)
-    known_key = node_public_key(live_node)
+    known_key = node_public_key(live_node) or entry.data.get(CONF_GATEWAY_PUBLIC_KEY)
     if known_key is None:
         known_key = next(
             (el.get("public_key") for el in entry.options.get(CONF_OPTION_FILTER_NODES, []) if el["id"] == known_num),

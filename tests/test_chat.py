@@ -246,6 +246,7 @@ def _make_entry(hass: HomeAssistant, client: FakeClient, **chat_options: Any) ->
     entry.add_to_hass(hass)
     entry.runtime_data = SimpleNamespace(
         client=client,
+        coordinator=SimpleNamespace(gateway_available=True, async_add_listener=lambda _listener: lambda: None),
         gateway_node={"num": GATEWAY, "user": {"id": "!00004904", "longName": "Home Gateway", "shortName": "4904"}},
     )
     return entry
@@ -1080,8 +1081,9 @@ async def test_api_text_message_event_carries_the_signal() -> None:
     client = MeshtasticApiClient.__new__(MeshtasticApiClient)
     client._hass = MagicMock()
     client._config_entry_id = "e1"
-    client._interface = SimpleNamespace(connected_node=lambda: {"num": GATEWAY})
     node = MeshNode(id=ANNA, user_id="!a1b2c3d4", short_name="ANNA", long_name="Anna Hiking")
+    client._interface = SimpleNamespace(connected_node=lambda: {"num": GATEWAY}, find_node=lambda **_kwargs: node)
+    client._store_forward_seen = {}
 
     def packet(reply_id: int = 0, **mesh: Any) -> SimpleNamespace:
         return SimpleNamespace(
@@ -1152,6 +1154,26 @@ async def test_connection_marks_the_packet_as_a_reply() -> None:
     await connection.send_mesh_packet(ANNA, b"hi")
     assert sent[-1].id != 555
     assert sent[-1].decoded.reply_id == 0
+
+
+@pytest.mark.parametrize(("configured", "sent_with"), [(5, 5), (0, 0), (9, 7)])
+async def test_message_without_acknowledgement_uses_the_hop_limit_of_the_radio(configured: int, sent_with: int) -> None:
+    """Firmware fills in a missing limit only when an acknowledgement is requested; else no node would relay it."""
+    sent: list[mesh_pb2.MeshPacket] = []
+
+    class Connection(ClientApiConnection):
+        async def send_packet(self, to_radio: mesh_pb2.ToRadio) -> bool:
+            sent.append(to_radio.packet)
+            return True
+
+    connection = Connection.__new__(Connection)
+    connection._current_packet_id = None
+    interface = MeshInterface(connection=connection)
+    interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY)
+    interface._connected_node_local_config.lora.hop_limit = configured
+
+    await interface.send_text_message("hi")
+    assert (sent[-1].want_ack, sent[-1].hop_limit) == (False, sent_with)
 
 
 async def test_reply_is_sent_with_the_packet_id_and_kept_with_the_quote(

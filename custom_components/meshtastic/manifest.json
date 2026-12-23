@@ -8,7 +8,8 @@
     "usb",
     "logbook",
     "frontend",
-    "http"
+    "http",
+    "network"
   ],
   "bluetooth": [
     {
@@ -23,6 +24,7 @@
   ],
   "codeowners": [
     "@jamesarich",
+    "@bruschill",
     "@broglep"
   ],
   "config_flow": true,

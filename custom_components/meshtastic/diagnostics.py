@@ -15,6 +15,7 @@ from .const import (
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
     CONF_CONNECTION_SERIAL_PORT,
     CONF_CONNECTION_TCP_HOST,
+    CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_FILTER_NODES,
     CONF_OPTION_TCP_PROXY,
     CONF_OPTION_TCP_PROXY_ENABLE,
@@ -42,6 +43,7 @@ TO_REDACT = set(sensitive_json_names()) | {
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
     CONF_CONNECTION_SERIAL_PORT,
+    CONF_GATEWAY_PUBLIC_KEY,
     "public_key",
     "title",
     # public keys: Security config, User and the selected-node options
@@ -102,9 +104,10 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: Meshtas
             "enabled": entry.options.get(CONF_OPTION_TCP_PROXY, {}).get(
                 CONF_OPTION_TCP_PROXY_ENABLE, CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT
             ),
-            "port": entry.options.get(CONF_OPTION_TCP_PROXY, {}).get(
-                CONF_OPTION_TCP_PROXY_PORT, CONF_OPTION_TCP_PROXY_PORT_DEFAULT
-            ),
+            # effective port: a stored 0 listens on the default; the raw
+            # stored value stays verbatim in config_entry.options above
+            "port": entry.options.get(CONF_OPTION_TCP_PROXY, {}).get(CONF_OPTION_TCP_PROXY_PORT)
+            or CONF_OPTION_TCP_PROXY_PORT_DEFAULT,
         },
         "web_client": {
             "enabled": entry.options.get(CONF_OPTION_WEB_CLIENT, {}).get(

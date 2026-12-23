@@ -332,3 +332,35 @@ async def test_environment_sensor_becomes_unavailable_and_recovers(
 
     assert hass.states.get(entity_id).state == "131"
     assert hass.states.get(entity_id).state != "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("short_name", "long_name", "prefix"),
+    [
+        pytest.param("Gate", "Gateway", "gate_", id="plain"),
+        pytest.param("😀", "😀 Base", "b_", id="emoji"),
+        pytest.param("Дом", "Домашний", "dom_", id="cyrillic"),
+        pytest.param("A b", "Gateway", "a_b_", id="space"),
+        pytest.param("A-b.", "Gateway", "a_b_", id="punctuation"),
+        pytest.param("", "", "", id="empty"),
+    ],
+)
+async def test_gateway_name_gives_valid_entity_ids(  # noqa: PLR0913
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    fake_client: FakeClient,
+    caplog: pytest.LogCaptureFixture,
+    short_name: str,
+    long_name: str,
+    prefix: str,
+) -> None:
+    fake_client.nodes[GATEWAY_NUM]["user"].update(shortName=short_name, longName=long_name)
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, f"{entry.entry_id}_sensor_{PEER_NUM}_node_long_name"
+    )
+    assert entity_id == f"sensor.meshtastic_{prefix}{PEER_NUM}_node_long_name"
+    assert "invalid entity ID" not in caplog.text

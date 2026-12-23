@@ -4,6 +4,7 @@
 
 import asyncio
 from asyncio import StreamReader, StreamWriter
+from collections.abc import Callable
 from types import TracebackType
 from typing import Any, Self, cast
 
@@ -89,7 +90,13 @@ class ClientProxyTransport(StreamingClientTransport):
 
 
 class MeshtasticTcpProxy:
-    def __init__(self, interface: MeshInterface, host: str | None = None, port: int | None = None) -> None:
+    def __init__(
+        self,
+        interface: MeshInterface,
+        host: str | None = None,
+        port: int | None = None,
+        on_failure: Callable[[], None] | None = None,
+    ) -> None:
         # per-client live queue -> that client's disconnect event and peer name
         self._clients: dict[asyncio.Queue, tuple[asyncio.Event, str]] = {}
         self._handlers: set[asyncio.Task] = set()
@@ -100,6 +107,7 @@ class MeshtasticTcpProxy:
         self._host = host
         self._port = port or 4403
         self._server: asyncio.Server | None = None
+        self._on_failure = on_failure
 
         self._packet_queue: asyncio.Queue[Any] = asyncio.Queue()
 
@@ -237,3 +245,7 @@ class MeshtasticTcpProxy:
                 self._server.close()
             for disconnect_event, _ in self._clients.values():
                 disconnect_event.set()
+            if self._on_failure is not None:
+                # the listener is gone; let the owner reconcile anything
+                # (such as a discovery record) pointing clients at it
+                self._on_failure()

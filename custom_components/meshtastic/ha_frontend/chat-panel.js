@@ -23,7 +23,10 @@ const MARKER_STYLES = loadStyleSheet("chat-map-marker.css");
 const STORAGE_KEY = "meshtastic-chat";
 const HISTORY_LIMIT = 200;
 const TARGET_REFRESH_MS = 120 * 1000;
+const TARGET_RETRY_MS = 10 * 1000;
 const TOOLTIP_DELAY_MS = 350;
+const OFFLINE_TEXT = "The gateway is not connected. History is still available.";
+const TARGETS_LOADING_TEXT = "Waiting for the channels and nodes of the gateway. History is still available.";
 
 const STATUS_ICONS = {
   sending: { icon: "mdi:clock-outline", label: "Sending" },
@@ -498,6 +501,31 @@ const saveState = (state) => {
   }
 };
 
+// orders of the node list, used in the favourites and in the other nodes; nodes that lack the value go last
+const lastHeard = (n) => n.last_heard || 0;
+const hopsAway = (n) => n.hops_away ?? Number.MAX_SAFE_INTEGER;
+const NODE_SORTS = {
+  activity: { label: "Latest message", short: "Latest", compare: (a, b, lastTs) => lastTs(b) - lastTs(a) || lastHeard(b) - lastHeard(a) },
+  heard: { label: "Recently heard", short: "Heard", compare: (a, b) => lastHeard(b) - lastHeard(a) },
+  hops: { label: "Fewest hops", short: "Hops", compare: (a, b) => hopsAway(a) - hopsAway(b) || lastHeard(b) - lastHeard(a) },
+  name: { label: "Name", short: "Name", compare: (a, b) => String(a.long_name).localeCompare(String(b.long_name)) },
+};
+
+// which nodes a section shows
+const heardWithin = (seconds) => (n) => lastHeard(n) >= Date.now() / 1000 - seconds;
+const NODE_FILTERS = {
+  all: { label: "All nodes", short: "All", test: () => true },
+  hour: { label: "Heard in the last hour", short: "Last hour", test: heardWithin(3600) },
+  day: { label: "Heard in the last 24 hours", short: "Last 24 h", test: heardWithin(86400) },
+  direct: { label: "Direct, no hops", short: "Direct", test: (n) => n.hops_away === 0 },
+  messages: { label: "With messages", short: "Messages", test: (n, lastTs) => lastTs(n) > 0 },
+};
+// the two choices of a section: what it lists and in which order
+const NODE_CHOICES = {
+  filter: { title: "Show", icon: "mdi:filter-variant", options: NODE_FILTERS, initial: "all" },
+  sort: { title: "Sort", icon: "mdi:sort", options: NODE_SORTS, initial: "activity" },
+};
+
 // avatars and map markers get one of 12 colours (hue-0 ... hue-11 in the style sheets), the same one for the same node
 const HUE_COUNT = 12;
 const avatarHue = (seed) => {
@@ -529,10 +557,16 @@ class MeshtasticChatPanel extends HTMLElement {
     this._conversation = null;
     this._messages = new Map(); // `${entryId}|${conversation}` -> message[]
     this._filter = "";
+    this._menu = null; // the open choices, as "section:kind"
     this._showThread = false;
     this._persisted = loadState();
     this._persisted.lastRead = this._persisted.lastRead || {};
     this._refreshTimer = null;
+    this._retryTimer = null;
+    this._loadsStarted = 0;
+    this._loadShown = 0;
+    this._linkChanges = new Map();
+    this._messagesHtml = null;
     this._unsubscribe = null;
     this._initialized = false;
     this._loadError = null;
@@ -634,17 +668,39 @@ class MeshtasticChatPanel extends HTMLElement {
   _stopRefresh() {
     if (this._refreshTimer) window.clearInterval(this._refreshTimer);
     this._refreshTimer = null;
+    window.clearTimeout(this._retryTimer);
   }
 
   async _loadGateways() {
+    this._loadsStarted += 1;
+    const load = this._loadsStarted;
     try {
-      this._gateways = await this._hass.callWS({ type: "meshtastic/chat/gateways" });
+      const gateways = await this._hass.callWS({ type: "meshtastic/chat/gateways" });
+      if (load < this._loadShown) return;
+      this._loadShown = load;
+      for (const gateway of gateways) {
+        gateway.available = gateway.connected ?? gateway.available;
+        if (gateway.targets_loaded === false) {
+          const loaded = this._gateways.find((g) => g.entry_id === gateway.entry_id);
+          if (loaded) Object.assign(gateway, { channels: loaded.channels, nodes: loaded.nodes });
+        } else if (load <= this._linkChanges.get(gateway.entry_id)) {
+          gateway.targets_loaded = false;
+        }
+      }
+      this._gateways = gateways;
       this._loadError = null;
+      window.clearTimeout(this._retryTimer);
+      if (this.isConnected && gateways.some((g) => g.available && g.targets_loaded === false)) {
+        this._retryTimer = window.setTimeout(() => this._loadGateways(), TARGET_RETRY_MS);
+      }
     } catch (err) {
+      if (load < this._loadShown) return;
+      this._loadShown = load;
       this._loadError = errorText(err);
       this._gateways = [];
     }
 
+    const shown = `${this._entryId}|${this._conversation}`;
     if (!this._gateways.some((g) => g.entry_id === this._entryId)) {
       const remembered = this._persisted.entryId;
       const gateway = this._gateways.find((g) => g.entry_id === remembered) || this._gateways[0];
@@ -659,7 +715,7 @@ class MeshtasticChatPanel extends HTMLElement {
       const known = remembered && this._conversationInfo(gateway, remembered);
       this._selectConversation(known ? remembered : this._defaultConversation(gateway), { showThread: false });
     }
-    this._render();
+    this._render({ keepScroll: shown === `${this._entryId}|${this._conversation}` });
     if (this._mapView) this._refreshFullMap();
   }
 
@@ -675,6 +731,17 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _onUpdate(update) {
     const gateway = this._gateways.find((g) => g.entry_id === update.entry_id);
+    if (update.kind === "gateway") {
+      const atEnd = this._isAtEnd();
+      this._linkChanges.set(update.entry_id, this._loadsStarted);
+      if (gateway) Object.assign(gateway, { available: update.available, targets_loaded: false });
+      this._renderList();
+      this._updateComposer();
+      if (atEnd) this._messagesEl.scrollTop = this._messagesEl.scrollHeight;
+      if (update.available) this._loadGateways();
+      return;
+    }
+
     const key = `${update.entry_id}|${update.conversation}`;
 
     if (update.kind === "cleared") {
@@ -738,6 +805,15 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _gateway() {
     return this._gateways.find((g) => g.entry_id === this._entryId);
+  }
+
+  _gatewayNotice(gateway) {
+    if (!gateway.available) return OFFLINE_TEXT;
+    return gateway.targets_loaded === false ? TARGETS_LOADING_TEXT : "";
+  }
+
+  _isUnconfirmedChannel(gateway, conversation) {
+    return !!gateway && !!conversation && gateway.targets_loaded === false && conversation.startsWith("channel:");
   }
 
   _defaultConversation(gateway) {
@@ -1016,7 +1092,7 @@ class MeshtasticChatPanel extends HTMLElement {
   async _clearConversation() {
     const gateway = this._gateway();
     const info = this._conversationInfo(gateway, this._conversation);
-    if (!gateway || !info) return;
+    if (!gateway || !info || this._isUnconfirmedChannel(gateway, this._conversation)) return;
     const name = info.kind === "channel" ? info.name : info.long_name;
     // eslint-disable-next-line no-alert
     if (!window.confirm(`Delete the stored history of "${name}" in Home Assistant? Messages on devices are not affected.`)) {
@@ -1390,6 +1466,11 @@ class MeshtasticChatPanel extends HTMLElement {
   }
 
   async _applyChannel(message, details, busyLabel) {
+    const gateway = this._gateway();
+    if (gateway && this._gatewayNotice(gateway)) {
+      this._showError(this._gatewayNotice(gateway));
+      return;
+    }
     details.busy = busyLabel;
     this._renderDetails();
     let result;
@@ -1734,6 +1815,7 @@ class MeshtasticChatPanel extends HTMLElement {
           <header class="thread-header"></header>
           <div class="messages" role="log" aria-live="polite"></div>
           <div class="error" role="alert" hidden></div>
+          <p class="offline" role="status" hidden></p>
           <div class="reply-bar" hidden>
             <ha-icon icon="mdi:reply"></ha-icon>
             <div class="reply-bar-text"><span class="reply-bar-name"></span><span class="reply-bar-snippet"></span></div>
@@ -1788,6 +1870,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._fullMapEl = root.querySelector(".fullmap");
     this._detailsErrorEl = null;
     this._tooltipEl = root.querySelector(".tooltip");
+    this._offlineEl = root.querySelector(".offline");
     this._replyEl = root.querySelector(".reply-bar");
     this._emojiEl = root.querySelector(".emoji-picker");
     this._emojiAllEl = root.querySelector(".emoji-all");
@@ -1802,6 +1885,14 @@ class MeshtasticChatPanel extends HTMLElement {
     search.addEventListener("input", () => {
       this._filter = search.value.trim().toLowerCase();
       this._renderList();
+    });
+
+    // a click anywhere else, or Escape, closes the open choices
+    root.addEventListener("click", (ev) => {
+      if (this._menu && !ev.target.closest(".node-menu, [data-action=node-menu]")) this._setMenu(null);
+    });
+    root.addEventListener("keydown", (ev) => {
+      if (this._menu && ev.key === "Escape") this._setMenu(null, this._menu);
     });
 
     root.querySelector(".toolbar-button").addEventListener("click", () => {
@@ -1842,6 +1933,24 @@ class MeshtasticChatPanel extends HTMLElement {
         if (gateway && gateway.gateway.num !== null && gateway.gateway.num !== undefined) this._openDetails("node", gateway.gateway.num);
         return;
       }
+      const menuButton = ev.target.closest("[data-action=node-menu]");
+      if (menuButton) {
+        ev.preventDefault();
+        const { menu } = menuButton.dataset;
+        this._setMenu(this._menu === menu ? null : menu, menu);
+        return;
+      }
+      const choice = ev.target.closest("[data-action=node-choice]");
+      if (choice) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const { section, kind, value } = choice.dataset;
+        const saved = (this._persisted.nodeChoices = this._persisted.nodeChoices || {});
+        saved[`${section}:${kind}`] = value;
+        saveState(this._persisted);
+        this._setMenu(null, `${section}:${kind}`);
+        return;
+      }
       const star = ev.target.closest("[data-action=favorite]");
       if (star) {
         ev.preventDefault();
@@ -1858,6 +1967,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._listEl.addEventListener("click", activate);
     this._listEl.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter" || ev.key === " ") activate(ev);
+      else this._moveInMenu(ev);
     });
     this._listEl.addEventListener("mouseover", (ev) => {
       const item = ev.target.closest("[data-node]");
@@ -1990,11 +2100,11 @@ class MeshtasticChatPanel extends HTMLElement {
     this._layoutEl.classList.toggle("show-map", !!this._mapView);
   }
 
-  _render() {
+  _render({ keepScroll = false } = {}) {
     if (!this._layoutEl) return;
     this._renderGatewaySelect();
     this._renderList();
-    this._renderThread();
+    this._renderThread({ keepScroll });
     this._renderDetails();
   }
 
@@ -2009,6 +2119,64 @@ class MeshtasticChatPanel extends HTMLElement {
           )}</option>`
       )
       .join("");
+  }
+
+  _nodeChoice(section, kind) {
+    const value = (this._persisted.nodeChoices || {})[`${section}:${kind}`];
+    return Object.hasOwn(NODE_CHOICES[kind].options, value) ? value : NODE_CHOICES[kind].initial;
+  }
+
+  _setMenu(menu, focus = null) {
+    this._menu = menu;
+    this._menuOpening = menu !== null; // only a menu that has just been opened animates, not one that is redrawn
+    this._renderList();
+    this._menuOpening = false;
+    // an opened menu takes the focus on its current choice, a closed one gives it back to its button
+    if (menu) this._listEl.querySelector(".node-menu [aria-checked=true]")?.focus();
+    else if (focus) this._listEl.querySelector(`[data-action=node-menu][data-menu="${focus}"]`)?.focus();
+  }
+
+  // opens upwards when the list has no room below the button
+  _placeMenu() {
+    const menu = this._listEl.querySelector(".node-menu");
+    if (!menu) return;
+    const list = this._listEl.getBoundingClientRect();
+    const button = menu.previousElementSibling.getBoundingClientRect();
+    const height = menu.offsetHeight + 4;
+    menu.classList.toggle("up", button.bottom + height > list.bottom && button.top - height >= list.top);
+  }
+
+  // up and down move through the choices of an open menu
+  _moveInMenu(ev) {
+    const menu = ev.target.closest(".node-menu");
+    if (!menu || (ev.key !== "ArrowDown" && ev.key !== "ArrowUp")) return;
+    ev.preventDefault();
+    const choices = [...menu.querySelectorAll("button")];
+    const step = ev.key === "ArrowDown" ? 1 : -1;
+    choices[(choices.indexOf(ev.target) + step + choices.length) % choices.length].focus();
+  }
+
+  // a section heading with its count, and below it what the section shows and in which order
+  _nodeHeading(section, title, shown, total) {
+    const controls = Object.entries(NODE_CHOICES)
+      .map(([kind, { title: what, icon, options, initial }]) => {
+        const menu = `${section}:${kind}`;
+        const current = this._nodeChoice(section, kind);
+        const open = this._menu === menu;
+        const choices = Object.entries(options)
+          .map(
+            ([value, option]) =>
+              `<button role="menuitemradio" aria-checked="${value === current}" data-action="node-choice" data-section="${section}" data-kind="${kind}" data-value="${value}">${option.label}${value === current ? `<ha-icon icon="mdi:check"></ha-icon>` : ""}</button>`
+          )
+          .join("");
+        const narrowed = kind === "filter" && current !== initial;
+        return `<span class="node-control">
+          <button class="node-toggle ${narrowed ? "narrowed" : ""}" data-action="node-menu" data-menu="${menu}" aria-haspopup="menu" aria-expanded="${open}" aria-label="${what} ${title}: ${options[current].label}"><ha-icon icon="${icon}"></ha-icon>${what}: ${options[current].short}</button>
+          ${open ? `<div class="node-menu ${this._menuOpening ? "opening" : ""}" role="menu">${choices}</div>` : ""}
+        </span>`;
+      })
+      .join("");
+    return `<h2>${title} · ${shown === total ? total : `${shown} of ${total}`}</h2><div class="node-controls">${controls}</div>`;
   }
 
   _renderList() {
@@ -2035,15 +2203,7 @@ class MeshtasticChatPanel extends HTMLElement {
       .join("");
 
     const lastTs = (n) => (gateway.conversations[n.conversation] || {}).ts || 0;
-    const nodes = gateway.nodes
-      .filter((n) => matches(n.long_name, n.short_name, n.user_id))
-      .sort(
-        (a, b) =>
-          (b.favorite === true) - (a.favorite === true) ||
-          lastTs(b) - lastTs(a) ||
-          (b.last_heard || 0) - (a.last_heard || 0)
-      );
-
+    const nodes = gateway.nodes.filter((n) => matches(n.long_name, n.short_name, n.user_id));
     // conversations with nodes that are no longer in the node database
     const knownNodes = new Set(gateway.nodes.map((n) => n.conversation));
     const orphaned = Object.keys(gateway.conversations)
@@ -2051,21 +2211,39 @@ class MeshtasticChatPanel extends HTMLElement {
       .map((c) => this._conversationInfo(gateway, c))
       .filter((n) => matches(n.long_name, n.user_id));
 
-    const nodeItems = [...nodes, ...orphaned]
-      .map((n) => this._listItem(gateway, n.conversation, {
+    const nodeItem = (n) =>
+      this._listItem(gateway, n.conversation, {
         avatar: this._avatar(n.num, n.short_name),
         title: n.long_name,
         trailing: n.stub ? "" : this._star(n, { canFavorite: gateway.can_favorite }),
         meta: n.last_heard ? `heard ${this._formatAgo(n.last_heard)} ago` : "",
         node: n.stub ? null : n.num,
-      }))
-      .join("");
+      });
+    const arranged = (section, list) => {
+      const { test } = NODE_FILTERS[this._nodeChoice(section, "filter")];
+      const { compare } = NODE_SORTS[this._nodeChoice(section, "sort")];
+      return list.filter((n) => test(n, lastTs)).sort((a, b) => compare(a, b, lastTs));
+    };
+    const allFavourites = nodes.filter((n) => n.favorite);
+    const allOthers = [...nodes.filter((n) => !n.favorite), ...orphaned];
+    const favourites = arranged("favourites", [...allFavourites]);
+    const others = arranged("others", [...allOthers]);
+    const nothing = (all) => `<p class="empty">${all.length ? "No nodes match this filter" : "No matching nodes"}</p>`;
+    // a section that the filter empties keeps its heading, so that the filter can be taken off again
+    const favouriteSection = allFavourites.length
+      ? this._nodeHeading("favourites", "Favourites", favourites.length, allFavourites.length) +
+        (favourites.map(nodeItem).join("") || nothing(allFavourites))
+      : "";
+    const otherSection =
+      allOthers.length || !allFavourites.length
+        ? this._nodeHeading("others", "Direct messages", others.length, allOthers.length) +
+          (others.map(nodeItem).join("") || nothing(allOthers))
+        : "";
 
-    const unavailable = gateway.available
-      ? ""
-      : `<p class="empty warning">The gateway is not connected. History is still available.</p>`;
+    const notice = this._gatewayNotice(gateway);
+    const unavailable = notice ? `<p class="empty warning">${notice}</p>` : "";
 
-    const canCreate = gateway.can_manage_channels && (gateway.free_channel_indexes || []).length > 0;
+    const canCreate = gateway.can_manage_channels && !notice && (gateway.free_channel_indexes || []).length > 0;
     const own = gateway.gateway || {};
     const gatewayOpen = this._details && this._details.kind === "node" && this._details.id === own.num;
     const gatewayRow =
@@ -2079,18 +2257,27 @@ class MeshtasticChatPanel extends HTMLElement {
              <ha-icon icon="mdi:information-outline"></ha-icon>
            </div>`
         : "";
+    const active = this.shadowRoot.activeElement;
+    const focused = active && active.matches("[data-action=node-menu], [data-action=node-choice]") ? { ...active.dataset } : null;
     this._listEl.innerHTML = `
       ${unavailable}
       ${gatewayRow}
-      <h2>Channels${
+      <h2>Channels · ${gateway.channels.filter((c) => matches(c.name, `#${c.name}`)).length}${
         canCreate
           ? `<button class="h2-action" data-action="new-channel" aria-label="New channel" title="New channel"><ha-icon icon="mdi:plus"></ha-icon></button>`
           : ""
       }</h2>
       ${channelItems || `<p class="empty">No matching channels</p>`}
-      <h2>Direct messages</h2>
-      ${nodeItems || `<p class="empty">No matching nodes</p>`}
+      ${favouriteSection}
+      ${otherSection}
     `;
+    this._placeMenu();
+    if (focused) {
+      const selector = Object.entries(focused)
+        .map(([key, value]) => `[data-${key}="${value}"]`)
+        .join("");
+      this._listEl.querySelector(selector)?.focus({ preventScroll: true });
+    }
   }
 
   _listItem(gateway, conversation, { avatar, title, badge = "", trailing = "", meta = "", node = null }) {
@@ -2125,14 +2312,14 @@ class MeshtasticChatPanel extends HTMLElement {
     `;
   }
 
-  _renderThread() {
+  _renderThread({ keepScroll = false } = {}) {
     if (!this._headerEl) return;
     const gateway = this._gateway();
     const info = this._conversationInfo(gateway, this._conversation);
 
     if (!gateway || !info) {
       this._headerEl.innerHTML = "";
-      this._messagesEl.innerHTML = `<p class="empty center">Select a channel or node to start chatting.</p>`;
+      this._setMessagesHtml(`<p class="empty center">Select a channel or node to start chatting.</p>`);
       this._updateComposer();
       return;
     }
@@ -2182,8 +2369,19 @@ class MeshtasticChatPanel extends HTMLElement {
       info.kind === "channel"
         ? `Message ${info.name}${info.public ? " (public)" : ""}`
         : `Message ${info.long_name}`;
-    this._renderMessages({ stickToBottom: true });
+    this._renderMessages({ stickToBottom: !keepScroll });
     this._updateComposer();
+  }
+
+  _setMessagesHtml(html) {
+    if (html === this._messagesHtml) return;
+    this._messagesHtml = html;
+    this._messagesEl.innerHTML = html;
+  }
+
+  _isAtEnd() {
+    const scroller = this._messagesEl;
+    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
   }
 
   _renderMessages({ stickToBottom = false } = {}) {
@@ -2193,14 +2391,14 @@ class MeshtasticChatPanel extends HTMLElement {
     const key = `${this._entryId}|${this._conversation}`;
     const messages = this._messages.get(key);
     const scroller = this._messagesEl;
-    const atBottom = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+    const atBottom = this._isAtEnd();
 
     if (!messages) {
-      scroller.innerHTML = `<p class="empty center">Loading…</p>`;
+      this._setMessagesHtml(`<p class="empty center">Loading…</p>`);
       return;
     }
     if (!messages.length) {
-      scroller.innerHTML = `<p class="empty center">No messages yet. Messages received or sent from here will appear in this conversation.</p>`;
+      this._setMessagesHtml(`<p class="empty center">No messages yet. Messages received or sent from here will appear in this conversation.</p>`);
       return;
     }
 
@@ -2258,7 +2456,7 @@ class MeshtasticChatPanel extends HTMLElement {
         </div>`;
     }
 
-    scroller.innerHTML = html;
+    this._setMessagesHtml(html);
     if (stickToBottom || atBottom) scroller.scrollTop = scroller.scrollHeight;
   }
 
@@ -2276,12 +2474,17 @@ class MeshtasticChatPanel extends HTMLElement {
   _updateComposer() {
     if (!this._textarea) return;
     const gateway = this._gateway();
-    const enabled = !!(gateway && this._conversation && gateway.available);
+    const notice = gateway ? this._gatewayNotice(gateway) : "";
+    const enabled = !!(gateway && this._conversation && !notice);
     const text = this._textarea.value.trim();
     const length = gateway ? this._composedLength(text) : 0;
     const max = gateway ? gateway.max_bytes : 200;
     const tooLong = length > max;
 
+    this._offlineEl.hidden = !notice;
+    this._offlineEl.textContent = notice;
+    const clearButton = this._headerEl.querySelector("[data-action=clear]");
+    if (clearButton) clearButton.disabled = this._isUnconfirmedChannel(gateway, this._conversation);
     this._textarea.disabled = !enabled;
     this._emojiButton.disabled = !enabled;
     this._sendButton.disabled = !enabled || !text || tooLong || !!this._sending;

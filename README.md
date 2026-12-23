@@ -29,6 +29,7 @@ Supported Features:
  * Various other service actions (e.g. request metrics, trace route)
  * Bundled meshtastic web client for manual interaction with gateway, opened by Home Assistant admins
  * MQTT client proxy support (forwards messages from radio to MQTT broker, and broker messages for channels with downlink enabled back to the radio; refreshes broker settings and subscriptions when radio configuration changes)
+ * TCP proxy zeroconf advertising, off by default
  * [Mesh Chat](#mesh-chat): a sidebar chat to read and send messages, with replies, emoji, node and channel details,
    a map of the mesh and optional channel management
  * Nodes with incomplete user metadata remain selectable using their node number as a fallback name.
@@ -77,7 +78,11 @@ A gateway is any Meshtastic radio the integration can reach with the phone API, 
 | --- | --- |
 | TCP | Radios with Wi-Fi or Ethernet (ESP32 and similar), and `meshtasticd` |
 | Bluetooth LE | Any radio with Bluetooth, directly or through a [Bluetooth Proxy](https://esphome.io/components/bluetooth_proxy.html) |
-| Serial (USB) | Radios on a USB port of the Home Assistant host, including nRF52 boards that have no TCP |
+| Serial (USB) | Radios on a USB port of the Home Assistant host, including nRF52 boards that have no TCP. A port shared over the network, e.g. by ser2net, works as `socket://host:port` |
+
+On Home Assistant OS, an app running `meshtasticd` can announce its TCP gateway through Supervisor. Install the Meshtastic integration, then open **Settings > Devices & services** and confirm the discovered gateway. The integration waits for confirmation before connecting, since a second client can disconnect the first. Confirming a moved TCP gateway updates its host and port when the node number matches and any known public key is present and unchanged. If its number also changed, a matching key directs you to **Reconfigure** on the existing entry. Existing Bluetooth and serial connections are kept. If the app does not announce itself, use manual TCP setup.
+
+App authors can list `meshtastic` under `discovery` in the app's `config.yaml` and [send a discovery message](https://contributors.home-assistant.io/apps/guides/services-discovery/#send-a-discovery-message) when the gateway is ready. Send `{"service":"meshtastic","config":{"port":4403}}` to `POST /discovery`. The port defaults to 4403. The integration uses the app's internal hostname from Supervisor, so no host port mapping is needed.
 
 A Bluetooth connection never starts by pairing. When the radio rejects the first read, write or notification subscription with a GATT authentication or encryption error, the integration asks the Bluetooth backend to pair once and retries that operation once. If pairing fails, or the retry still reports an authentication or encryption error, the connection error names pairing as the cause. Radios without a PIN never see a pairing request. Home Assistant has no screen to enter a PIN, so pairing completes only where the backend already holds the key or the proxy supplies it:
 
@@ -108,6 +113,21 @@ USB auto-discovery matches nRF52 based radios. ESP32, RP2040 and CH340 boards sh
 ### Sensor / Binary Sensor
 For nodes selected as part of the configuration, metrics are exposed as corresponding sensors.
 
+The gateway's **Online Nodes** sensor carries the list behind its count as attributes:
+`online_node_names`, and `online_nodes` with each node's id, short and long name and last-heard time.
+Nodes that share a name carry their node id in `online_node_names`, e.g. `Base (!49b5b850)`, so they
+can be told apart. The list uses the firmware's own two-hour online window and covers every node in
+the gateway's node database, selected or not, capped at the 50 most recently heard so a busy public
+mesh does not push hundreds of entries to every frontend; the count itself is the firmware's and is
+not capped, so the list can be shorter than the count. Nodes drop off the list as their two hours run
+out, even if nothing new is heard. A last-heard time more than five minutes in the future is not
+listed yet, and expiry uses that reported time, so a gateway clock running ahead can keep a node
+listed longer than two hours after it was actually heard.
+Anyone who can read this sensor in Home Assistant can see those node ids, names and last-heard times,
+including for nodes you did not select. There is no count-only mode: disabling the sensor removes
+the count as well as the list. The list itself is not recorded: Recorder stores the count only, so
+peer names do not accumulate in history.
+
 The gateway entity carries the radio's config as attributes, and each channel entity its settings. Fields
 the Meshtastic protobufs mark sensitive (passwords, PINs, private and channel keys) are left out, since
 attributes reach the recorder, backups and every API client.
@@ -119,7 +139,11 @@ Polling is only a fallback should the push mechanism stop working.
 Using notification platform and the generated `notify.mesh_*` entities is the recommended way to send messages to the mesh when you don't need control over all the details 
 (which gateway to use, acknowledgements, etc.)
 
+Messages travel as many hops as the gateway radio's own hop limit allows (in its LoRa settings, 3 by default).
+
 Depending on your needs, all nodes from the gateway's node database as well as the channels can be made available as notification targets.
+
+Each node is its own `notify.mesh_node_*` entity, named after the node. Long names are not unique on a mesh, so nodes that share one carry their node id, e.g. `Node Base (!49b5b850)`; every entity also has `node_id` and `user_id` attributes.
 
 Each channel is its own `notify.mesh_channel_*` entity, identified by its key and name together as Meshtastic does, so channels that share a key stay separate.
 The same channel on several gateways is one entity, which tries each of those gateways when sending.
@@ -169,14 +193,15 @@ channel broadcast; the channel index is the gateway's own.
 
 | Event | Fired when | `data` |
 | --- | --- | --- |
-| `meshtastic_api_text_message` | a text message is received | `from`, `from_id` (`!xxxxxxxx`), `to`, `gateway`, `message`, `hops_away` (null when unknown), `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi`, `via_mqtt`, `xeddsa_signed`, `reply_id`, `is_reaction` |
-| `meshtastic_api_text_message_out` | the gateway sends a text message | `from` (the gateway), `to`, `gateway`, `message`, `reply_id`, `is_reaction` |
+| `meshtastic_api_text_message` | a text message is received | `from`, `from_id` (`!xxxxxxxx`), `from_short_name`, `from_long_name` (both null when the node database does not know the sender), `to`, `gateway`, `message`, `hops_away` (null when unknown), `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi`, `via_mqtt`, `xeddsa_signed`, `reply_id`, `is_reaction`, `store_forward` |
+| `meshtastic_api_text_message_out` | the gateway sends a text message | `from` (the gateway), `from_id`, `from_short_name`, `from_long_name`, `to`, `gateway`, `message`, `reply_id`, `is_reaction` |
 | `meshtastic_api_detection_sensor` | a detection sensor packet is received | `from`, `to`, `gateway`, `message` (the sensor text) |
 | `meshtastic_api_mesh_beacon` | a Mesh Beacon is received | `from`, `to`, `gateway`, `beacon`, `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi` |
 | `meshtastic_api_waypoint` | a waypoint is received | `from`, `to`, `gateway`, `waypoint` |
 | `meshtastic_api_position` | a position is received | the decoded `Position`, plus `latitude` and `longitude` in degrees |
 | `meshtastic_api_telemetry` | telemetry is received | the metrics group; the envelope adds `telemetry_type` (`device_metrics`, `local_stats`, `environment_metrics`, `air_quality_metrics`, `power_metrics` or `host_metrics`) |
-| `meshtastic_api_node_updated` | a node announces itself (NodeInfo) | `num` and `user` (`id`, `longName`, `shortName`, `hwModel`, `publicKey` and so on) |
+| `meshtastic_api_node_updated` | a node announces itself (NodeInfo); the envelope adds `is_new`, true only the first time this gateway entry sees the node after connecting | `num` and `user` (`id`, `longName`, `shortName`, `hwModel`, `publicKey` and so on) |
+| `meshtastic_api_node_discovered` | a node first seen by this gateway entry after connecting announces itself, once per node; nodes already in the gateway's database when it connects are not reported | same as `meshtastic_api_node_updated`, with `is_new: true` |
 | `meshtastic_api_packet` | any packet reaches the gateway | the whole decoded `MeshPacket`; admin packets without their payload |
 
 `position` and `telemetry` events also put `node_info: {name: <long name>}` in the envelope.
@@ -187,7 +212,7 @@ On text messages, `hop_start` minus `hop_limit` is the number of hops the messag
 set `hop_start` (it is 0 otherwise). `rx_snr` and `rx_rssi` are as measured by the gateway, `via_mqtt` is true
 when the message came in over MQTT, and `xeddsa_signed` is true only when firmware verified the sender's
 signature. `reply_id` is the `message_id` the message replies to, or empty, and `is_reaction` is true when
-the message is an emoji reaction to that message. `beacon` holds `message` and, when offered, `offerChannel`, `offerRegion`, `offerPreset` and
+the message is an emoji reaction to that message. `store_forward` is true when the message is a Store & Forward replay of a message the gateway missed; its `message_id` is the original packet id. A replay still fires this flagged event (so Mesh Chat, the logbook and listeners that opt in see it), but it does not fire the device triggers, so an old message cannot run an automation. Deduplication is in memory only: a message already received since the gateway entry started is not fired again when it is replayed, but after a restart or entry reload the same replay can fire again, still flagged. `beacon` holds `message` and, when offered, `offerChannel`, `offerRegion`, `offerPreset` and
 `offerFrequencySlot`.
 
 #### Examples
@@ -443,16 +468,32 @@ Note: When logbook is not enabled, messages are not recorded.
 
 For nodes selected as part of the configuration, their position is exposed as a device tracker.
 You can see the nodes on home assistant map accordingly and home assistant will report if 
-node is at home or away.
+node is at home or away. If a node has not been heard from for over two hours (the
+firmware's own online window), its tracker reports unknown instead of continuing to
+report its last known position as current; it is unavailable only while the gateway
+itself is unreachable. After a restart or reload, a tracker whose gateway holds no
+recent timestamp for the node stays unknown until the node is next heard from.
+When a tracker goes unknown it also leaves its zone, so "left home" automations
+may fire; the zone-leave trigger does not fire on unknown, so use a state trigger
+to unknown if you need that. Routers only send position every 12 hours by
+default, so theirs will often read unknown.
 
 ### Node numbers on firmware 2.8
 
 Firmware 2.8 derives a node's number from its public key, so upgrading a node from 2.7 gives it a new
-number. On startup the integration finds selected nodes that moved: a peer is followed when the gateway's
-node database holds the same public key at the new number, and the gateway is followed through its own
-connection. Devices and entities move to the new number in place, so entity ids and the automations that
-use them keep working. The integration also stores each selected node's key, so a later move is still
-followed after the gateway forgets the old number.
+number. On startup the integration finds selected nodes and nodes with a notify entity that moved: a
+peer is followed when the gateway's node database holds the same public key at the new number, and the
+gateway is followed through its own connection. Devices and entities move to the new number in place,
+so entity ids and the automations that use them keep working. The integration also stores the key of
+every node with a notify entity at setup, including entities that already existed before keys were
+stored, so a node that renumbers while Home Assistant is running is followed in place instead of
+leaving a dead entity next to a duplicate, and a later move is still followed after the gateway
+forgets the old number. If the new number already has a device of its own, the two devices are not
+merged and their node entities stay where they are; the entry and its gateway, channel and messages
+entities still follow the gateway's new number. If a notify entity already uses the new number, the
+old notify entity stays at the old number and its automation does not follow the peer; nothing answers
+at the old number, so that target is not kept live. A peer shared by two gateways is a known gap: its
+notify entity is not followed across gateways.
 
 A node whose key changes as well, through a full device reset, a flash erase or a key regenerate or
 import, is a new identity. Nothing links it to the old one, so it shows up as a new node to select.
@@ -484,21 +525,29 @@ To open the web client:
 2. Open the "Meshtastic" sidebar item. If you don't see it, reload the Home Assistant interface.
 3. Press "Open" on the gateway. The web client connects to it on its own.
 
+When you upgrade from Web v2.7.2 to v2.8.3, each browser starts a new message history. Older messages stay
+in the previous browser database for rollback. They won't appear in the new client.
+
+Web v2.8.3 includes [Meshtastic Web #1591](https://github.com/meshtastic/web/pull/1591) so direct messages
+can match delivery acknowledgements even when the packet ID is above 2,147,483,647.
+
 ## What the integration does on its own
 
 - **Sets the gateway's clock** each time it connects, as the Meshtastic apps do.
 - **Fills in the gateway's time zone once**, from Home Assistant's time zone, when the radio has none. The radio restarts after that write. A time zone already set on the radio is never changed.
 - **Fetches hardware model names** from `api.meshtastic.org` during setup, to show a readable model for each device. Without internet access setup continues and devices show no model name.
 
-The bundled web client, once opened, loads its map style and map tiles from the internet in your browser, as the Meshtastic web client does everywhere.
+When you open the bundled web client, your browser loads map styles and tiles from the internet.
+To check for firmware updates, it fetches firmware and hardware lists from `api.meshtastic.org` and
+checks which devices a release supports using `meshtastic.github.io` or `release.meshtastic.org`.
 
 ## Known limitations
 
 - A radio serves one phone-API client at a time. The Meshtastic phone apps and other tools can only connect while this integration is not using the radio, unless you enable the [web client](#meshtastic-web-client) or the TCP proxy and connect through it.
 - Messages are sent and received through the gateway radio only. Nodes the gateway does not hear are not reachable.
 - Waypoint geofence enter and exit are evaluated by the device and are not reported as events.
-- The TCP proxy has no authentication: anyone who can reach its port controls the gateway.
-- A TCP gateway sends nothing when it restarts. When Home Assistant, the web client or a TCP proxy client changes the gateway's settings or asks it to restart, Home Assistant checks the connection a few seconds after the restart is due instead of waiting for its five-minute heartbeat.
+- The TCP proxy has no authentication and listens on every network interface: anyone who can reach its port controls the gateway. Advertising it over zeroconf is a separate opt-in, off by default; the advertisement goes out on every address Home Assistant announces on, and older versions of this integration do not check the proxy marker, so they may offer an advertised proxy as a new gateway. The advertisement marks the proxy in the short name it advertises ("HA Proxy" before the gateway's short name) so the phone apps can tell it from the radio itself.
+- A TCP gateway sends nothing when it restarts. When Home Assistant, the web client or a TCP proxy client changes the gateway's settings or asks it to restart, Home Assistant checks the connection a few seconds after the restart is due instead of waiting for its five-minute heartbeat. While the gateway reconnects, Home Assistant skips these checks and heartbeats, including between retries. If reading the settings fails, the next attempt opens a fresh connection.
 
 ## Troubleshooting
 
@@ -540,6 +589,7 @@ Home Assistant, so the history is the same on every device you open Home Assista
 
 - Channels and nodes are taken from the gateway, so new nodes appear as the gateway hears them.
 - One conversation per channel and per node, with unread markers and search.
+- Favourites and Direct messages each have **Show** (all, heard in the last hour or 24 hours, no hops, with messages) and **Sort** (latest message, recently heard, fewest hops, name).
 - Sent messages show their delivery state: heard by the mesh, acknowledged by the recipient (direct messages),
   no acknowledgement, or failed with the routing error.
 - Messages sent from the chat are also recorded in the logbook next to received ones.
@@ -560,7 +610,7 @@ and to every user once a gateway allows non-administrators (see the options belo
 | Element | Meaning |
 |---|---|
 | Lock / globe on a channel | encrypted channel / public channel (default key, anyone in range can read it) |
-| Star on a node | favourite on the gateway; favourites are listed first, then by last message or last heard |
+| Star on a node | favourite on the gateway; favourites have their own section above the other nodes |
 | Blue dot | unread messages in that conversation |
 | Number next to the time | how many messages of that conversation are stored in Home Assistant |
 | `✓` on a sent message | heard by the mesh (a neighbour relayed it) |
@@ -614,8 +664,11 @@ node is probably out of range, offline or asleep), *No response received within 
 
 **Favourites** – the star next to a node (in the list and in the details pane) stores the favourite in the gateway's
 node database, exactly like the Meshtastic apps do, so the gateway's own screen and every client connected to it see it
-too. Favourites are listed first. Setting favourites changes the device, so it is limited to Home Assistant
+too. Favourites have their own section in the list. Setting favourites changes the device, so it is limited to Home Assistant
 administrators; reading details and sending requests follow the gateway's "Only administrators" option like the chat.
+
+<p align="center"><img src="docs/mesh-chat/node-list.jpg" width="800" alt="The node list with a Favourites section and the Sort choices open"> </p>
+<p align="center"><img src="docs/mesh-chat/node-list-phone.jpg" width="240" alt="The node list on a phone, with a star on every node"></p>
 
 **Map and location** – when the node has a position the pane shows the distance and bearing from the gateway and
 a small map with the node and the gateway; *Open the map* opens the full map view centred on the node. No external

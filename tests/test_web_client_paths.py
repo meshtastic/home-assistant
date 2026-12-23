@@ -80,5 +80,15 @@ def test_every_file_index_html_references_exists_with_its_exact_case() -> None:
     assert referenced <= present, referenced - present
 
 
+def test_index_html_lets_map_tile_requests_carry_a_referer() -> None:
+    # Home Assistant answers with Referrer-Policy: no-referrer, and OpenStreetMap blocks tile requests without a
+    # Referer. This policy sends other sites the origin only, so the token in the page URL stays private.
+    index = Path(_resolve_web_client_path.__code__.co_filename).parent / "static" / "index.html"
+
+    policies = re.findall(r'<meta name="referrer" content="([^"]*)"', index.read_text())
+
+    assert policies == ["strict-origin-when-cross-origin"]
+
+
 def test_the_fromradio_hold_ends_before_the_client_read_timeout() -> None:
     assert FROM_RADIO_HOLD_SECONDS < 7  # READ_TIMEOUT_MS in @meshtastic/transport-http
