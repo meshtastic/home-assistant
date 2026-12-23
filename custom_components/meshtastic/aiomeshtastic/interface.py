@@ -220,7 +220,7 @@ class MeshInterface:
     BROADCAST_NUM: int = 0xFFFFFFFF
     BROADCAST_ADDR = "^all"
 
-    def __init__(  # noqa: PLR0913
+    def __init__(  # noqa: PLR0913, PLR0915
         self,
         connection: "ClientApiConnection",
         *,
@@ -260,6 +260,15 @@ class MeshInterface:
         self._response_timeout = 60.0 if response_timeout is None else response_timeout.total_seconds()
 
         self._node_database: dict[int, dict[str, Any]] = {}
+        # set while a startup exchange rebuilds the snapshot _start_config
+        # cleared: the packet loop applies its records live, so until that
+        # exchange completes the node database and gateway fields are an
+        # unconfirmed partial. A staged reconnect committing over it must
+        # discard the partial instead of merging into it, or a peer only the
+        # interrupted exchange reported would survive the completed retry.
+        # A reconnect over a confirmed snapshot leaves this clear and merges,
+        # preserving the records it already holds.
+        self._config_snapshot_unconfirmed = False
         self._queue: asyncio.Queue = asyncio.Queue()
 
         self._processing_tasks: set[asyncio.Task] = set()
@@ -1151,11 +1160,29 @@ class MeshInterface:
         elif packet.HasField("log_record"):
             await self._deliver_to_packet_stream_listeners(packet)
 
+    def _clear_config_snapshot(self) -> None:
+        # exactly the state a startup exchange rebuilds from scratch; local
+        # and module config are not cleared there, so they are not here either
+        self._connected_node_info = None
+        self._connected_node_metadata = None
+        self._connected_node_channels = []
+        self._connected_node_queue_status = None
+        self._node_database = {}
+
     async def _commit_staged_reconnect_packets(self, staged: list[mesh_pb2.FromRadio]) -> None:
         # Apply the completed exchange in arrival order, then notify once per
         # node that is new or actually changed, with its final record. Known
         # nodes the dump merely repeats stay silent, so a reconnect re-dump
         # does not report the whole database as updated or discovered.
+        if self._config_snapshot_unconfirmed:
+            # the snapshot under this commit is the partial rebuild of a
+            # startup exchange that never completed, not a confirmed one:
+            # discard it whole, as a startup retry clearing it again would,
+            # so records only that interrupted exchange reported do not
+            # survive into the snapshot this completed exchange publishes.
+            # The flag stays set until the staged records are applied, so a
+            # commit that fails partway is discarded again by the next attempt.
+            self._clear_config_snapshot()
         before: dict[int, dict[str, Any] | None] = {}
         for packet in staged:
             touched = self._node_touched_by(packet)
@@ -1172,6 +1199,9 @@ class MeshInterface:
                     await self._apply_mesh_packet_state(parsed, notify=False)
             self._apply_node_timestamp(packet)
 
+        # the completed exchange is applied, so the snapshot it built (or
+        # merged into) is confirmed from here on
+        self._config_snapshot_unconfirmed = False
         for node_id, previous in before.items():
             if self._node_database.get(node_id) != previous:
                 await self._notify_node_update(node_id)
@@ -1576,11 +1606,10 @@ class MeshInterface:
                 # waits for it to finish and retries only if it did not recover.
                 return
             self._connected_node_ready.clear()
-            self._connected_node_info = None
-            self._connected_node_metadata = None
-            self._connected_node_channels = []
-            self._connected_node_queue_status = None
-            self._node_database = {}
+            self._clear_config_snapshot()
+            # the rebuild below is applied live by the packet loop and stays
+            # unconfirmed until its completion response arrives
+            self._config_snapshot_unconfirmed = True
 
             # The packet loop is listening (start() waits for that) and applies
             # the exchange in stream order, so this only sends the request and
@@ -1602,11 +1631,15 @@ class MeshInterface:
                 self._pending_config_completions.pop(want_config_id, None)
 
             if configured:
+                self._config_snapshot_unconfirmed = False
                 self._connected_node_ready.set()
             else:
                 # the stream ended before the exchange completed, so the node database just cleared
                 # above is only partly rebuilt; signalling readiness would let the coordinator
-                # replace its snapshot with the partial rebuild and strand the omitted nodes.
+                # replace its snapshot with the partial rebuild and strand the omitted nodes. The
+                # snapshot stays marked unconfirmed, so whichever retry completes first -- this
+                # exchange clearing it again, or a staged reconnect committing over it -- discards
+                # the partial instead of publishing records only it reported.
                 self._logger.debug("Config exchange did not complete, node not ready")
 
     def _add_background_task(self, coro: Awaitable[None], name: str | None = None) -> asyncio.Task:
