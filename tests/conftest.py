@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import zlib
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
@@ -68,9 +69,13 @@ class FakeClient:
         self.my_info = {"myNodeNum": gateway_num}
         self.connection_state = ConnectionState.CONNECTED
         self.identity_refused = False
+        self.confirmed_identity: tuple[int, str | None] | None = None
 
     def add_connection_state_listener(self, listener: Any) -> Any:  # noqa: ARG002
         return lambda: None
+
+    def confirm_gateway_identity(self, node_num: int, public_key: str | None) -> None:
+        self.confirmed_identity = (node_num, public_key)
 
     @property
     def node_count(self) -> int:
@@ -84,6 +89,9 @@ class FakeClient:
 
     async def async_get_own_node(self) -> dict[str, Any]:
         return self.get_own_node()
+
+    def get_nodes_view(self) -> Mapping[int, Mapping[str, Any]]:
+        return MappingProxyType({node_id: MappingProxyType(node) for node_id, node in self.nodes.items()})
 
     async def async_get_all_nodes(self) -> dict[int, dict[str, Any]]:
         return dict(self.nodes)
@@ -142,7 +150,7 @@ def make_entry(options: dict[str, Any] | None = None, **kwargs: Any) -> MockConf
         domain=DOMAIN,
         version=1,
         minor_version=2,
-        unique_id=str(GATEWAY_NUM),
+        unique_id=kwargs.pop("unique_id", str(GATEWAY_NUM)),
         title="Gateway",
         data={
             CONF_CONNECTION_TYPE: ConnectionType.TCP.value,

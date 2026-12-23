@@ -14,6 +14,7 @@ from homeassistant import config_entries, data_entry_flow
 from homeassistant.const import CONF_PORT
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, IntegrationError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.selector import (
     SelectOptionDict,
     SelectSelector,
@@ -73,7 +74,13 @@ from .const import (
     ConfigOptionNotifyPlatformNodes,
     ConnectionType,
 )
-from .renumber import is_same_gateway, node_public_key
+from .renumber import (
+    gateway_entity_nums,
+    gateway_evidence_conflicted,
+    is_same_gateway,
+    known_gateway_node_num,
+    node_public_key,
+)
 
 if TYPE_CHECKING:
     import asyncio
@@ -369,11 +376,22 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         else:
             # Checks that the device is actually unique, otherwise abort
             entry = await self.async_set_unique_id(str(gateway_node["num"]))
-            updates = (
-                self._supervisor_connection_updates(entry, gateway_node)
-                if self.source == config_entries.SOURCE_HASSIO
-                else user_input
-            )
+            # carry the confirmed gateway's key into the entry alongside its
+            # number, as reconfigure and the Supervisor move already do: a
+            # renumber between this validation and the first setup is then
+            # proven by the key, instead of leaving the unique id stale
+            if key := node_public_key(gateway_node):
+                self.data[CONF_GATEWAY_PUBLIC_KEY] = key
+            else:
+                self.data.pop(CONF_GATEWAY_PUBLIC_KEY, None)
+            if self.source == config_entries.SOURCE_HASSIO:
+                updates = self._supervisor_connection_updates(entry, gateway_node)
+            elif entry is not None and key and entry.data.get(CONF_GATEWAY_PUBLIC_KEY) in (None, key):
+                # re-adding the same gateway repairs a missing saved key; a
+                # different key at the same number never overwrites the saved one
+                updates = {**user_input, CONF_GATEWAY_PUBLIC_KEY: key}
+            else:
+                updates = user_input
             self._abort_if_unique_id_configured(updates=updates)
 
             self.gateway_node = gateway_node
@@ -494,7 +512,11 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def is_matching(self, other_flow: Self) -> bool:
         """Keep matching the app endpoint after the unique ID becomes the node number."""
-        return self.source == other_flow.source == config_entries.SOURCE_HASSIO and self.data == other_flow.data
+        # a flow that already validated carries the gateway's key in its
+        # data; the endpoint is what makes two discovery flows the same
+        endpoint = {k: v for k, v in self.data.items() if k != CONF_GATEWAY_PUBLIC_KEY}
+        other_endpoint = {k: v for k, v in other_flow.data.items() if k != CONF_GATEWAY_PUBLIC_KEY}
+        return self.source == other_flow.source == config_entries.SOURCE_HASSIO and endpoint == other_endpoint
 
     def _supervisor_connection_updates(
         self, entry: ConfigEntry | None, gateway: Mapping[str, Any]
@@ -505,7 +527,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             # When both the number and address changed, let the user select the entry to move.
             if key and any(
                 candidate.data.get(CONF_CONNECTION_TYPE) == ConnectionType.TCP.value
-                and _known_gateway_identity(candidate)[1] == key
+                and _known_gateway_identity(self.hass, candidate)[1] == key
                 for candidate in self._async_current_entries()
             ):
                 raise data_entry_flow.AbortFlow(reason="gateway_renumbered")
@@ -513,7 +535,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if entry.data.get(CONF_CONNECTION_TYPE) != ConnectionType.TCP.value:
             return None
-        known_num, known_key = _known_gateway_identity(entry)
+        known_num, known_key = _known_gateway_identity(self.hass, entry)
         if (known_key and key != known_key) or (not known_key and known_num != gateway["num"]):
             raise data_entry_flow.AbortFlow(reason="different_device")
         # The confirmation form has no fields. Use the validated endpoint, and carry the
@@ -824,13 +846,23 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 _LOGGER.warning("Unexpected exception", exc_info=True)
                 errors["base"] = "unknown"
             else:
-                known_num, known_key = _known_gateway_identity(entry)
+                known_num, known_key = _known_gateway_identity(self.hass, entry)
                 if not is_same_gateway(known_num, known_key, gateway_node):
                     return self.async_abort(reason="different_device")
-                # carry the confirmed identity into setup, as the Supervisor move does
+                # carry the confirmed identity into setup, as the Supervisor
+                # move does: the key, and the number as the unique id, so a
+                # legacy or stale unique id is repaired by the confirmation
+                # itself instead of leaving the reload setup to judge a
+                # keyless gateway against no number, or the wrong one
                 if key := node_public_key(gateway_node):
                     new_data[CONF_GATEWAY_PUBLIC_KEY] = key
-                return self.async_update_reload_and_abort(entry, data=new_data)
+                unique_id = str(gateway_node["num"])
+                if any(
+                    other.entry_id != entry.entry_id and other.unique_id == unique_id
+                    for other in self._async_current_entries(include_ignore=True)
+                ):
+                    return self.async_update_reload_and_abort(entry, data=new_data)
+                return self.async_update_reload_and_abort(entry, data=new_data, unique_id=unique_id)
 
         return self.async_show_form(
             step_id=step_id,
@@ -839,20 +871,50 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
 
-def _known_gateway_identity(entry: ConfigEntry) -> tuple[int | None, str | None]:
-    """Return the gateway node number and public key last seen by the entry, where known."""
+def _known_gateway_identity(hass: HomeAssistant, entry: ConfigEntry) -> tuple[int | None, str | None]:
+    """
+    Return the gateway node number and public key the entry can prove, where known.
+
+    The live runtime gateway only counts when persisted evidence proves it:
+    its key matches the saved key, it sits at the known number, or nothing
+    was expected yet and it is the first gateway. An unproven load (a keyed
+    gateway while gateway entities conflict with no saved key to match, or
+    at a different number than the known one) must not become the known
+    identity here, or reconfigure would match it against itself and persist
+    its number and key, locking the proven gateway out.
+    """
+    # a legacy or stale unique id is not the only trace: the gateway's
+    # entities and device carry the number it last reported at setup
+    persisted_num = known_gateway_node_num(hass, entry)
+    saved_key = entry.data.get(CONF_GATEWAY_PUBLIC_KEY)
+    entity_nums = gateway_entity_nums(
+        entry.entry_id,
+        (e.unique_id for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)),
+    )
+    evidence_conflicted = gateway_evidence_conflicted(entity_nums, persisted_num)
     runtime_data = getattr(entry, "runtime_data", None)
     live_node = runtime_data.gateway_node if runtime_data else None
-    known_num = live_node.get("num") if live_node else None
-    if known_num is None and entry.unique_id and entry.unique_id.isdigit():
-        known_num = int(entry.unique_id)
-    known_key = node_public_key(live_node) or entry.data.get(CONF_GATEWAY_PUBLIC_KEY)
-    if known_key is None:
+    live_num = live_node.get("num") if live_node else None
+    live_key = node_public_key(live_node)
+    live_proven = live_num is not None and (
+        (saved_key is not None and live_key == saved_key)
+        or (saved_key is not None and not live_key and not evidence_conflicted and persisted_num in (None, live_num))
+        or (saved_key is None and persisted_num is not None and live_num == persisted_num)
+        or (saved_key is None and persisted_num is None and not evidence_conflicted)
+    )
+    if live_proven:
+        return live_num, live_key or saved_key
+    known_key = saved_key
+    if known_key is None and persisted_num is not None:
         known_key = next(
-            (el.get("public_key") for el in entry.options.get(CONF_OPTION_FILTER_NODES, []) if el["id"] == known_num),
+            (
+                el.get("public_key")
+                for el in entry.options.get(CONF_OPTION_FILTER_NODES, [])
+                if el["id"] == persisted_num
+            ),
             None,
         )
-    return known_num, known_key
+    return persisted_num, known_key
 
 
 class CannotConnectError(HomeAssistantError):

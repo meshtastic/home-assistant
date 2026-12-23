@@ -17,7 +17,7 @@ import time
 import zoneinfo
 from collections import defaultdict, deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Mapping, MutableMapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 from types import MappingProxyType, TracebackType
@@ -214,6 +214,29 @@ def _read_tzif(zone: str) -> bytes:
 _RESTART_TIMERS = {"reboot_seconds": "reboot", "reboot_ota_seconds": "reboot", "shutdown_seconds": "shutdown"}
 
 
+@dataclass
+class _StagedReconnectExchange:
+    """
+    One reconnect config exchange, staged until it completes.
+
+    The gateway identity is tracked as packets arrive instead of rescanning
+    the whole staged exchange for every packet: only my_info and node
+    records can change it, and a gateway record can arrive before my_info
+    names the gateway, so the latest key seen for each node is kept. The
+    mismatch verdict is rejudged only when one of those packets changes the
+    identified gateway.
+    """
+
+    packets: list[mesh_pb2.FromRadio] = field(default_factory=list)
+    my_node_num: int | None = None
+    node_keys: dict[int, str | None] = field(default_factory=dict)
+    identity_mismatched: bool = False
+    # the expected-identity version the verdict was judged against, so a
+    # confirmation landing mid-exchange is rejudged on the next packet, or
+    # when the exchange fails before another packet arrives
+    identity_version: int = -1
+
+
 class MeshInterface:
     PKC_CHANNEL_INDEX = 8
     MAX_HOP_LIMIT = 7
@@ -233,6 +256,9 @@ class MeshInterface:
         response_timeout: dt.timedelta | None = None,
         enable_mqtt_proxy: bool = True,
         expected_gateway_public_key: str | None = None,
+        expected_gateway_node_num: int | None = None,
+        gateway_identity_conflicted: bool = False,
+        on_gateway_key_learned: Callable[[str], None] | None = None,
     ) -> None:
         """Initialize radio state, packet listeners, and optional MQTT proxy lifecycle state."""
         self._logger = LOGGER.getChild(self.__class__.__name__)
@@ -255,11 +281,31 @@ class MeshInterface:
         self._connected_node_module_config = localonly_pb2.LocalModuleConfig()
 
         self._connected_node_ready = asyncio.Event()
-        # The gateway identity this interface may activate, as a base64 public key. A saved
-        # key is passed in; without one, the first keyed gateway to activate pins it, so a
-        # later reconnect to a different keyed radio at the same endpoint is still refused.
-        # A keyless gateway never pins and never mismatches: it loads as it always has.
+        # The gateway identity this interface may activate: a saved public key and the
+        # known node number are passed in. The key outranks the number, so a same-key
+        # renumber still activates; a gateway reporting no key falls back to the number,
+        # so a keyless replacement at a different number is refused while a keyless
+        # gateway at the known number loads as it always has. Only a proven gateway
+        # pins identity: one matching the saved key, one at the known number, or the
+        # first gateway when nothing is expected yet. A key learned from a proven
+        # gateway is reported through on_gateway_key_learned so it can be persisted
+        # with the entry instead of living only here, where a reload would forget it
+        # and attach a replacement this interface would have refused. A keyed gateway
+        # nothing proves (a different number with no saved key, or conflicted
+        # persisted evidence with no saved key to match) still loads, as a renumber
+        # cannot be told from a replacement there, but pins nothing: its arrival
+        # must not become proof that locks the other gateway out. Conflicted
+        # evidence (gateway entities at two numbers, nothing resolving them) proves
+        # neither number, so a keyless gateway is refused while it stands; a keyed
+        # gateway matching the saved key still activates and pins its number, and
+        # later keyless reconnects are judged against that pin. A keyless gateway
+        # with a saved key but no known number loads and pins the first number it
+        # is observed at, in memory only.
         self._expected_gateway_public_key = expected_gateway_public_key or None
+        self._expected_gateway_node_num = expected_gateway_node_num
+        self._gateway_identity_conflicted = gateway_identity_conflicted
+        self._on_gateway_key_learned = on_gateway_key_learned
+        self._gateway_identity_version = 0
         self._identity_refused = asyncio.Event()
 
         self._heartbeat_interval_s = 600 if heartbeat_interval is None else heartbeat_interval.total_seconds()
@@ -371,74 +417,194 @@ class MeshInterface:
 
     @property
     def identity_refused(self) -> bool:
-        """Whether a different keyed gateway was refused; terminal for this interface."""
+        """Whether a different gateway was refused; terminal for this interface."""
         return self._identity_refused.is_set()
 
-    def _gateway_identity_matches(self, connected_key: str | None, *, pin: bool) -> bool:
-        if not connected_key:
-            return True
-        if self._expected_gateway_public_key is None:
-            if pin:
-                self._expected_gateway_public_key = connected_key
-            return True
-        return connected_key == self._expected_gateway_public_key
-
-    def _connected_gateway_public_key(self) -> str | None:
-        if self._connected_node_info is None:
-            return None
-        node = self._node_database.get(self._connected_node_info.my_node_num) or {}
-        return node.get("user", {}).get("publicKey") or None
-
-    @staticmethod
-    def _staged_gateway_public_key(staged: list[mesh_pb2.FromRadio]) -> str | None:
-        # only the staged exchange is evidence: the live database still holds the
-        # previous gateway's record, which a replacement must not inherit
-        my_node_num = next(
-            (packet.my_info.my_node_num for packet in reversed(staged) if packet.HasField("my_info")), None
+    def _has_expected_gateway_identity(self) -> bool:
+        # conflicted persisted evidence is an expected identity too: something
+        # must be proven, even though no single number or key is known yet
+        return (
+            self._expected_gateway_public_key is not None
+            or self._expected_gateway_node_num is not None
+            or self._gateway_identity_conflicted
         )
-        if my_node_num is None:
-            return None
-        for packet in reversed(staged):
-            if (
-                packet.HasField("node_info")
-                and packet.node_info.num == my_node_num
-                and packet.node_info.user.public_key
-            ):
-                return base64.b64encode(packet.node_info.user.public_key).decode("ascii")
-        return None
 
-    def _staged_identity_mismatches(self, staged: list[mesh_pb2.FromRadio]) -> bool:
-        # with nothing pinned yet there is nothing to mismatch, and the staged
-        # exchange need not be scanned for every packet it streams in
-        if self._expected_gateway_public_key is None:
-            return False
-        return not self._gateway_identity_matches(self._staged_gateway_public_key(staged), pin=False)
+    def _gateway_identity_matches(self, connected_num: int | None, connected_key: str | None, *, pin: bool) -> bool:
+        if connected_num is None:
+            # a completed exchange that never identified the gateway (no
+            # my_info) satisfies no expected identity, key or number alike
+            return not self._has_expected_gateway_identity()
+        # proven is stricter than matches: a gateway nothing expected proves
+        # still loads where a renumber cannot be told from a replacement, but
+        # only a proven gateway may pin identity for later reconnects
+        proven = False
+        if connected_key and self._expected_gateway_public_key:
+            # the key survives a renumber, so it outranks the node number
+            matches = connected_key == self._expected_gateway_public_key
+            proven = matches
+        elif connected_key:
+            # no saved key to judge against, so a keyed gateway loads; it is
+            # proven only at the known number, or as the first gateway when
+            # no number is known and the evidence does not conflict. At a
+            # different number, or while conflicted, it pins nothing.
+            matches = True
+            proven = not self._gateway_identity_conflicted and (
+                self._expected_gateway_node_num is None or connected_num == self._expected_gateway_node_num
+            )
+        elif self._expected_gateway_node_num is not None:
+            # no key reported: fall back to the known node number
+            matches = connected_num == self._expected_gateway_node_num
+            proven = matches
+        else:
+            # keyless with no known number either: nothing to compare, as on
+            # first setup, unless the persisted evidence conflicts between
+            # two numbers and proves neither. A keyed gateway that matched
+            # the saved key above pins its number, so a later keyless
+            # reconnect is judged against that pin instead of the conflict.
+            matches = not self._gateway_identity_conflicted
+        if matches and pin:
+            expected_before = (
+                self._expected_gateway_public_key,
+                self._expected_gateway_node_num,
+                self._gateway_identity_conflicted,
+            )
+            if proven:
+                # follow a same-key renumber, so a later keyless reconnect is
+                # judged against the number the gateway actually moved to
+                self._expected_gateway_node_num = connected_num
+                self._gateway_identity_conflicted = False
+                if connected_key and self._expected_gateway_public_key is None:
+                    self._expected_gateway_public_key = connected_key
+                    if self._on_gateway_key_learned is not None:
+                        try:
+                            self._on_gateway_key_learned(connected_key)
+                        except Exception:
+                            self._logger.warning("Could not persist the learned gateway key", exc_info=True)
+            elif not connected_key and self._expected_gateway_node_num is None:
+                # a keyless gateway with a saved key but no known number, or
+                # the first gateway of all: pin the first number observed,
+                # in memory only, so a later keyless swap is still refused
+                self._expected_gateway_node_num = connected_num
+            if expected_before != (
+                self._expected_gateway_public_key,
+                self._expected_gateway_node_num,
+                self._gateway_identity_conflicted,
+            ):
+                self._gateway_identity_version += 1
+        return matches
+
+    def confirm_gateway_identity(self, node_num: int, public_key: str | None) -> None:
+        """
+        Adopt an identity entry setup proved from persisted evidence.
+
+        Setup can prove a renumber the interface alone cannot (the old
+        gateway's key in the node DB, its canonical number), and persists
+        that identity with the entry; the interface must then judge
+        reconnects against it instead of the stale number it started with.
+        """
+        expected_before = (
+            self._expected_gateway_public_key,
+            self._expected_gateway_node_num,
+            self._gateway_identity_conflicted,
+        )
+        self._expected_gateway_node_num = node_num
+        if public_key:
+            self._expected_gateway_public_key = public_key
+        self._gateway_identity_conflicted = False
+        if expected_before != (
+            self._expected_gateway_public_key,
+            self._expected_gateway_node_num,
+            self._gateway_identity_conflicted,
+        ):
+            self._gateway_identity_version += 1
+
+    def _connected_gateway_identity(self) -> tuple[int | None, str | None]:
+        if self._connected_node_info is None:
+            return None, None
+        node = self._node_database.get(self._connected_node_info.my_node_num) or {}
+        return self._connected_node_info.my_node_num, node.get("user", {}).get("publicKey") or None
+
+    def _track_staged_identity(self, exchange: _StagedReconnectExchange, packet: mesh_pb2.FromRadio) -> None:
+        # Only the staged exchange is evidence: the live database still holds
+        # the previous gateway's record, which a replacement must not inherit.
+        # The gateway is only identified once its own record is staged: before
+        # that a missing key may just mean the record has not arrived yet, and
+        # judging the number alone would refuse a same-key renumber
+        # mid-exchange. Only my_info and node records can change the staged
+        # identity, so the verdict is rejudged only when one of them does,
+        # instead of rescanning the whole exchange for every packet.
+        if packet.HasField("my_info"):
+            exchange.my_node_num = packet.my_info.my_node_num
+        elif packet.HasField("node_info"):
+            key = packet.node_info.user.public_key
+            exchange.node_keys[packet.node_info.num] = base64.b64encode(key).decode("ascii") if key else None
+            if packet.node_info.num != exchange.my_node_num:
+                return
+        else:
+            return
+        self._rejudge_staged_identity(exchange)
+
+    def _rejudge_staged_identity(self, exchange: _StagedReconnectExchange) -> None:
+        exchange.identity_version = self._gateway_identity_version
+        if exchange.my_node_num is None or exchange.my_node_num not in exchange.node_keys:
+            exchange.identity_mismatched = False
+            return
+        exchange.identity_mismatched = not self._gateway_identity_matches(
+            exchange.my_node_num, exchange.node_keys[exchange.my_node_num], pin=False
+        )
+
+    def _rejudge_staged_identity_if_stale(self, exchange: _StagedReconnectExchange) -> None:
+        # a confirmation landing mid-exchange (setup proving a renumber,
+        # say) changes the expected identity the verdict was judged against
+        if exchange.identity_version != self._gateway_identity_version:
+            self._rejudge_staged_identity(exchange)
+
+    def _staged_identity_matches(self, exchange: _StagedReconnectExchange, *, configured: bool) -> bool:
+        if exchange.my_node_num is None:
+            # an incomplete exchange may still identify the gateway, so it
+            # retries as before; a completed one with no my_info never did,
+            # and activating it would publish an unidentified radio under
+            # the confirmed gateway's snapshot
+            return not configured or not self._has_expected_gateway_identity()
+        if exchange.my_node_num not in exchange.node_keys and not configured:
+            return True
+        # a completed exchange with no gateway record is keyless evidence,
+        # judged by its number alone
+        return self._gateway_identity_matches(
+            exchange.my_node_num, exchange.node_keys.get(exchange.my_node_num), pin=configured
+        )
 
     def _startup_exchange_identity_mismatches(self, packet: mesh_pb2.FromRadio) -> bool:
         # During a startup exchange the packet loop applies records live, so
         # the identity decision cannot wait for the completion response: the
-        # packet that identifies a different keyed gateway (its own record
-        # once my_info is known, or my_info once its record is in the rebuilt
+        # packet that identifies a different gateway (its own record once
+        # my_info is known, or my_info once its record is in the rebuilt
         # database) must be refused before it or anything after it is
         # published, and whether or not the exchange ever completes. Only
         # while an exchange is in flight is the database the cleared rebuild
         # _start_config is filling, never a previous snapshot a replacement
-        # could inherit or be judged against.
-        if self._expected_gateway_public_key is None or not self._pending_config_completions:
+        # could inherit or be judged against. A record with no key identifies
+        # a keyless gateway, judged by its number; my_info alone does not,
+        # because the key record may not have arrived yet.
+        if not self._has_expected_gateway_identity() or not self._pending_config_completions:
             return False
         if packet.HasField("my_info"):
-            node = self._node_database.get(packet.my_info.my_node_num) or {}
+            node = self._node_database.get(packet.my_info.my_node_num)
+            if node is None:
+                return False
+            connected_num = packet.my_info.my_node_num
             connected_key = node.get("user", {}).get("publicKey") or None
         elif (
             packet.HasField("node_info")
             and self._connected_node_info is not None
             and packet.node_info.num == self._connected_node_info.my_node_num
-            and packet.node_info.user.public_key
         ):
-            connected_key = base64.b64encode(packet.node_info.user.public_key).decode("ascii")
+            connected_num = packet.node_info.num
+            key = packet.node_info.user.public_key
+            connected_key = base64.b64encode(key).decode("ascii") if key else None
         else:
             return False
-        return not self._gateway_identity_matches(connected_key, pin=False)
+        return not self._gateway_identity_matches(connected_num, connected_key, pin=False)
 
     async def _refuse_gateway_identity(self) -> None:
         if self._identity_refused.is_set():
@@ -1245,7 +1411,7 @@ class MeshInterface:
         for listener in list(self._packet_stream_listeners):
             await listener.notify(packet)
 
-    async def _stage_reconnect_packet(self, packet: mesh_pb2.FromRadio, staged: list[mesh_pb2.FromRadio]) -> None:
+    async def _stage_reconnect_packet(self, packet: mesh_pb2.FromRadio, exchange: _StagedReconnectExchange) -> None:
         # During a reconnect the packet loop has handed the stream over (see
         # _reconnect_active), so this callback is the only consumer of the exchange. State-bearing packets
         # are staged, not applied: the live cache keeps serving the last
@@ -1259,10 +1425,11 @@ class MeshInterface:
         # delay it by the whole exchange and drop it with a failed attempt.
         # A reboot signal and an MQTT proxy message are not state either, so
         # they keep acting at once rather than being dropped with a failed attempt.
-        # Once the staged exchange identifies a different keyed gateway, though,
+        # Once the staged exchange identifies a different gateway, though,
         # nothing from that connection is delivered: the attempt is refused
         # whole when it ends, instead of publishing the replacement meanwhile.
-        if self._staged_identity_mismatches(staged):
+        self._rejudge_staged_identity_if_stale(exchange)
+        if exchange.identity_mismatched:
             return
         if packet.HasField("rebooted") or packet.HasField("mqttClientProxyMessage"):
             await self._process_connected_node_packets(packet)
@@ -1272,8 +1439,9 @@ class MeshInterface:
         # commit applies what the radio sent, not a later mutation of it
         staged_packet = mesh_pb2.FromRadio()
         staged_packet.CopyFrom(packet)
-        staged.append(staged_packet)
-        if self._staged_identity_mismatches(staged):
+        exchange.packets.append(staged_packet)
+        self._track_staged_identity(exchange, staged_packet)
+        if exchange.identity_mismatched:
             return
         if packet.HasField("packet"):
             await self._deliver_to_packet_stream_listeners(packet)
@@ -1633,7 +1801,7 @@ class MeshInterface:
 
             # staged per attempt and dropped with it: only a completed exchange
             # is committed, so a failed attempt cannot leave records behind
-            staged: list[mesh_pb2.FromRadio] = []
+            exchange = _StagedReconnectExchange()
             try:
                 self._logger.debug("Starting to reconnect")
                 await asyncio.wait_for(self._connection.reconnect(force=force_reconnect), timeout=30)
@@ -1647,18 +1815,18 @@ class MeshInterface:
                 configured = await asyncio.wait_for(
                     self._connection.request_config(
                         minimal=self.no_nodes,
-                        on_packet=functools.partial(self._stage_reconnect_packet, staged=staged),
+                        on_packet=functools.partial(self._stage_reconnect_packet, exchange=exchange),
                     ),
                     timeout=_CONFIG_EXCHANGE_TIMEOUT_S,
                 )
                 # the identity decision binds to the connection this exchange came
                 # from, checked before anything staged is committed or published;
-                # a different keyed radio is refused whole, never retried against
-                if not self._gateway_identity_matches(self._staged_gateway_public_key(staged), pin=configured):
+                # a different radio is refused whole, never retried against
+                if not self._staged_identity_matches(exchange, configured=configured):
                     await self._refuse_gateway_identity()
                     return
                 if configured:
-                    await self._commit_staged_reconnect_packets(staged)
+                    await self._commit_staged_reconnect_packets(exchange.packets)
             except asyncio.CancelledError:
                 # stop() cancels whoever drives the reconnect; swallowing it
                 # here would send a heartbeat driver back to its sleep/check
@@ -1667,7 +1835,11 @@ class MeshInterface:
                 self._logger.debug("Reconnecting cancelled", exc_info=True)
                 raise
             except Exception:  # noqa: BLE001
-                if self._staged_identity_mismatches(staged):
+                # with no further packet to rejudge on, a stale verdict
+                # must not refuse the gateway a mid-exchange confirmation
+                # just proved, nor retry against one it just ruled out
+                self._rejudge_staged_identity_if_stale(exchange)
+                if exchange.identity_mismatched:
                     await self._refuse_gateway_identity()
                     return
                 self._logger.debug("Reconnecting failed, retrying in %.0f seconds", reconnect_delay)
@@ -1765,7 +1937,7 @@ class MeshInterface:
                 # mid-exchange and failed this completion; the partial rebuild
                 # is the refused radio's and is not served or retried
                 self._node_database = {}
-            elif configured and not self._gateway_identity_matches(self._connected_gateway_public_key(), pin=True):
+            elif configured and not self._gateway_identity_matches(*self._connected_gateway_identity(), pin=True):
                 # readiness is the activation this exchange would publish, so the
                 # identity decision is enforced here, on this connection; the
                 # rebuilt database is the refused radio's and is not served

@@ -18,7 +18,7 @@ class MeshInterfaceRequestError(MeshtasticError):
 
 
 class MeshGatewayIdentityError(MeshtasticError):
-    """The connected radio is a different keyed gateway than the one expected."""
+    """The connected radio is a different gateway than the one expected."""
 
 
 # what the routing errors of the firmware mean for the person who sees them

@@ -86,6 +86,9 @@ from .renumber import (
     async_save_notify_node_keys,
     canonical_node_num,
     find_renumbered_nodes,
+    gateway_entity_nums,
+    gateway_evidence_conflicted,
+    known_gateway_node_num,
     node_public_key,
     notify_node_num,
     rewrite_unique_id,
@@ -150,6 +153,78 @@ async def async_unload_meshtastic_web(hass: HomeAssistant) -> bool:
         return True
 
 
+def _is_known_gateway(
+    known_num: int | None,
+    saved_key: str | None,
+    gateway_node: Mapping[str, Any],
+    *,
+    evidence_conflicted: bool = False,
+) -> bool:
+    # The key outranks the number, so a same-key renumber is the same gateway.
+    # A gateway reporting no key falls back to the known number. With no saved
+    # identity at all (first setup), or no known number to compare a keyless
+    # gateway against, there is nothing to refuse it on, unless the persisted
+    # evidence conflicts between two numbers and proves neither: a keyless
+    # gateway at either is then refused, and only a key matching the saved
+    # key proves the gateway. An exchange that never identified the gateway
+    # satisfies no expected identity.
+    if gateway_node.get("num") is None:
+        return known_num is None and not saved_key and not evidence_conflicted
+    connected_key = node_public_key(gateway_node)
+    if connected_key and saved_key:
+        return connected_key == saved_key
+    if connected_key:
+        return True
+    if known_num is None:
+        return not evidence_conflicted
+    return gateway_node.get("num") == known_num
+
+
+class _LearnedGatewayKey:
+    """
+    Persist a gateway key learned from a proven gateway after setup.
+
+    An entry with a known number but no saved key (a serial entry whose
+    gateway first reported no key, say) learns the key when the gateway
+    reconnects keyed at that number. Persisting it with the entry is what
+    makes a reload judge a replacement by the same key the live client
+    enforced, instead of forgetting it and attaching the replacement. The
+    update must not reload the entry it was learned under, so the reload
+    listener below skips exactly the update this class makes; any other
+    update still reloads as before.
+    """
+
+    def __init__(self, hass: HomeAssistant, entry: MeshtasticConfigEntry) -> None:
+        self._hass = hass
+        self._entry = entry
+        self._reload_suppressed = False
+
+    def persist(self, public_key: str) -> None:
+        saved_key = self._entry.data.get(CONF_GATEWAY_PUBLIC_KEY)
+        if saved_key == public_key:
+            return
+        if saved_key:
+            # a different key is already saved; a learned key never
+            # overwrites the entry's persisted identity
+            LOGGER.warning("Gateway key learned after setup does not match the saved key; not persisting it")
+            return
+        self._reload_suppressed = True
+        self._hass.config_entries.async_update_entry(
+            self._entry, data={**self._entry.data, CONF_GATEWAY_PUBLIC_KEY: public_key}
+        )
+
+    def clear_reload_suppression(self) -> None:
+        # updates made before the reload listener is registered fired no
+        # listener, so their suppression must not swallow a later update
+        self._reload_suppressed = False
+
+    async def async_reload_entry(self, hass: HomeAssistant, entry: MeshtasticConfigEntry) -> None:
+        if self._reload_suppressed:
+            self._reload_suppressed = False
+            return
+        await hass.config_entries.async_reload(entry.entry_id)
+
+
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: MeshtasticConfigEntry,
@@ -158,12 +233,30 @@ async def async_setup_entry(
 
     # the saved identity is enforced by the client on every connection it
     # activates, not just compared once here: a reconnect to a different
-    # keyed radio at the same endpoint is refused before it can publish
+    # radio at the same endpoint is refused before it can publish. The known
+    # node number goes along so a replacement reporting no public key is
+    # still judged, by number, instead of loading under this entry. The
+    # number is derived from every persisted trace of the gateway (unique
+    # id, gateway entities, device), so a legacy or stale unique id does
+    # not leave the entry with no number, or the wrong one, to judge by.
+    # Gateway entities at two numbers with nothing resolving them know no
+    # number and prove neither, so the conflict goes along too: a keyless
+    # gateway at either number is refused instead of becoming the identity
+    known_num = known_gateway_node_num(hass, entry)
+    entity_nums = gateway_entity_nums(
+        entry.entry_id,
+        (e.unique_id for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)),
+    )
+    evidence_conflicted = gateway_evidence_conflicted(entity_nums, known_num)
+    learned_key = _LearnedGatewayKey(hass, entry)
     client = MeshtasticApiClient(
         entry.data,
         hass=hass,
         config_entry_id=entry.entry_id,
         expected_gateway_public_key=entry.data.get(CONF_GATEWAY_PUBLIC_KEY),
+        expected_gateway_node_num=known_num,
+        gateway_identity_conflicted=evidence_conflicted,
+        on_gateway_key_learned=learned_key.persist,
     )
 
     try:
@@ -174,7 +267,15 @@ async def async_setup_entry(
         raise ConfigEntryNotReady from e
 
     try:
-        await _async_setup_connected_entry(hass, entry, client, coordinator)
+        await _async_setup_connected_entry(
+            hass,
+            entry,
+            client,
+            coordinator,
+            known_num,
+            learned_key,
+            evidence_conflicted=evidence_conflicted,
+        )
     except BaseException as e:
         # unload never runs for a failed setup, and many radios accept only one API connection;
         # the options flow must not pick up the stopped client either
@@ -190,6 +291,11 @@ async def async_setup_entry(
             await async_unload_meshtastic_chat(hass, entry)
         with contextlib.suppress(Exception):
             await client.disconnect()
+        # platforms forwarded before the failure must not stay live either:
+        # their entities would keep answering for a failed entry, and a
+        # retry would forward onto the still-registered platforms
+        with contextlib.suppress(Exception):
+            await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
         # gateway handlers and listeners registered before the failure must not
         # outlive it either: they would keep answering on the stopped client
         with contextlib.suppress(Exception):
@@ -212,26 +318,36 @@ async def async_setup_entry(
     return True
 
 
-async def _async_setup_connected_entry(
+async def _async_setup_connected_entry(  # noqa: PLR0913
     hass: HomeAssistant,
     entry: MeshtasticConfigEntry,
     client: MeshtasticApiClient,
     coordinator: MeshtasticDataUpdateCoordinator,
+    known_num: int | None,
+    learned_key: _LearnedGatewayKey,
+    *,
+    evidence_conflicted: bool = False,
 ) -> None:
     gateway_node = await client.async_get_own_node()
-    saved_key = entry.data.get(CONF_GATEWAY_PUBLIC_KEY)
-    connected_key = node_public_key(gateway_node)
-    if saved_key and connected_key and connected_key != saved_key:
+    if not _is_known_gateway(
+        known_num,
+        entry.data.get(CONF_GATEWAY_PUBLIC_KEY),
+        gateway_node,
+        evidence_conflicted=evidence_conflicted,
+    ):
         # The endpoint now serves a different radio than the one this entry was confirmed
         # for; attaching it would overwrite the saved identity and follow the replacement.
         raise ConfigEntryError(translation_domain=DOMAIN, translation_key="different_gateway")
-    keep_device_nums = await _async_follow_renumbered_nodes(hass, entry, client, gateway_node)
+    keep_device_nums, keep_evidence_device_nums, proven_gateway_num = await _async_follow_renumbered_nodes(
+        hass, entry, client, gateway_node
+    )
     _raise_if_gateway_identity_refused(client)
     entry.runtime_data = MeshtasticData(
         client=client,
         integration=async_get_loaded_integration(hass, entry.domain),
         coordinator=coordinator,
         gateway_node=gateway_node,
+        proven_gateway_num=proven_gateway_num,
     )
 
     entry.async_on_unload(client.add_connection_state_listener(coordinator.async_connection_state_changed))
@@ -243,9 +359,17 @@ async def _async_setup_connected_entry(
     _raise_if_gateway_identity_refused(client)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    entry.async_on_unload(entry.add_update_listener(async_reload_entry))
+    learned_key.clear_reload_suppression()
+    entry.async_on_unload(entry.add_update_listener(learned_key.async_reload_entry))
 
-    await _setup_meshtastic_devices(hass, entry, client, keep_device_nums)
+    await _setup_meshtastic_devices(
+        hass,
+        entry,
+        client,
+        keep_device_nums,
+        keep_evidence_device_nums=keep_evidence_device_nums,
+        proven_gateway_num=proven_gateway_num,
+    )
     # the devices exist first, so the platform's entities attach to them
     await hass.data[DATA_COMPONENT].async_setup_entry(entry)
 
@@ -356,8 +480,15 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
     entry: MeshtasticConfigEntry,
     client: MeshtasticApiClient,
     gateway_node: Mapping[str, Any],
-) -> set[int]:
-    """Move devices and entities to renumbered node numbers; return device numbers device setup must keep."""
+) -> tuple[set[int], set[int], int | None]:
+    """
+    Move devices and entities to renumbered node numbers.
+
+    Returns the device numbers device setup must keep, the numbers whose
+    devices carry gateway identity evidence an unproven load must not
+    remove, and the gateway number setup proved (None for an unproven
+    load), which gates gateway entity and device creation on that load.
+    """
     nodes = await client.async_get_all_nodes()
     entity_registry = er.async_get(hass)
     device_registry = dr.async_get(hass)
@@ -386,16 +517,23 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
 
     # the gateway is this entry's own connection, so continuity holds whatever its key does
     gateway_num = gateway_node.get("num")
-    gateway_prefix = f"{entry.entry_id}_{MeshtasticDeviceClass.GATEWAY}_"
-    old_gateway_num = next(
-        (
-            int(e.unique_id[len(gateway_prefix) :].split("_")[0])
-            for e in entries
-            if e.unique_id.startswith(gateway_prefix)
-        ),
-        None,
-    )
-    if old_gateway_num is not None and _is_gateway_renumber(old_gateway_num, gateway_node, filter_nodes, nodes):
+    # the gateway's own entities carry the number it reported at the last
+    # setup; with none yet (a renumber between validation and the first
+    # setup, or gateway entities deleted since), the known number derived
+    # from the unique id, device or selected nodes is the old number a
+    # renumber is judged from, so the follow does not depend on entities
+    # already existing
+    entity_nums = gateway_entity_nums(entry.entry_id, (e.unique_id for e in entries))
+    known_num = known_gateway_node_num(hass, entry)
+    if len(entity_nums) == 1:
+        old_gateway_num: int | None = next(iter(entity_nums))
+    elif known_num is not None and (not entity_nums or known_num in entity_nums):
+        old_gateway_num = known_num
+    else:
+        old_gateway_num = None
+    if old_gateway_num is not None and _is_gateway_renumber(
+        old_gateway_num, gateway_node, filter_nodes, nodes, entry.data.get(CONF_GATEWAY_PUBLIC_KEY)
+    ):
         renumbered[old_gateway_num] = gateway_node["num"]
 
     # a renumber onto a number that already has a device in this entry is not merged: entities
@@ -453,19 +591,83 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
     updates: dict[str, Any] = {}
     if new_filter_nodes != filter_nodes:
         updates["options"] = {**entry.options, CONF_OPTION_FILTER_NODES: new_filter_nodes}
-    if old_gateway_num in renumbered and entry.unique_id == str(old_gateway_num):
-        updates["unique_id"] = str(gateway_num)
-    # A gateway need not be selected for import. Keep its identity available while offline.
+    # Repair the persisted identity on an accepted setup, so the known
+    # number is never absent or stale forever: a legacy unique id (an
+    # endpoint, or none) is backfilled from the gateway the evidence
+    # already pointed at, a proven renumber is followed even when the
+    # unique id was not the old number, and a first gateway with no saved
+    # identity at all becomes the persisted one. A gateway the evidence
+    # does not tie to this entry (another radio behind the connection,
+    # accepted only because no key was saved to refuse it on) repairs
+    # nothing: its number must not become this entry's identity. Gateway
+    # entities at two numbers tie the gateway to neither, so membership
+    # proves identity only when a single entity number stands, and the
+    # first-gateway branch never fires while the evidence conflicts: the
+    # first arrival must not become the persisted identity and lock the
+    # gateway at the other number out. A key matching the saved key still
+    # proves the gateway and repairs the entry. A keyless gateway with a
+    # saved key but no known number is proven too, while the evidence does
+    # not conflict: the saved key already refuses a keyed replacement, so
+    # pinning the first number observed (unique id and gateway entities)
+    # is what refuses a later keyless swap, even where an orphan
+    # via-device-less peer device leaves the device fallback unable to
+    # resolve the number on its own
     gateway_key = node_public_key(gateway_node)
-    if (
-        gateway_key
-        and entry.data.get(CONF_CONNECTION_TYPE) == ConnectionType.TCP.value
-        and updates.get("unique_id", entry.unique_id) == str(gateway_num)
-        and entry.data.get(CONF_GATEWAY_PUBLIC_KEY) != gateway_key
-    ):
+    saved_key = entry.data.get(CONF_GATEWAY_PUBLIC_KEY)
+    evidence_conflicted = gateway_evidence_conflicted(entity_nums, known_num)
+    identity_proven = gateway_num is not None and (
+        gateway_num == known_num
+        or (len(entity_nums) == 1 and gateway_num in entity_nums)
+        or (old_gateway_num is not None and renumbered.get(old_gateway_num) == gateway_num)
+        or (saved_key is not None and gateway_key == saved_key)
+        or (known_num is None and not evidence_conflicted and (not saved_key or not gateway_key))
+    )
+    if identity_proven and entry.unique_id != str(gateway_num):
+        if any(
+            other.entry_id != entry.entry_id and other.unique_id == str(gateway_num)
+            for other in hass.config_entries.async_entries(DOMAIN, include_ignore=True, include_disabled=True)
+        ):
+            LOGGER.warning(
+                "Gateway node %s already belongs to another entry; not repairing this entry's unique id",
+                gateway_num,
+            )
+        else:
+            updates["unique_id"] = str(gateway_num)
+    # A gateway need not be selected for import. Keep its identity available
+    # while offline, whatever the connection type: the number alone is the
+    # fallback for a keyless gateway, the key is what proves a renumber.
+    # Only a proven gateway has its key saved, so a replacement never
+    # overwrites the saved key; a proven gateway's key is saved even when
+    # its number could not become the unique id, so a reload still verifies
+    # the key instead of attaching a replacement.
+    if gateway_key and identity_proven and entry.data.get(CONF_GATEWAY_PUBLIC_KEY) != gateway_key:
         updates["data"] = {**entry.data, CONF_GATEWAY_PUBLIC_KEY: gateway_key}
     if updates:
         hass.config_entries.async_update_entry(entry, **updates)
+    if identity_proven and gateway_num is not None:
+        # setup proved (and persisted) this identity, including a renumber
+        # the client alone could not prove: reconnects are judged against
+        # it from here, not against the number the client started with
+        client.confirm_gateway_identity(gateway_num, gateway_key)
+    # an unproven load must leave no proof behind: device setup must not
+    # remove the devices at the evidence numbers as unselected, or the
+    # gateway entities attached to them leave the registry with them, the
+    # evidence collapses to the arrival's number, and the next keyless load
+    # backfills the arrival as the entry's identity. Creating gateway
+    # entities at the arrival's number is the same collapse from the other
+    # side, so the verdict goes to the meshtastic platform too: with no
+    # gateway entities standing yet, sole entities created for an unproven
+    # arrival would override the numeric unique id and make the arrival
+    # the known number, locking the gateway at the known number out. The
+    # verdict goes to device setup as well: where the known number rests
+    # only on the lone via-device-less gateway device, creating a gateway
+    # device for the arrival (or a selected node's device, or rewiring the
+    # known device to point via the arrival's) destroys that evidence just
+    # the same, so an unproven load creates no devices and rewires none
+    keep_evidence_device_nums = (
+        set() if identity_proven else entity_nums | ({known_num} if known_num is not None else set())
+    )
+    proven_gateway_num = gateway_num if identity_proven and gateway_num is not None else None
 
     await _async_keep_notify_node_keys(
         hass,
@@ -477,7 +679,7 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
         {cast("int", el["id"]): el["public_key"] for el in new_filter_nodes if el.get("public_key")},
         moved_notify_nums,
     )
-    return keep_device_nums
+    return keep_device_nums, keep_evidence_device_nums, proven_gateway_num
 
 
 def _retarget_live_notify_entity(hass: HomeAssistant, entity_id: str, new_num: int) -> None:
@@ -554,15 +756,20 @@ def _is_gateway_renumber(
     gateway_node: Mapping[str, Any],
     filter_nodes: list[dict[str, Any]],
     nodes: Mapping[int, Mapping[str, Any]],
+    saved_key: str | None,
 ) -> bool:
     # a swapped port or reused address puts another radio behind the same connection, so its number changing
-    # is only a renumber when the key is the old gateway's, or, with no old key known, the firmware 2.8 one
+    # is only a renumber when the key is the old gateway's, or, with no old key known, the firmware 2.8 one.
+    # The saved key is the old gateway's key even when it was never selected
+    # for import and the radio has forgotten its old number
     new_num = gateway_node.get("num")
     if new_num is None or new_num == old_num:
         return False
     new_key = node_public_key(gateway_node)
-    old_key = next((el.get("public_key") for el in filter_nodes if el["id"] == old_num), None) or node_public_key(
-        nodes.get(old_num)
+    old_key = (
+        saved_key
+        or next((el.get("public_key") for el in filter_nodes if el["id"] == old_num), None)
+        or node_public_key(nodes.get(old_num))
     )
     same = old_key == new_key if old_key else new_key is not None and canonical_node_num(new_key) == new_num
     if not same:
@@ -597,11 +804,14 @@ async def async_unload_meshtastic_chat(hass: HomeAssistant, entry: MeshtasticCon
         return True
 
 
-async def _setup_meshtastic_devices(
+async def _setup_meshtastic_devices(  # noqa: PLR0913
     hass: HomeAssistant,
     entry: MeshtasticConfigEntry,
     client: MeshtasticApiClient,
     keep_device_nums: set[int] | None = None,
+    *,
+    keep_evidence_device_nums: set[int] | None = None,
+    proven_gateway_num: int | None = None,
 ) -> Mapping[str, Any]:
     gateway_node = await client.async_get_own_node()
     nodes = await client.async_get_all_nodes()
@@ -610,17 +820,33 @@ async def _setup_meshtastic_devices(
     filter_node_nums = [el["id"] for el in filter_nodes]
     device_hardware_names = await fetch_meshtastic_hardware_names(hass)
     # the gateway always gets its device set up, selected or not, and goes first
-    # so selected peers can point at it as their via device
+    # so selected peers can point at it as their via device. An unproven load
+    # creates no devices and rewires no via device, though: devices are
+    # identity evidence (a lone via-device-less device is the known gateway
+    # number), so a new gateway or selected-peer device, or the known device
+    # rewired to point via the arrival's, would collapse that evidence and
+    # let the arrival take over on the next keyless setup. Devices already
+    # standing (the conflicted arrival's, a selected peer's) are refreshed
+    # in place with their via device untouched, so their entities attach as
+    # before; a selected node with no device yet loads its entities without
+    # one until a proven load creates it
     gateway_node_id = cast("int", gateway_node["num"])
-    await _setup_meshtastic_device(
-        client,
-        device_hardware_names,
-        device_registry,
-        entry,
-        gateway_node,
-        nodes.get(gateway_node_id, gateway_node),
-        gateway_node_id,
-    )
+    gateway_proven = proven_gateway_num == gateway_node_id
+
+    def device_standing(node_id: int) -> bool:
+        return device_registry.async_get_device_by_identifier((DOMAIN, str(node_id)), entry.entry_id) is not None
+
+    if gateway_proven or device_standing(gateway_node_id):
+        await _setup_meshtastic_device(
+            client,
+            device_hardware_names,
+            device_registry,
+            entry,
+            gateway_node,
+            nodes.get(gateway_node_id, gateway_node),
+            gateway_node_id,
+            via_device_id=None if gateway_proven else Undefined,
+        )
     if gateway_node_id not in filter_node_nums and gateway_node_id not in (keep_device_nums or set()):
         # a refused renumber keeps the destination device and its entities, so the
         # unselected-gateway cleanup must not delete the destination's node entities
@@ -629,10 +855,18 @@ async def _setup_meshtastic_devices(
         if node_id == gateway_node_id:
             continue
         if node_id in filter_node_nums:
-            await _setup_meshtastic_device(
-                client, device_hardware_names, device_registry, entry, gateway_node, node, node_id
-            )
-        elif node_id not in (keep_device_nums or set()):
+            if gateway_proven or device_standing(node_id):
+                await _setup_meshtastic_device(
+                    client,
+                    device_hardware_names,
+                    device_registry,
+                    entry,
+                    gateway_node,
+                    node,
+                    node_id,
+                    via_device_id=None if gateway_proven else Undefined,
+                )
+        elif node_id not in (keep_device_nums or set()) and node_id not in (keep_evidence_device_nums or set()):
             await _remove_meshtastic_device(device_registry, entry, node_id)
     return gateway_node
 
@@ -665,8 +899,16 @@ async def _setup_meshtastic_device(  # noqa: PLR0913
     gateway_node: Mapping[str, Any],
     node: Mapping[str, Any],
     node_id: int,
+    *,
+    via_device_id: Undefined | None = None,
 ) -> None:
-    """Register a selected node, using stable identifiers when user metadata is incomplete."""
+    """
+    Register a selected node, using stable identifiers when user metadata is incomplete.
+
+    A via_device_id of Undefined keeps the device's standing via device
+    instead of pointing it at the loaded gateway: an unproven load must
+    not rewire device identity evidence around the arrival.
+    """
     gateway_node_id = cast("int", gateway_node["num"])
     user = node.get("user", {})
     mac_address = base64.b64decode(user["macaddr"]).hex(":") if "macaddr" in user else None
@@ -676,11 +918,17 @@ async def _setup_meshtastic_device(  # noqa: PLR0913
     hops_away = node.get("hopsAway", 99)
     snr = node.get("snr", 0)
     existing_device = device_registry.async_get_device_by_identifier((DOMAIN, str(node_id)), entry.entry_id)
-    # None clears the via device (the gateway has none); Undefined keeps it while the gateway device is unregistered
-    via_device_id = None
-    if gateway_node_id != node_id:
-        gateway_device = device_registry.async_get_device_by_identifier((DOMAIN, str(gateway_node_id)), entry.entry_id)
-        via_device_id = gateway_device.id if gateway_device is not None else Undefined
+    if via_device_id is None:
+        # None clears the via device (the gateway has none); Undefined keeps
+        # it while the gateway device is unregistered
+        resolved_via_device_id: str | Undefined | None = None
+        if gateway_node_id != node_id:
+            gateway_device = device_registry.async_get_device_by_identifier(
+                (DOMAIN, str(gateway_node_id)), entry.entry_id
+            )
+            resolved_via_device_id = gateway_device.id if gateway_device is not None else Undefined
+    else:
+        resolved_via_device_id = via_device_id
 
     if existing_device:
         connections.update(existing_device.connections)
@@ -704,7 +952,7 @@ async def _setup_meshtastic_device(  # noqa: PLR0913
         model=device_hardware_names.get(hw_model) if known else Undefined,
         model_id=str(hw_model) if known else Undefined,
         serial_number=user.get("id") or f"!{node_id:08x}",
-        via_device_id=via_device_id,
+        via_device_id=resolved_via_device_id,
         sw_version=client.metadata.get("firmwareVersion")
         if gateway_node["num"] == node_id and client.metadata
         else None,
@@ -713,7 +961,7 @@ async def _setup_meshtastic_device(  # noqa: PLR0913
         device_registry.async_update_device(
             d.id,
             new_connections=connections,
-            via_device_id=via_device_id,
+            via_device_id=resolved_via_device_id,
         )
     except DeviceConnectionCollisionError as e:
         LOGGER.debug("Conflict with other device connections, only using meshtastic connections. %s", e)
@@ -721,7 +969,7 @@ async def _setup_meshtastic_device(  # noqa: PLR0913
         device_registry.async_update_device(
             d.id,
             new_connections=own_connections,
-            via_device_id=via_device_id,
+            via_device_id=resolved_via_device_id,
         )
 
 
@@ -779,13 +1027,6 @@ async def async_remove_entry(hass: HomeAssistant, entry: MeshtasticConfigEntry) 
         await async_unload_tcp_proxy(hass, entry)
     await MeshtasticChat.async_remove_store(hass, entry.entry_id)
     await async_remove_notify_node_keys(hass, entry.entry_id)
-
-
-async def async_reload_entry(
-    hass: HomeAssistant,
-    entry: MeshtasticConfigEntry,
-) -> None:
-    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_remove_config_entry_device(

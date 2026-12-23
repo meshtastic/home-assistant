@@ -12,6 +12,7 @@ import hashlib
 from copy import deepcopy
 from datetime import timedelta
 from enum import StrEnum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import google
@@ -126,11 +127,11 @@ class MeshtasticApiClientCommunicationError(
 
 
 class MeshtasticApiClientIdentityError(MeshtasticApiClientError):
-    """The endpoint serves a different keyed radio than the entry was set up for."""
+    """The endpoint serves a different radio than the entry was set up for."""
 
 
 class MeshtasticApiClient:
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         data: Mapping[str, Any],
         hass: HomeAssistant,
@@ -138,6 +139,9 @@ class MeshtasticApiClient:
         *,
         no_nodes: bool = False,
         expected_gateway_public_key: str | None = None,
+        expected_gateway_node_num: int | None = None,
+        gateway_identity_conflicted: bool = False,
+        on_gateway_key_learned: Callable[[str], None] | None = None,
     ) -> None:
         self._logger = LOGGER.getChild(self.__class__.__name__)
         self._connected = asyncio.Event()
@@ -173,6 +177,9 @@ class MeshtasticApiClient:
             no_nodes=no_nodes,
             heartbeat_interval=timedelta(minutes=5),
             expected_gateway_public_key=expected_gateway_public_key,
+            expected_gateway_node_num=expected_gateway_node_num,
+            gateway_identity_conflicted=gateway_identity_conflicted,
+            on_gateway_key_learned=on_gateway_key_learned,
         )
         self._packet_processor: asyncio.Task | None = None
         self._background_tasks: set[asyncio.Task] = set()
@@ -262,6 +269,10 @@ class MeshtasticApiClient:
     def add_connection_state_listener(self, listener: Callable[[ConnectionState], None]) -> Callable[[], None]:
         return self._interface.add_connection_state_listener(listener)
 
+    def confirm_gateway_identity(self, node_num: int, public_key: str | None) -> None:
+        """Adopt the gateway identity entry setup proved and persisted."""
+        self._interface.confirm_gateway_identity(node_num, public_key)
+
     async def _async_wait_node_ready(self) -> None:
         # The readiness event is cleared whenever the connection drops or the node re-runs its config
         # exchange, so an unbounded wait would hang setup on a radio that never comes back.
@@ -311,6 +322,21 @@ class MeshtasticApiClient:
 
     def get_node_info(self, node_id: int) -> MeshNode | None:
         return self._interface.find_node(node_id=node_id)
+
+    def get_nodes_view(self) -> Mapping[int, Mapping[str, Any]]:
+        """
+        Read-only view of every node in the gateway's node DB, selected or not, without copying it.
+
+        For a caller that only reads a few fields on every update: unlike ``async_get_all_nodes``
+        there is no deepcopy of the whole DB and no position transform. The outer mapping snapshots
+        which nodes exist and each node is a read-only proxy over the live DB entry, so consume the
+        view immediately and do not mutate nested values. Call this from the event loop: the DB
+        only changes in async interface code there, so a synchronous scan cannot see it change
+        half-way through.
+        """
+        return MappingProxyType(
+            {node_id: MappingProxyType(node_info) for node_id, node_info in self._interface.nodes().items()}
+        )
 
     def _sender_names(self, node_id: int | None) -> tuple[str | None, str | None]:
         """

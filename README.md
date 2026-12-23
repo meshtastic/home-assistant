@@ -64,7 +64,7 @@ Home Assistant includes the Marketplace (**Settings** > **Marketplace**), which 
 
 ### Configuration is done in the UI
 
-To change how a gateway is reached (a new IP address, serial port or Bluetooth address), open the integration, choose the entry's menu and select **Reconfigure**. Devices, entities and automations are kept. The new connection must reach the same radio: it is matched by public key, or by node number when a key is missing, and a different radio is rejected. A radio accepts one API client at a time, so a new address on the same radio can only be validated once the old connection is gone. The same check runs on every reconnect: if a configured address later serves a different keyed radio, the integration disconnects from it and the entry stays unavailable instead of following it, until the original radio is back and the entry is reloaded.
+To change how a gateway is reached (a new IP address, serial port or Bluetooth address), open the integration, choose the entry's menu and select **Reconfigure**. Devices, entities and automations are kept. The new connection must reach the same radio: it is matched by public key, or by node number when a key is missing, and a different radio is rejected. A radio accepts one API client at a time, so a new address on the same radio can only be validated once the old connection is gone. The same check runs on every reconnect and at startup, with the identity the entry expects: a radio reporting a different public key than the expected key is refused, and a radio reporting no public key at a different node number than the known number is refused; the integration disconnects from it and the entry stays unavailable instead of following it, until the original radio is back and the entry is reloaded. A gateway reporting no public key at the known node number still loads, and when a key is expected but no number is known yet, a keyless gateway loads and the first number it is observed at is stored with the entry and pinned for later reconnects, so a keyless gateway at a different number is refused afterwards. When no key is expected yet, the first keyed gateway at the known number (or the first gateway of all) has its key stored with the entry, so a reload verifies the same key the live connection enforced. The known number and key are kept with the entry from setup and reconfigure on; an older entry without them recovers the number from its gateway entities or device, and an accepted setup or reconfigure repairs the stored identity instead of leaving it absent or stale. If an older entry's gateway entities sit at two different numbers and nothing else resolves them, neither number is trusted: a gateway reporting no public key is refused at either number, a keyed gateway that does connect does not have its number or key stored or pinned as the entry's identity and its arrival does not remove the other number's device or entities, reconfigure cannot adopt it, and only a gateway whose public key matches the stored key repairs the entry. A gateway that loads without proving it is this entry's — a keyed gateway at a different number than the known number, with no stored key to judge it by, say — likewise has neither its number nor its key stored, no new gateway, channel or direct-message entities or devices are created for it, and existing devices are not rewired to point at it, so its arrival cannot become the entry's identity or lock the known gateway out.
 
 <!---->
 
@@ -112,6 +112,21 @@ USB auto-discovery matches nRF52 based radios. ESP32, RP2040 and CH340 boards sh
 ## Supported Platforms
 ### Sensor / Binary Sensor
 For nodes selected as part of the configuration, metrics are exposed as corresponding sensors.
+
+The gateway's **Online Nodes** sensor carries the list behind its count as attributes:
+`online_node_names`, and `online_nodes` with each node's id, short and long name and last-heard time.
+Nodes that share a name carry their node id in `online_node_names`, e.g. `Base (!49b5b850)`, so they
+can be told apart. The list uses the firmware's own two-hour online window and covers every node in
+the gateway's node database, selected or not, capped at the 50 most recently heard so a busy public
+mesh does not push hundreds of entries to every frontend; the count itself is the firmware's and is
+not capped, so the list can be shorter than the count. Nodes drop off the list as their two hours run
+out, even if nothing new is heard. A last-heard time more than five minutes in the future is not
+listed yet, and expiry uses that reported time, so a gateway clock running ahead can keep a node
+listed longer than two hours after it was actually heard.
+Anyone who can read this sensor in Home Assistant can see those node ids, names and last-heard times,
+including for nodes you did not select. There is no count-only mode: disabling the sensor removes
+the count as well as the list. The list itself is not recorded: Recorder stores the count only, so
+peer names do not accumulate in history.
 
 The gateway entity carries the radio's config as attributes, and each channel entity its settings. Fields
 the Meshtastic protobufs mark sensitive (passwords, PINs, private and channel keys) are left out, since

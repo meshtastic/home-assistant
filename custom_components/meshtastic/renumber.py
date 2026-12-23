@@ -12,13 +12,22 @@ import re
 import zlib
 from typing import TYPE_CHECKING, Any
 
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 
-from .const import DOMAIN, NOTIFY_NODE_KEYS_SAVE_DELAY, NOTIFY_NODE_KEYS_STORAGE_VERSION
+from .const import (
+    CONF_GATEWAY_PUBLIC_KEY,
+    CONF_OPTION_FILTER_NODES,
+    DOMAIN,
+    NOTIFY_NODE_KEYS_SAVE_DELAY,
+    NOTIFY_NODE_KEYS_STORAGE_VERSION,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Iterable, Mapping
 
+    from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
 
 NOTIFY_NODE_UNIQUE_ID_PREFIX = "meshtastic_node_"
@@ -48,6 +57,103 @@ def is_same_gateway(known_num: int | None, known_key: str | None, node: Mapping[
     if known_key and new_key:
         return known_key == new_key
     return known_num is not None and node.get("num") == known_num
+
+
+# the entity classes that belong to the gateway itself, as MeshtasticDeviceClass
+# names them in entity.py: their unique ids are {entry_id}_{class}_{node}[_...]
+_GATEWAY_ENTITY_CLASSES = frozenset({"gateway", "channel", "messages"})
+
+
+def gateway_entity_nums(entry_id: str, unique_ids: Iterable[str]) -> set[int]:
+    """Return the node numbers an entry's gateway, channel and messages entities carry."""
+    prefix = f"{entry_id}_"
+    nums = set()
+    for unique_id in unique_ids:
+        if not unique_id.startswith(prefix):
+            continue
+        parts = unique_id[len(prefix) :].split("_")
+        if len(parts) >= 2 and parts[0] in _GATEWAY_ENTITY_CLASSES and parts[1].isdigit():  # noqa: PLR2004
+            nums.add(int(parts[1]))
+    return nums
+
+
+def known_gateway_node_num(hass: HomeAssistant, entry: ConfigEntry) -> int | None:
+    """
+    Return the gateway node number an entry was set up for, from persisted evidence.
+
+    Created entries carry the number as their unique id, but a legacy entry's
+    unique id may be an endpoint or nothing, and a renumber can leave a numeric
+    unique id stale. The gateway's own entities are the next evidence: they are
+    created at the number the gateway actually reported at setup. When the two
+    disagree, the number the saved key renumbers to wins; with a saved key the
+    unique id was confirmed alongside it (creation, reconfigure, Supervisor
+    move), so it wins over entities a renumber has not rewritten yet; without
+    one, key saving was gated on the unique id matching, so entities at a
+    different number mean the unique id is the stale half. A selected node
+    carrying the saved key, then a lone gateway device (selected peers point
+    at it as their via device, the gateway itself has none), fill in when
+    neither the unique id nor the entities know a number. A lone device does
+    not break a conflict between gateway entities at two numbers, though: it
+    may have been created by an earlier load the evidence never proved, so
+    letting it resolve the conflict would make that load proof after the
+    fact. Conflicted entities with nothing else resolving them know no
+    number (see gateway_evidence_conflicted).
+    """
+    unique_num = int(entry.unique_id) if entry.unique_id and entry.unique_id.isdigit() else None
+    saved_key = entry.data.get(CONF_GATEWAY_PUBLIC_KEY)
+    entity_registry = er.async_get(hass)
+    entity_nums = gateway_entity_nums(
+        entry.entry_id,
+        (e.unique_id for e in er.async_entries_for_config_entry(entity_registry, entry.entry_id)),
+    )
+    canonical = canonical_node_num(saved_key)
+    if len(entity_nums) == 1:
+        entity_num: int | None = next(iter(entity_nums))
+    elif entity_nums and canonical in entity_nums:
+        # a refused renumber can leave gateway entities at both numbers; the
+        # entry follows the gateway to the number its key renumbers to
+        entity_num = canonical
+    else:
+        entity_num = None
+    known_num: int | None
+    if entity_num is not None and unique_num is not None and entity_num != unique_num:
+        known_num = canonical if canonical in (entity_num, unique_num) else unique_num if saved_key else entity_num
+    else:
+        known_num = entity_num if entity_num is not None else unique_num
+    if known_num is None and saved_key:
+        known_num = next(
+            (
+                el["id"]
+                for el in entry.options.get(CONF_OPTION_FILTER_NODES, [])
+                if el.get("public_key") == saved_key and isinstance(el.get("id"), int)
+            ),
+            None,
+        )
+    if known_num is None and len(entity_nums) <= 1:
+        device_nums = {
+            int(ident)
+            for device in dr.async_entries_for_config_entry(dr.async_get(hass), entry.entry_id)
+            if device.via_device_id is None
+            for domain, ident in device.identifiers
+            if domain == DOMAIN and ident.isdigit()
+        }
+        known_num = next(iter(device_nums)) if len(device_nums) == 1 else None
+    return known_num
+
+
+def gateway_evidence_conflicted(entity_nums: Collection[int], known_num: int | None) -> bool:
+    """
+    Return whether persisted gateway evidence conflicts without resolving.
+
+    Gateway entities at two numbers (a refused renumber can leave them at
+    both) prove neither number when nothing else resolves them: no numeric
+    unique id, no saved key renumbering to one of them, no selected node
+    carrying the saved key, and a lone device is not allowed to break the
+    tie. A keyless gateway then cannot prove itself at either number, and
+    no gateway's arrival may be persisted as the entry's identity; only a
+    key matching the saved key proves the gateway and repairs the entry.
+    """
+    return len(entity_nums) > 1 and known_num is None
 
 
 def find_renumbered_nodes(

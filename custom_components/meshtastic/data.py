@@ -32,6 +32,11 @@ class MeshtasticData:
     coordinator: MeshtasticDataUpdateCoordinator
     integration: Integration
     gateway_node: Mapping[str, Any]
+    # the gateway number setup proved from persisted evidence, or None when
+    # the loaded gateway is unproven (a keyed gateway at a different number
+    # with no saved key, say): only a proven gateway may leave new identity
+    # evidence behind, so gateway entity and device creation gate on it
+    proven_gateway_num: int | None = None
 
 
 DATA_COMPONENT: HassKey[EntityComponent[MeshtasticEntity]] = HassKey(DOMAIN)

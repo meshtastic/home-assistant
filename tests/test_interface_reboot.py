@@ -785,7 +785,11 @@ async def test_a_loop_initiated_reconnect_still_commits_its_exchange() -> None:
         await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
         await settle()
         events.clear()
-        radio.config_stream_packets = [[node_packet(0x4444, "Peer B")]]
+        # a completed exchange identifies the gateway with my_info; one that
+        # never does is refused once an identity is pinned
+        radio.config_stream_packets = [
+            [mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)), node_packet(0x4444, "Peer B")]
+        ]
 
         # the stream ends under the loop, which reconnects by itself
         await radio.disconnect()

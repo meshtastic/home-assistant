@@ -15,6 +15,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
+from custom_components import meshtastic as meshtastic_module
 from custom_components.meshtastic import async_setup_meshtastic_chat, services
 from custom_components.meshtastic.api import (
     EVENT_MESHTASTIC_API_TELEMETRY,
@@ -23,11 +24,12 @@ from custom_components.meshtastic.api import (
     MeshtasticApiClientError,
 )
 from custom_components.meshtastic.chat import DATA_CHAT
-from custom_components.meshtastic.const import CONF_GATEWAY_PUBLIC_KEY, DOMAIN
+from custom_components.meshtastic.const import CONF_GATEWAY_PUBLIC_KEY, CONF_OPTION_FILTER_NODES, DOMAIN
 from custom_components.meshtastic.frontend import CHAT_PANEL_URL_PATH
+from custom_components.meshtastic.renumber import gateway_entity_nums, known_gateway_node_num
 from custom_components.meshtastic.services import SUPPORTED_SERVICES
 
-from .conftest import GATEWAY_KEY, GATEWAY_NUM, PEER_NUM, FakeClient, canonical, make_node
+from .conftest import GATEWAY_KEY, GATEWAY_NUM, PEER_KEY, PEER_NUM, FakeClient, canonical, make_node
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -478,3 +480,685 @@ async def test_setup_failure_after_chat_setup_unregisters_the_chat(
     assert entry.entry_id not in hass.data.get(DATA_CHAT, {})
     assert CHAT_PANEL_URL_PATH not in hass.data.get("frontend_panels", {})
     fake_client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.parametrize("saved_key", [GATEWAY_KEY, None])
+async def test_setup_refuses_keyless_gateway_with_a_different_number_than_known(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient, saved_key: str | None
+) -> None:
+    # the entry's known number is its unique id; a keyless replacement at a
+    # different number is refused whether or not a key was saved
+    if saved_key:
+        hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: saved_key})
+    replacement = make_node(OTHER_NUM, "Replacement")
+    fake_client.nodes[OTHER_NUM] = replacement
+    fake_client.gateway_num = OTHER_NUM
+
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    if saved_key:
+        assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == saved_key
+    fake_client.disconnect.assert_awaited_once()
+
+
+async def test_setup_allows_keyless_gateway_at_the_known_number_with_a_saved_key(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY})
+    fake_client.nodes[GATEWAY_NUM] = make_node(GATEWAY_NUM, "Gateway")
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+
+
+async def test_setup_allows_keyless_gateway_with_no_saved_identity(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    # first setup: no saved key and no known number to compare against
+    hass.config_entries.async_update_entry(entry, unique_id="192.0.2.10:4403")
+    fake_client.nodes[GATEWAY_NUM] = make_node(GATEWAY_NUM, "Gateway")
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    # the accepted first gateway becomes the entry's persisted identity, so a
+    # later keyless replacement is judged against its number
+    assert entry.unique_id == str(GATEWAY_NUM)
+
+
+@pytest.mark.parametrize("unique_id", ["192.0.2.10:4403", None])
+@pytest.mark.parametrize("evidence", ["entity", "device"])
+async def test_setup_refuses_keyless_replacement_for_a_legacy_entry_without_a_numeric_unique_id(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    fake_client: FakeClient,
+    unique_id: str | None,
+    evidence: str,
+) -> None:
+    # a legacy entry's unique id knows no number, but its gateway entity or
+    # device does: a keyless replacement at a different number is refused
+    hass.config_entries.async_update_entry(entry, unique_id=unique_id)
+    if evidence == "entity":
+        er.async_get(hass).async_get_or_create(
+            DOMAIN, DOMAIN, f"{entry.entry_id}_gateway_{GATEWAY_NUM}", config_entry=entry
+        )
+    else:
+        dr.async_get(hass).async_get_or_create(
+            config_entry_id=entry.entry_id, identifiers={(DOMAIN, str(GATEWAY_NUM))}, name="Gateway"
+        )
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Replacement")
+    fake_client.gateway_num = OTHER_NUM
+
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.unique_id == unique_id
+    fake_client.disconnect.assert_awaited_once()
+
+
+async def test_setup_repairs_a_legacy_unique_id_from_the_gateway_entity_evidence(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    # the keyless gateway at the number its entities carry loads, and the
+    # entry's unique id is backfilled so the number is known from then on
+    hass.config_entries.async_update_entry(entry, unique_id=None)
+    er.async_get(hass).async_get_or_create(
+        DOMAIN, DOMAIN, f"{entry.entry_id}_gateway_{GATEWAY_NUM}", config_entry=entry
+    )
+    fake_client.nodes[GATEWAY_NUM] = make_node(GATEWAY_NUM, "Gateway")
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(GATEWAY_NUM)
+
+
+@pytest.mark.usefixtures("fake_client")
+async def test_setup_backfills_unique_id_and_key_for_a_legacy_bluetooth_entry(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    # key saving is not TCP-only once the gateway is accepted: a legacy
+    # Bluetooth entry gains both halves of the persisted identity
+    hass.config_entries.async_update_entry(
+        entry,
+        unique_id="AA:BB:CC:DD:EE:FF",
+        data={"connection_type": "bluetooth", "bluetooth_address": "AA:BB:CC:DD:EE:FF"},
+    )
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(GATEWAY_NUM)
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+
+
+async def test_setup_repairs_a_unique_id_stale_since_a_renumber_before_first_setup(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    # validation confirmed the gateway at the old number and saved its key;
+    # it renumbered (same key) before the first setup, with no gateway
+    # entities yet to follow. The saved key proves the renumber, so the
+    # unique id follows instead of staying stale forever
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY})
+    fake_client.nodes = {OTHER_NUM: make_node(OTHER_NUM, "Gateway", GATEWAY_KEY), PEER_NUM: fake_client.nodes[PEER_NUM]}
+    fake_client.gateway_num = OTHER_NUM
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(OTHER_NUM)
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+
+    # from then on the keyless gateway is judged against its actual number:
+    # keyless at the new number loads, keyless at the stale old one refuses
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway")
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    fake_client.nodes[GATEWAY_NUM] = make_node(GATEWAY_NUM, "Replacement")
+    fake_client.gateway_num = GATEWAY_NUM
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.unique_id == str(OTHER_NUM)
+
+
+async def test_setup_judges_a_keyless_gateway_against_its_entities_when_the_unique_id_is_stale(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    # an entry left stale by an earlier setup already has gateway entities
+    # at the gateway's actual number: the keyless gateway there loads (the
+    # stale unique id does not refuse it) and the unique id is repaired
+    er.async_get(hass).async_get_or_create(DOMAIN, DOMAIN, f"{entry.entry_id}_gateway_{OTHER_NUM}", config_entry=entry)
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway")
+    fake_client.gateway_num = OTHER_NUM
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(OTHER_NUM)
+
+
+def _conflicted_gateway_entities(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    # a refused renumber can leave gateway entities at both numbers; with a
+    # legacy unique id neither number is proven to be this entry's gateway
+    for num in (GATEWAY_NUM, OTHER_NUM):
+        er.async_get(hass).async_get_or_create(DOMAIN, DOMAIN, f"{entry.entry_id}_gateway_{num}", config_entry=entry)
+
+
+@pytest.mark.parametrize("saved_key", [None, GATEWAY_KEY])
+@pytest.mark.parametrize("gateway_num", [GATEWAY_NUM, OTHER_NUM])
+async def test_setup_refuses_keyless_gateway_when_gateway_entities_conflict(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    fake_client: FakeClient,
+    saved_key: str | None,
+    gateway_num: int,
+) -> None:
+    # gateway entities at two numbers prove neither: a keyless gateway at
+    # either number is refused instead of loading and backfilling the first
+    # arrival as the entry's unique id, locking the other number out
+    hass.config_entries.async_update_entry(
+        entry,
+        unique_id=None,
+        data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: saved_key} if saved_key else entry.data,
+    )
+    _conflicted_gateway_entities(hass, entry)
+    fake_client.nodes[gateway_num] = make_node(gateway_num, "Gateway")
+    fake_client.gateway_num = gateway_num
+
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.unique_id is None
+    if saved_key:
+        assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == saved_key
+    fake_client.disconnect.assert_awaited_once()
+
+
+async def test_setup_refuses_keyless_gateway_when_a_lone_device_sits_at_a_conflicted_number(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    # a lone gateway device does not break the tie between gateway entities
+    # at two numbers: it may have been created by an earlier unproven load
+    hass.config_entries.async_update_entry(entry, unique_id=None)
+    _conflicted_gateway_entities(hass, entry)
+    dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, str(OTHER_NUM))}, name="Gateway"
+    )
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway")
+    fake_client.gateway_num = OTHER_NUM
+
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.unique_id is None
+
+
+async def test_setup_saved_key_match_self_heals_conflicted_gateway_entities(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    # the saved key is the recovery from conflicted entity evidence: a keyed
+    # gateway matching it loads at either number and repairs the unique id
+    hass.config_entries.async_update_entry(
+        entry, unique_id=None, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY}
+    )
+    _conflicted_gateway_entities(hass, entry)
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway", GATEWAY_KEY)
+    fake_client.gateway_num = OTHER_NUM
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(OTHER_NUM)
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+
+
+async def test_setup_keyed_gateway_persists_nothing_while_gateway_entities_conflict(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    # with no saved key, a keyed gateway at a conflicted number loads but
+    # proves nothing: no unique id is backfilled and its key is not saved,
+    # so the gateway at the other number is not locked out afterwards
+    hass.config_entries.async_update_entry(entry, unique_id=None)
+    _conflicted_gateway_entities(hass, entry)
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway", PEER_KEY)
+    fake_client.gateway_num = OTHER_NUM
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id is None
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+
+    # the device that load created does not resolve the conflict either: the
+    # same gateway reporting keyless is refused, and nothing is persisted
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway")
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.unique_id is None
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+
+    # and the keyed gateway at the other conflicted number still loads,
+    # still persisting nothing
+    fake_client.nodes[GATEWAY_NUM] = make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY)
+    fake_client.gateway_num = GATEWAY_NUM
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id is None
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+
+
+async def test_setup_ambiguous_entity_membership_does_not_repair_the_unique_id(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    # the numeric unique id resolves which conflicted number is this entry's,
+    # so a keyed gateway at the other entity number loads (no key is saved to
+    # refuse it on) but its membership among two entity numbers proves
+    # nothing: the unique id is not moved to it and its key is not saved
+    _conflicted_gateway_entities(hass, entry)
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway", PEER_KEY)
+    fake_client.gateway_num = OTHER_NUM
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(GATEWAY_NUM)
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+
+
+async def test_setup_unproven_keyed_gateway_at_a_different_number_creates_no_gateway_entities(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    # a numeric unique id, no saved key and no gateway entities yet: a keyed
+    # gateway at a different number loads unproven and persists nothing, and
+    # platform setup must not create gateway/channel/messages entities at
+    # its number either, or those sole entities would override the unique
+    # id, the arrival would become the known number, and the keyless
+    # gateway at the known number would be the one refused afterwards
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway", PEER_KEY)
+    fake_client.gateway_num = OTHER_NUM
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(GATEWAY_NUM)
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+    entity_nums = gateway_entity_nums(
+        entry.entry_id,
+        (e.unique_id for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)),
+    )
+    assert entity_nums == set()
+    assert known_gateway_node_num(hass, entry) == GATEWAY_NUM
+
+    # the same gateway reporting keyless is refused, still persisting nothing
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway")
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.unique_id == str(GATEWAY_NUM)
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+    assert known_gateway_node_num(hass, entry) == GATEWAY_NUM
+
+    # and the keyless gateway at the known number still loads, creating its
+    # gateway entities only now that the identity is proven
+    fake_client.nodes[GATEWAY_NUM] = make_node(GATEWAY_NUM, "Gateway")
+    fake_client.gateway_num = GATEWAY_NUM
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(GATEWAY_NUM)
+    assert er.async_get(hass).async_get_entity_id(DOMAIN, DOMAIN, f"{entry.entry_id}_gateway_{GATEWAY_NUM}") is not None
+
+
+@pytest.mark.parametrize("shape", ["known_selected_and_heard", "known_absent", "arrival_selected", "devices_standing"])
+async def test_setup_unproven_keyed_gateway_does_not_collapse_lone_device_evidence(  # noqa: PLR0915
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient, shape: str
+) -> None:
+    # a legacy entry whose known number rests only on the lone via-device-less
+    # gateway device: a keyed gateway at a different number loads unproven,
+    # and device setup must not create a gateway device for it or rewire the
+    # known device (or a selected node's new device) around it, or the lone
+    # evidence collapses, the arrival loads keyless next time as the entry's
+    # identity, and the known gateway is the one refused afterwards
+    filter_nums = [PEER_NUM] if shape == "known_absent" else [GATEWAY_NUM, PEER_NUM]
+    if shape == "arrival_selected":
+        filter_nums.append(OTHER_NUM)
+    hass.config_entries.async_update_entry(
+        entry,
+        unique_id=None,
+        options={CONF_OPTION_FILTER_NODES: [{"id": num, "name": str(num)} for num in filter_nums]},
+    )
+    device_registry = dr.async_get(hass)
+    entity_registry = er.async_get(hass)
+    known_device = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={(DOMAIN, str(GATEWAY_NUM))}, name="Gateway"
+    )
+    if shape == "devices_standing":
+        # the arrival and the peer already stand as devices via the known
+        # gateway: neither may be rewired around the unproven arrival
+        for num in (OTHER_NUM, PEER_NUM):
+            device_registry.async_get_or_create(
+                config_entry_id=entry.entry_id,
+                identifiers={(DOMAIN, str(num))},
+                name=str(num),
+                via_device_id=known_device.id,
+            )
+    assert known_gateway_node_num(hass, entry) == GATEWAY_NUM
+    if shape == "known_absent":
+        del fake_client.nodes[GATEWAY_NUM]
+    else:
+        fake_client.nodes[GATEWAY_NUM] = make_node(GATEWAY_NUM, "Gateway")
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway", PEER_KEY)
+    fake_client.gateway_num = OTHER_NUM
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id is None
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+    assert (
+        gateway_entity_nums(
+            entry.entry_id,
+            (e.unique_id for e in er.async_entries_for_config_entry(entity_registry, entry.entry_id)),
+        )
+        == set()
+    )
+    assert known_gateway_node_num(hass, entry) == GATEWAY_NUM
+    assert known_device.via_device_id is None
+    # no new device is created for the arrival or for a selected node whose
+    # device does not exist yet; their entities load without one instead of
+    # leaving a second via-device-less device behind, and devices already
+    # standing keep pointing via the known gateway
+    for num in (OTHER_NUM, PEER_NUM):
+        device = device_registry.async_get_device_by_identifier((DOMAIN, str(num)), entry.entry_id)
+        if shape == "devices_standing":
+            assert device is not None
+            assert device.via_device_id == known_device.id
+        else:
+            assert device is None
+        sensor_entity_id = entity_registry.async_get_entity_id(
+            "sensor", DOMAIN, f"{entry.entry_id}_sensor_{num}_node_long_name"
+        )
+        if num == PEER_NUM or shape == "arrival_selected":
+            assert sensor_entity_id is not None
+            sensor_entry = entity_registry.async_get(sensor_entity_id)
+            assert sensor_entry is not None
+            assert sensor_entry.device_id == (device.id if shape == "devices_standing" else None)
+            assert hass.states.get(sensor_entity_id) is not None
+
+    # the same gateway reporting keyless is refused, still persisting nothing
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway")
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.unique_id is None
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+    assert known_gateway_node_num(hass, entry) == GATEWAY_NUM
+    assert known_device.via_device_id is None
+    arrival_device = device_registry.async_get_device_by_identifier((DOMAIN, str(OTHER_NUM)), entry.entry_id)
+    if shape == "devices_standing":
+        assert arrival_device is not None
+        assert arrival_device.via_device_id == known_device.id
+    else:
+        assert arrival_device is None
+
+    # and the keyless gateway at the known number still loads, backfilling
+    # the unique id and creating the selected peer's device only now
+    fake_client.nodes[GATEWAY_NUM] = make_node(GATEWAY_NUM, "Gateway")
+    fake_client.gateway_num = GATEWAY_NUM
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(GATEWAY_NUM)
+    peer_device = device_registry.async_get_device_by_identifier((DOMAIN, str(PEER_NUM)), entry.entry_id)
+    assert peer_device is not None
+    assert peer_device.via_device_id == known_device.id
+    peer_sensor_id = entity_registry.async_get_entity_id(
+        "sensor", DOMAIN, f"{entry.entry_id}_sensor_{PEER_NUM}_node_long_name"
+    )
+    assert peer_sensor_id is not None
+    peer_sensor_entry = entity_registry.async_get(peer_sensor_id)
+    assert peer_sensor_entry is not None
+    assert peer_sensor_entry.device_id == peer_device.id
+
+
+async def test_setup_saved_key_keyless_gateway_without_known_number_pins_its_number(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    # a saved key with no known number: the keyless gateway loads, and its
+    # number must be pinned by the gateway entities and the backfilled
+    # unique id, because the device fallback cannot resolve it while an
+    # orphan via-device-less peer device also stands. Without the pin a
+    # keyless gateway at a different number would load next time
+    hass.config_entries.async_update_entry(
+        entry,
+        unique_id=None,
+        data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY},
+        options={CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer"}]},
+    )
+    device_registry = dr.async_get(hass)
+    for num in (GATEWAY_NUM, PEER_NUM):
+        device_registry.async_get_or_create(
+            config_entry_id=entry.entry_id, identifiers={(DOMAIN, str(num))}, name=str(num)
+        )
+    assert known_gateway_node_num(hass, entry) is None
+    fake_client.nodes = {GATEWAY_NUM: make_node(GATEWAY_NUM, "Gateway")}
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(GATEWAY_NUM)
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+    assert gateway_entity_nums(
+        entry.entry_id,
+        (e.unique_id for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)),
+    ) == {GATEWAY_NUM}
+    assert known_gateway_node_num(hass, entry) == GATEWAY_NUM
+
+    # a keyless gateway at a different number is refused, persisting nothing
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway")
+    fake_client.gateway_num = OTHER_NUM
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.unique_id == str(GATEWAY_NUM)
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+    assert known_gateway_node_num(hass, entry) == GATEWAY_NUM
+
+    # and the keyless gateway at the pinned number still loads
+    fake_client.gateway_num = GATEWAY_NUM
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(GATEWAY_NUM)
+
+
+async def test_setup_unproven_conflicted_gateway_entities_do_not_recreate_their_device(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    # gateway entities already standing at the arrival's number are re-added
+    # live on an unproven load, but when their device is gone, re-adding
+    # them must not recreate it: a new via-device-less device is identity
+    # evidence an unproven load may not leave behind
+    hass.config_entries.async_update_entry(
+        entry,
+        unique_id=None,
+        options={CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer"}]},
+    )
+    _conflicted_gateway_entities(hass, entry)
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway", PEER_KEY)
+    fake_client.gateway_num = OTHER_NUM
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id is None
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+    assert known_gateway_node_num(hass, entry) is None
+    device_registry = dr.async_get(hass)
+    for num in (GATEWAY_NUM, OTHER_NUM, PEER_NUM):
+        assert device_registry.async_get_device_by_identifier((DOMAIN, str(num)), entry.entry_id) is None
+    arrival_entity_id = er.async_get(hass).async_get_entity_id(DOMAIN, DOMAIN, f"{entry.entry_id}_gateway_{OTHER_NUM}")
+    assert arrival_entity_id is not None
+    arrival_entry = er.async_get(hass).async_get(arrival_entity_id)
+    assert arrival_entry is not None
+    assert arrival_entry.device_id is None
+    assert hass.states.get(arrival_entity_id) is not None
+
+    # the conflict still stands: the same gateway reporting keyless is refused
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway")
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.unique_id is None
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+
+
+async def test_setup_unproven_keyed_load_while_conflicted_keeps_the_other_conflicted_device(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    # the other conflicted number's record is in the loaded gateway's node DB
+    # and is not selected: device cleanup must not remove its device, or the
+    # gateway entity attached to it leaves the registry, the conflict
+    # collapses to the arrival's number, and the next keyless load backfills
+    # the arrival as the entry's identity, locking the other number out
+    hass.config_entries.async_update_entry(
+        entry,
+        unique_id=None,
+        options={CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer"}]},
+    )
+    device_registry = dr.async_get(hass)
+    entity_registry = er.async_get(hass)
+    for num in (GATEWAY_NUM, OTHER_NUM):
+        device = device_registry.async_get_or_create(
+            config_entry_id=entry.entry_id, identifiers={(DOMAIN, str(num))}, name="Gateway"
+        )
+        entity_registry.async_get_or_create(
+            DOMAIN,
+            DOMAIN,
+            f"{entry.entry_id}_gateway_{num}",
+            suggested_object_id=f"gateway_{num}",
+            config_entry=entry,
+            device_id=device.id,
+        )
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway", PEER_KEY)
+    fake_client.gateway_num = OTHER_NUM
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id is None
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+    for num in (GATEWAY_NUM, OTHER_NUM):
+        assert device_registry.async_get_device_by_identifier((DOMAIN, str(num)), entry.entry_id) is not None
+        assert entity_registry.async_get_entity_id(DOMAIN, DOMAIN, f"{entry.entry_id}_gateway_{num}") is not None
+    # gateway entities already standing at the arrival's number are still
+    # added live: re-adding them leaves no new identity evidence behind
+    arrival_entity_id = entity_registry.async_get_entity_id(DOMAIN, DOMAIN, f"{entry.entry_id}_gateway_{OTHER_NUM}")
+    assert arrival_entity_id is not None
+    assert hass.states.get(arrival_entity_id) is not None
+
+    # the conflict still stands: the same gateway reporting keyless is
+    # refused, and nothing is backfilled from the unproven load
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway")
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.unique_id is None
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+
+    # and the keyed gateway at the other conflicted number still loads,
+    # still persisting nothing
+    fake_client.nodes[GATEWAY_NUM] = make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY)
+    fake_client.gateway_num = GATEWAY_NUM
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id is None
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+
+
+async def test_setup_failure_after_platforms_forwarded_unloads_them(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    # the forwarded platforms' entities must not stay live for an entry whose
+    # setup then fails: unload never runs for a failed setup
+    with patch("custom_components.meshtastic.services.async_register_gateway", side_effect=RuntimeError("boom")):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, f"{entry.entry_id}_sensor_{PEER_NUM}_node_long_name"
+    )
+    assert entity_id is not None
+    state = hass.states.get(entity_id)
+    assert state is None or state.state == "unavailable"
+    fake_client.disconnect.assert_awaited_once()
+
+
+async def test_learned_gateway_key_is_persisted_without_reloading_and_judges_the_reload(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    # a serial entry with a known number but no saved key, whose gateway
+    # first reports no key: when a later reconnect learns the key at the
+    # known number, it is persisted with the entry (without reloading the
+    # entry it was learned under), so a reload refuses a replacement instead
+    # of attaching it under the identity the live client had enforced
+    hass.config_entries.async_update_entry(
+        entry,
+        data={"connection_type": "serial", "serial_port": "/dev/ttyACM0"},
+    )
+    fake_client.nodes[GATEWAY_NUM] = make_node(GATEWAY_NUM, "Gateway")
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+
+    learned = meshtastic_module.MeshtasticApiClient.call_args.kwargs["on_gateway_key_learned"]
+    learned(GATEWAY_KEY)
+    await hass.async_block_till_done()
+
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+    # persisting the learned key is not a reason to reload the entry
+    assert entry.state is ConfigEntryState.LOADED
+    fake_client.connect.assert_awaited_once()
+    fake_client.disconnect.assert_not_awaited()
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    fake_client.nodes[GATEWAY_NUM] = make_node(GATEWAY_NUM, "Replacement", PEER_KEY)
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY

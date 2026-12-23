@@ -79,6 +79,9 @@ def test_gateway_identity_prefers_the_key_over_the_number() -> None:
     assert not is_same_gateway(GATEWAY_NUM, GATEWAY_KEY, make_node(GATEWAY_NUM, "Gateway", PEER_KEY))
     assert is_same_gateway(GATEWAY_NUM, None, make_node(GATEWAY_NUM, "Gateway"))
     assert not is_same_gateway(GATEWAY_NUM, None, make_node(PEER_NUM, "Peer"))
+    # a keyless gateway falls back to the known number even when a key is saved
+    assert is_same_gateway(GATEWAY_NUM, GATEWAY_KEY, make_node(GATEWAY_NUM, "Gateway"))
+    assert not is_same_gateway(GATEWAY_NUM, GATEWAY_KEY, make_node(PEER_NUM, "Peer"))
 
 
 def test_unique_ids_are_rewritten_by_whole_token_only() -> None:

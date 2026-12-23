@@ -42,12 +42,23 @@ def gateway_exchange(num: int, key: bytes | None) -> list[mesh_pb2.FromRadio]:
     return [mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=num)), node_packet(num, "Gateway", key)]
 
 
-async def start_gateway(
-    radio: FakeRadio, *, expected_key: str | None = GATEWAY_KEY, key: bytes | None = GATEWAY_KEY_BYTES
+async def start_gateway(  # noqa: PLR0913
+    radio: FakeRadio,
+    *,
+    expected_key: str | None = GATEWAY_KEY,
+    expected_num: int | None = GATEWAY_NUM,
+    key: bytes | None = GATEWAY_KEY_BYTES,
+    num: int = GATEWAY_NUM,
+    conflicted: bool = False,
 ) -> MeshInterface:
-    radio.config_stream_packets = [gateway_exchange(GATEWAY_NUM, key)]
+    radio.config_stream_packets = [gateway_exchange(num, key)]
     interface = MeshInterface(
-        connection=radio, no_nodes=True, enable_mqtt_proxy=False, expected_gateway_public_key=expected_key
+        connection=radio,
+        no_nodes=True,
+        enable_mqtt_proxy=False,
+        expected_gateway_public_key=expected_key,
+        expected_gateway_node_num=expected_num,
+        gateway_identity_conflicted=conflicted,
     )
     await interface.start()
     assert await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
@@ -187,7 +198,7 @@ async def test_reconnect_keyless_gateway_still_activates(monkeypatch: pytest.Mon
     radio = FakeRadio()
     interface = await start_gateway(radio)
     try:
-        scripted_reconnect(radio, [(gateway_exchange(OTHER_NUM, None), True, None)])
+        scripted_reconnect(radio, [(gateway_exchange(GATEWAY_NUM, None), True, None)])
 
         await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
         await settle()
@@ -195,6 +206,121 @@ async def test_reconnect_keyless_gateway_still_activates(monkeypatch: pytest.Mon
         assert not interface.identity_refused
         assert interface._connected_node_ready.is_set()
         assert interface.connection_state == ConnectionState.CONNECTED
+        connected = interface.connected_node()
+        assert connected is not None
+        assert connected["num"] == GATEWAY_NUM
+    finally:
+        await interface.stop()
+
+
+async def test_reconnect_to_a_keyless_radio_with_a_different_number_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = await start_gateway(radio)
+    events = collect_node_updates(interface)
+    texts = collect_text(interface)
+    states: list[ConnectionState] = []
+    interface.add_connection_state_listener(states.append)
+    try:
+        scripted_reconnect(
+            radio,
+            [
+                (
+                    [
+                        *gateway_exchange(OTHER_NUM, None),
+                        node_packet(PEER_NUM, "Replacement peer"),
+                        timestamp_packet(PEER_NUM, 123456),
+                    ],
+                    True,
+                    None,
+                )
+            ],
+        )
+
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert interface.identity_refused
+        assert not interface._connected_node_ready.is_set()
+        assert interface.connection_state == ConnectionState.FAILED
+        assert ConnectionState.CONNECTED not in states
+        assert not radio.is_connected
+        assert radio.connects == 2
+        assert interface._connected_node_info is not None
+        assert interface._connected_node_info.my_node_num == GATEWAY_NUM
+        assert OTHER_NUM not in interface._node_database
+        assert PEER_NUM not in interface._node_database
+        assert events == []
+        assert texts == []
+    finally:
+        await interface.stop()
+
+
+async def test_incomplete_reconnect_exchange_from_a_keyless_different_radio_is_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = await start_gateway(radio)
+    attempts: list[tuple[list[mesh_pb2.FromRadio], bool, Callable[[], None] | None]] = [
+        (gateway_exchange(OTHER_NUM, None), False, None),
+        (gateway_exchange(OTHER_NUM, None), True, None),
+    ]
+    try:
+        scripted_reconnect(radio, attempts)
+
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert interface.identity_refused
+        assert len(attempts) == 1
+        assert not radio.is_connected
+    finally:
+        await interface.stop()
+
+
+async def test_keyless_first_activation_pins_its_number(monkeypatch: pytest.MonkeyPatch) -> None:
+    # no saved identity at all: the first keyless gateway loads, a later
+    # keyless swap to a different number does not
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = await start_gateway(radio, expected_key=None, expected_num=None, key=None)
+    try:
+        assert not interface.identity_refused
+        scripted_reconnect(radio, [(gateway_exchange(OTHER_NUM, None), True, None)])
+
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert interface.identity_refused
+        assert interface.connection_state == ConnectionState.FAILED
+        assert OTHER_NUM not in interface._node_database
+    finally:
+        await interface.stop()
+
+
+async def test_keyless_reconnect_at_the_renumbered_number_still_activates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = await start_gateway(radio)
+    try:
+        # same key at a new number renumbers; the known number follows it, so
+        # a later keyless reconnect is judged against the new number
+        scripted_reconnect(radio, [(gateway_exchange(OTHER_NUM, GATEWAY_KEY_BYTES), True, None)])
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+        assert not interface.identity_refused
+
+        scripted_reconnect(radio, [(gateway_exchange(OTHER_NUM, None), True, None)])
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert not interface.identity_refused
+        assert interface._connected_node_ready.is_set()
         connected = interface.connected_node()
         assert connected is not None
         assert connected["num"] == OTHER_NUM
@@ -346,5 +472,530 @@ async def test_reconnect_same_number_different_key_is_refused(monkeypatch: pytes
 
         assert interface.identity_refused
         assert interface._node_database[GATEWAY_NUM]["user"]["publicKey"] == GATEWAY_KEY
+    finally:
+        await interface.stop()
+
+
+async def test_startup_to_a_keyless_radio_with_a_different_number_is_refused() -> None:
+    radio = FakeRadio()
+    radio.config_stream_packets = [
+        [
+            *gateway_exchange(OTHER_NUM, None),
+            node_packet(PEER_NUM, "Replacement peer"),
+            timestamp_packet(PEER_NUM, 123456),
+        ]
+    ]
+    interface = MeshInterface(
+        connection=radio,
+        no_nodes=True,
+        enable_mqtt_proxy=False,
+        expected_gateway_public_key=GATEWAY_KEY,
+        expected_gateway_node_num=GATEWAY_NUM,
+    )
+    events = collect_node_updates(interface)
+    texts = collect_text(interface)
+    streamed, subscriber = collect_stream(interface)
+    await settle()
+    await interface.start()
+    try:
+        assert not await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        assert interface.identity_refused
+        assert interface.connection_state == ConnectionState.FAILED
+        assert not radio.is_connected
+        assert interface.connected_node() is None
+        assert OTHER_NUM not in interface._node_database
+        assert PEER_NUM not in interface._node_database
+        assert events == []
+        assert texts == []
+        assert "node_info" not in streamed
+        assert "packet" not in streamed
+    finally:
+        subscriber.cancel()
+        await interface.stop()
+
+
+async def test_reboot_restart_to_a_keyless_different_radio_is_refused_without_retry() -> None:
+    radio = FakeRadio()
+    interface = await start_gateway(radio)
+    events = collect_node_updates(interface)
+    texts = collect_text(interface)
+    streamed, subscriber = collect_stream(interface)
+    await settle()
+    try:
+        radio.config_stream_packets = [
+            [
+                *gateway_exchange(OTHER_NUM, None),
+                node_packet(PEER_NUM, "Replacement peer"),
+                timestamp_packet(PEER_NUM, 123456),
+            ]
+        ]
+        radio.receive(mesh_pb2.FromRadio(rebooted=True))
+
+        for _ in range(500):
+            if interface.identity_refused:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+
+        assert interface.identity_refused
+        assert not interface._connected_node_ready.is_set()
+        assert interface.connection_state == ConnectionState.FAILED
+        assert not radio.is_connected
+        assert radio.connects == 2
+        assert OTHER_NUM not in interface._node_database
+        assert PEER_NUM not in interface._node_database
+        assert events == []
+        assert texts == []
+        assert "node_info" not in streamed
+        assert "packet" not in streamed
+    finally:
+        subscriber.cancel()
+        await interface.stop()
+
+
+async def test_reconnect_exchange_with_no_gateway_record_is_judged_by_number(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a completed exchange that never carries the gateway's own record is
+    # keyless evidence: my_info's number alone decides
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = await start_gateway(radio)
+    try:
+        scripted_reconnect(
+            radio,
+            [([mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=OTHER_NUM))], True, None)],
+        )
+
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert interface.identity_refused
+        assert interface.connection_state == ConnectionState.FAILED
+        assert not radio.is_connected
+        assert OTHER_NUM not in interface._node_database
+    finally:
+        await interface.stop()
+
+
+async def test_completed_reconnect_exchange_with_no_my_info_is_refused_without_committing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a completed exchange that never identifies the gateway at all is not
+    # the confirmed gateway: it must not activate or commit over its snapshot
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = await start_gateway(radio)
+    events = collect_node_updates(interface)
+    states: list[ConnectionState] = []
+    interface.add_connection_state_listener(states.append)
+    try:
+        scripted_reconnect(
+            radio,
+            [([node_packet(PEER_NUM, "Replacement peer"), timestamp_packet(PEER_NUM, 123456)], True, None)],
+        )
+
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert interface.identity_refused
+        assert not interface._connected_node_ready.is_set()
+        assert interface.connection_state == ConnectionState.FAILED
+        assert ConnectionState.CONNECTED not in states
+        assert not radio.is_connected
+        assert radio.connects == 2
+        assert interface._connected_node_info is not None
+        assert interface._connected_node_info.my_node_num == GATEWAY_NUM
+        assert PEER_NUM not in interface._node_database
+        assert events == []
+    finally:
+        await interface.stop()
+
+
+async def test_startup_exchange_with_no_my_info_is_refused_with_only_a_saved_key() -> None:
+    # a saved key with no known number is still an expected identity: a
+    # completed exchange with no my_info does not satisfy it
+    radio = FakeRadio()
+    radio.config_stream_packets = [[node_packet(PEER_NUM, "Replacement peer")]]
+    interface = MeshInterface(
+        connection=radio, no_nodes=True, enable_mqtt_proxy=False, expected_gateway_public_key=GATEWAY_KEY
+    )
+    await interface.start()
+    try:
+        assert not await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        assert interface.identity_refused
+        assert interface.connection_state == ConnectionState.FAILED
+        assert not radio.is_connected
+        assert interface.connected_node() is None
+    finally:
+        await interface.stop()
+
+
+async def _assert_startup_refused(interface: MeshInterface, radio: FakeRadio) -> None:
+    await interface.start()
+    try:
+        assert not await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        assert interface.identity_refused
+        assert interface.connection_state == ConnectionState.FAILED
+        assert not radio.is_connected
+        assert interface.connected_node() is None
+    finally:
+        await interface.stop()
+
+
+async def test_startup_keyless_gateway_is_refused_while_gateway_evidence_conflicts() -> None:
+    # gateway entities at two numbers prove neither, with or without a saved
+    # key: a keyless gateway at either number cannot prove itself and is
+    # refused terminally instead of activating as the entry's gateway
+    for expected_key in (None, GATEWAY_KEY):
+        radio = FakeRadio()
+        radio.config_stream_packets = [
+            [
+                *gateway_exchange(OTHER_NUM, None),
+                node_packet(PEER_NUM, "Replacement peer"),
+                timestamp_packet(PEER_NUM, 123456),
+            ]
+        ]
+        interface = MeshInterface(
+            connection=radio,
+            no_nodes=True,
+            enable_mqtt_proxy=False,
+            expected_gateway_public_key=expected_key,
+            gateway_identity_conflicted=True,
+        )
+        events = collect_node_updates(interface)
+        texts = collect_text(interface)
+
+        await _assert_startup_refused(interface, radio)
+
+        assert OTHER_NUM not in interface._node_database
+        assert PEER_NUM not in interface._node_database
+        assert events == []
+        assert texts == []
+
+
+async def test_startup_exchange_with_no_my_info_is_refused_while_gateway_evidence_conflicts() -> None:
+    # conflicted evidence with no saved key or known number is still an
+    # expected identity: a completed exchange with no my_info satisfies none
+    radio = FakeRadio()
+    radio.config_stream_packets = [[node_packet(PEER_NUM, "Replacement peer")]]
+    interface = MeshInterface(
+        connection=radio, no_nodes=True, enable_mqtt_proxy=False, gateway_identity_conflicted=True
+    )
+
+    await _assert_startup_refused(interface, radio)
+
+
+async def test_saved_key_match_activates_while_gateway_evidence_conflicts_and_pins_the_number(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the saved key is the recovery: a keyed gateway matching it activates at
+    # a conflicted number and pins that number, so a later keyless reconnect
+    # there still activates while a keyless reconnect at the other conflicted
+    # number is refused
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = await start_gateway(radio, expected_num=None, num=OTHER_NUM, conflicted=True)
+    try:
+        assert not interface.identity_refused
+        assert interface._connected_node_ready.is_set()
+
+        scripted_reconnect(radio, [(gateway_exchange(OTHER_NUM, None), True, None)])
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert not interface.identity_refused
+        assert interface._connected_node_ready.is_set()
+
+        scripted_reconnect(radio, [(gateway_exchange(GATEWAY_NUM, None), True, None)])
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert interface.identity_refused
+        assert not interface._connected_node_ready.is_set()
+        assert interface.connection_state == ConnectionState.FAILED
+        assert not radio.is_connected
+    finally:
+        await interface.stop()
+
+
+async def test_unproven_keyed_gateway_while_conflicted_does_not_pin_its_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # conflicted evidence with no saved key proves neither number: a keyed
+    # gateway loads, but its arrival must not pin key or number, so a keyless
+    # reconnect at either conflicted number is still refused and the keyed
+    # gateway at the other number still activates
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    for keyless_num in (OTHER_NUM, GATEWAY_NUM):
+        radio = FakeRadio()
+        interface = await start_gateway(
+            radio, expected_key=None, expected_num=None, key=OTHER_KEY_BYTES, num=OTHER_NUM, conflicted=True
+        )
+        try:
+            scripted_reconnect(radio, [(gateway_exchange(keyless_num, None), True, None)])
+            await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+            await settle()
+
+            assert interface.identity_refused
+            assert interface.connection_state == ConnectionState.FAILED
+        finally:
+            await interface.stop()
+
+    radio = FakeRadio()
+    interface = await start_gateway(
+        radio, expected_key=None, expected_num=None, key=OTHER_KEY_BYTES, num=OTHER_NUM, conflicted=True
+    )
+    try:
+        scripted_reconnect(radio, [(gateway_exchange(GATEWAY_NUM, GATEWAY_KEY_BYTES), True, None)])
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert not interface.identity_refused
+        assert interface._connected_node_ready.is_set()
+        connected = interface.connected_node()
+        assert connected is not None
+        assert connected["num"] == GATEWAY_NUM
+    finally:
+        await interface.stop()
+
+
+async def test_unproven_keyed_gateway_at_a_different_number_does_not_pin_its_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a known number with no saved key does not prove a keyed gateway at a
+    # different number (it may be a renumber, or a replacement): it loads
+    # without pinning, so the keyless gateway at the known number still
+    # activates afterwards instead of being locked out by the arrival
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = await start_gateway(radio, expected_key=None, key=OTHER_KEY_BYTES, num=OTHER_NUM)
+    try:
+        assert not interface.identity_refused
+
+        scripted_reconnect(radio, [(gateway_exchange(GATEWAY_NUM, None), True, None)])
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert not interface.identity_refused
+        assert interface._connected_node_ready.is_set()
+    finally:
+        await interface.stop()
+
+
+async def test_key_learned_at_the_known_number_is_reported_for_persistence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # a serial-style entry with a known number but no saved key: the gateway
+    # first reports no key, then reconnects keyed at the known number. That
+    # key is proven by the number, so it is reported for persistence instead
+    # of living only in this interface, where a reload would forget it and
+    # attach a replacement the interface itself would have refused
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    learned: list[str] = []
+    radio = FakeRadio()
+    radio.config_stream_packets = [gateway_exchange(GATEWAY_NUM, None)]
+    interface = MeshInterface(
+        connection=radio,
+        no_nodes=True,
+        enable_mqtt_proxy=False,
+        expected_gateway_node_num=GATEWAY_NUM,
+        on_gateway_key_learned=learned.append,
+    )
+    await interface.start()
+    try:
+        assert await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+        assert learned == []
+
+        scripted_reconnect(radio, [(gateway_exchange(GATEWAY_NUM, GATEWAY_KEY_BYTES), True, None)])
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert not interface.identity_refused
+        assert learned == [GATEWAY_KEY]
+
+        # the learned key now judges reconnects in this interface...
+        scripted_reconnect(radio, [(gateway_exchange(GATEWAY_NUM, OTHER_KEY_BYTES), True, None)])
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+        assert interface.identity_refused
+    finally:
+        await interface.stop()
+
+    # ...and, persisted, it judges a fresh interface after a reload too
+    radio = FakeRadio()
+    radio.config_stream_packets = [gateway_exchange(GATEWAY_NUM, OTHER_KEY_BYTES)]
+    reloaded = MeshInterface(
+        connection=radio,
+        no_nodes=True,
+        enable_mqtt_proxy=False,
+        expected_gateway_public_key=learned[0],
+        expected_gateway_node_num=GATEWAY_NUM,
+    )
+    await _assert_startup_refused(reloaded, radio)
+
+
+async def test_reconnect_identity_is_not_rejudged_for_every_staged_packet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the staged exchange is judged when a packet can change the gateway's
+    # identity, not rescanned and rejudged for every packet it streams in
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = await start_gateway(radio)
+    try:
+        judged = 0
+        original = interface._gateway_identity_matches
+
+        def counting(*args: object, **kwargs: object) -> bool:
+            nonlocal judged
+            judged += 1
+            return original(*args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(interface, "_gateway_identity_matches", counting)
+        exchange = [
+            *gateway_exchange(GATEWAY_NUM, GATEWAY_KEY_BYTES),
+            *[node_packet(PEER_NUM + offset, f"Peer {offset}") for offset in range(50)],
+        ]
+        scripted_reconnect(radio, [(exchange, True, None)])
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert not interface.identity_refused
+        assert interface._connected_node_ready.is_set()
+        assert judged <= 2
+    finally:
+        await interface.stop()
+
+
+async def test_reconnect_gateway_record_before_my_info_still_identifies_the_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the gateway's record can arrive before my_info names it; the staged
+    # identity must still be judged from that record, in both directions
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = await start_gateway(radio)
+    try:
+        scripted_reconnect(
+            radio,
+            [
+                (
+                    [
+                        node_packet(OTHER_NUM, "Replacement", OTHER_KEY_BYTES),
+                        mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=OTHER_NUM)),
+                    ],
+                    True,
+                    None,
+                )
+            ],
+        )
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert interface.identity_refused
+        assert OTHER_NUM not in interface._node_database
+    finally:
+        await interface.stop()
+
+    radio = FakeRadio()
+    interface = await start_gateway(radio)
+    try:
+        scripted_reconnect(
+            radio,
+            [
+                (
+                    [
+                        node_packet(GATEWAY_NUM, "Gateway", GATEWAY_KEY_BYTES),
+                        mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM)),
+                    ],
+                    True,
+                    None,
+                )
+            ],
+        )
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert not interface.identity_refused
+        assert interface._connected_node_ready.is_set()
+    finally:
+        await interface.stop()
+
+
+async def test_confirmation_mid_exchange_is_rejudged_when_the_exchange_then_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # setup proves a renumber while a reconnect exchange is in flight: the
+    # exchange identified the gateway keyless at its renumbered number and
+    # was judged mismatched against the old known number, then setup
+    # confirms the renumbered identity and the exchange fails with no
+    # further packet to rejudge on. The stale verdict must not terminally
+    # refuse the gateway setup just proved; the retry activates it
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = await start_gateway(radio, expected_key=None, key=OTHER_KEY_BYTES, num=OTHER_NUM)
+    try:
+
+        def confirm_then_fail() -> None:
+            interface.confirm_gateway_identity(OTHER_NUM, OTHER_KEY)
+            raise ConnectionError
+
+        attempts: list[tuple[list[mesh_pb2.FromRadio], bool, Callable[[], None] | None]] = [
+            (gateway_exchange(OTHER_NUM, None), False, confirm_then_fail),
+            (gateway_exchange(OTHER_NUM, None), True, None),
+        ]
+        scripted_reconnect(radio, attempts)
+
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert not interface.identity_refused
+        assert interface._connected_node_ready.is_set()
+        assert interface.connection_state == ConnectionState.CONNECTED
+        connected = interface.connected_node()
+        assert connected is not None
+        assert connected["num"] == OTHER_NUM
+        assert attempts == []
+    finally:
+        await interface.stop()
+
+
+async def test_confirmation_mid_exchange_making_it_mismatched_is_rejudged_when_it_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the mirror direction: setup confirms the original gateway's identity
+    # while an exchange from a keyed gateway at a different number (loaded
+    # unproven, nothing pinned) is in flight, and the exchange then fails.
+    # Rejudging against the confirmed identity refuses it at once instead
+    # of retrying against the replacement
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = await start_gateway(radio, expected_key=None, key=OTHER_KEY_BYTES, num=OTHER_NUM)
+    try:
+
+        def confirm_then_fail() -> None:
+            interface.confirm_gateway_identity(GATEWAY_NUM, GATEWAY_KEY)
+            raise ConnectionError
+
+        attempts: list[tuple[list[mesh_pb2.FromRadio], bool, Callable[[], None] | None]] = [
+            (gateway_exchange(OTHER_NUM, OTHER_KEY_BYTES), False, confirm_then_fail),
+            (gateway_exchange(OTHER_NUM, OTHER_KEY_BYTES), True, None),
+        ]
+        scripted_reconnect(radio, attempts)
+
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await settle()
+
+        assert interface.identity_refused
+        assert interface.connection_state == ConnectionState.FAILED
+        assert len(attempts) == 1
     finally:
         await interface.stop()
