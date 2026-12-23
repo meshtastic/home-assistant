@@ -174,9 +174,6 @@ class MeshtasticSensor(MeshtasticNodeEntity, SensorEntity):
         super().__init__(coordinator, gateway, node_id, SENSOR_DOMAIN, entity_description)
         self._cancel_online_expiry: CALLBACK_TYPE | None = None
         self.online_attributes_now: dt.datetime | None = None
-        if entity_description.attributes_fn is not None:
-            # known already; without this the attributes wait for the next coordinator update
-            self._attr_extra_state_attributes = entity_description.attributes_fn(self)
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
