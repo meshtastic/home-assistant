@@ -175,7 +175,7 @@ channel broadcast; the channel index is the gateway's own.
 
 | Event | Fired when | `data` |
 | --- | --- | --- |
-| `meshtastic_api_text_message` | a text message is received | `from`, `from_id` (`!xxxxxxxx`), `from_short_name`, `from_long_name` (both null when the node database does not know the sender), `to`, `gateway`, `message`, `hops_away` (null when unknown), `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi`, `via_mqtt`, `xeddsa_signed`, `reply_id`, `is_reaction` |
+| `meshtastic_api_text_message` | a text message is received | `from`, `from_id` (`!xxxxxxxx`), `from_short_name`, `from_long_name` (both null when the node database does not know the sender), `to`, `gateway`, `message`, `hops_away` (null when unknown), `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi`, `via_mqtt`, `xeddsa_signed`, `reply_id`, `is_reaction`, `store_forward` |
 | `meshtastic_api_text_message_out` | the gateway sends a text message | `from` (the gateway), `from_id`, `from_short_name`, `from_long_name`, `to`, `gateway`, `message`, `reply_id`, `is_reaction` |
 | `meshtastic_api_detection_sensor` | a detection sensor packet is received | `from`, `to`, `gateway`, `message` (the sensor text) |
 | `meshtastic_api_mesh_beacon` | a Mesh Beacon is received | `from`, `to`, `gateway`, `beacon`, `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi` |
@@ -194,7 +194,7 @@ On text messages, `hop_start` minus `hop_limit` is the number of hops the messag
 set `hop_start` (it is 0 otherwise). `rx_snr` and `rx_rssi` are as measured by the gateway, `via_mqtt` is true
 when the message came in over MQTT, and `xeddsa_signed` is true only when firmware verified the sender's
 signature. `reply_id` is the `message_id` the message replies to, or empty, and `is_reaction` is true when
-the message is an emoji reaction to that message. `beacon` holds `message` and, when offered, `offerChannel`, `offerRegion`, `offerPreset` and
+the message is an emoji reaction to that message. `store_forward` is true when the message is a Store & Forward replay of a message the gateway missed; its `message_id` is the original packet id. A replay still fires this flagged event (so Mesh Chat, the logbook and listeners that opt in see it), but it does not fire the device triggers, so an old message cannot run an automation. Deduplication is in memory only: a message already received since the gateway entry started is not fired again when it is replayed, but after a restart or entry reload the same replay can fire again, still flagged. `beacon` holds `message` and, when offered, `offerChannel`, `offerRegion`, `offerPreset` and
 `offerFrequencySlot`.
 
 #### Examples
@@ -450,16 +450,32 @@ Note: When logbook is not enabled, messages are not recorded.
 
 For nodes selected as part of the configuration, their position is exposed as a device tracker.
 You can see the nodes on home assistant map accordingly and home assistant will report if 
-node is at home or away.
+node is at home or away. If a node has not been heard from for over two hours (the
+firmware's own online window), its tracker reports unknown instead of continuing to
+report its last known position as current; it is unavailable only while the gateway
+itself is unreachable. After a restart or reload, a tracker whose gateway holds no
+recent timestamp for the node stays unknown until the node is next heard from.
+When a tracker goes unknown it also leaves its zone, so "left home" automations
+may fire; the zone-leave trigger does not fire on unknown, so use a state trigger
+to unknown if you need that. Routers only send position every 12 hours by
+default, so theirs will often read unknown.
 
 ### Node numbers on firmware 2.8
 
 Firmware 2.8 derives a node's number from its public key, so upgrading a node from 2.7 gives it a new
-number. On startup the integration finds selected nodes that moved: a peer is followed when the gateway's
-node database holds the same public key at the new number, and the gateway is followed through its own
-connection. Devices and entities move to the new number in place, so entity ids and the automations that
-use them keep working. The integration also stores each selected node's key, so a later move is still
-followed after the gateway forgets the old number.
+number. On startup the integration finds selected nodes and nodes with a notify entity that moved: a
+peer is followed when the gateway's node database holds the same public key at the new number, and the
+gateway is followed through its own connection. Devices and entities move to the new number in place,
+so entity ids and the automations that use them keep working. The integration also stores the key of
+every node with a notify entity at setup, including entities that already existed before keys were
+stored, so a node that renumbers while Home Assistant is running is followed in place instead of
+leaving a dead entity next to a duplicate, and a later move is still followed after the gateway
+forgets the old number. If the new number already has a device of its own, the two devices are not
+merged and their node entities stay where they are; the entry and its gateway, channel and messages
+entities still follow the gateway's new number. If a notify entity already uses the new number, the
+old notify entity stays at the old number and its automation does not follow the peer; nothing answers
+at the old number, so that target is not kept live. A peer shared by two gateways is a known gap: its
+notify entity is not followed across gateways.
 
 A node whose key changes as well, through a full device reset, a flash erase or a key regenerate or
 import, is a new identity. Nothing links it to the old one, so it shows up as a new node to select.

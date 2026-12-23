@@ -23,6 +23,7 @@ CONF_CONNECTION_SERIAL_PORT = "serial_port"
 
 CONF_CONNECTION_TCP_HOST = "tcp_host"
 CONF_CONNECTION_TCP_PORT = "tcp_port"
+CONF_GATEWAY_PUBLIC_KEY = "gateway_public_key"
 
 CONF_OPTION_FILTER_NODES = "nodes"
 CONF_OPTION_NODE = "node"
@@ -41,6 +42,11 @@ class ConfigOptionNotifyPlatformNodes(enum.StrEnum):
 
 CONF_OPTION_NOTIFY_PLATFORM_CHANNELS_DEFAULT = True
 CONF_OPTION_NOTIFY_PLATFORM_NODES_DEFAULT = ConfigOptionNotifyPlatformNodes.ALL
+
+# public keys of the nodes that have a notify entity, kept so a renumber can be followed
+# even for nodes the entry does not select (only selected nodes carry a key in the options)
+NOTIFY_NODE_KEYS_STORAGE_VERSION = 1
+NOTIFY_NODE_KEYS_SAVE_DELAY = 10  # seconds new keys are held back so a burst of nodes writes the store once
 
 CONF_OPTION_WEB_CLIENT = "web_client"
 CONF_OPTION_WEB_CLIENT_ENABLE = "enable"
@@ -140,6 +146,11 @@ EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE: Final = "message"
 EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID: Final = "message_id"
 EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID: Final = "reply_id"
 EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION: Final = "is_reaction"
+# who sent the message, as on meshtastic_api_text_message: the user id and the names the node DB
+# knows them by (None when it does not)
+EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_ID: Final = "from_id"
+EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_SHORT_NAME: Final = "from_short_name"
+EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_LONG_NAME: Final = "from_long_name"
 
 
 class MeshtasticDomainEventData(TypedDict):
@@ -152,6 +163,9 @@ class MeshtasticDomainEventData(TypedDict):
     message_id: NotRequired[int]
     reply_id: NotRequired[int | None]
     is_reaction: NotRequired[bool]
+    from_id: NotRequired[str | None]
+    from_short_name: NotRequired[str | None]
+    from_long_name: NotRequired[str | None]
 
 
 # Primary user facing event
@@ -159,6 +173,9 @@ EVENT_MESHTASTIC_DOMAIN_EVENT: EventType[MeshtasticDomainEventData] = EventType(
 
 
 EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_FROM_NAME: Final = "from_name"
+EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_FROM_ID: Final = "from_id"
+EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_FROM_SHORT_NAME: Final = "from_short_name"
+EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_FROM_LONG_NAME: Final = "from_long_name"
 EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_PKI: Final = "pki"
 EVENT_MESHTASTIC_MESSAGE_LOG_EVENT_DATA_ATTR_MESSAGE: Final = "message"
 
@@ -168,6 +185,11 @@ class MeshtasticDomainMessageLogEventData(TypedDict):
     entity_id: str
     message: str
     from_name: str
+    # the sender's user id and names on their own, so automations need not parse from_name;
+    # the names are None when the node DB does not know the sender
+    from_id: str
+    from_short_name: str | None
+    from_long_name: str | None
     pki: bool
 
 

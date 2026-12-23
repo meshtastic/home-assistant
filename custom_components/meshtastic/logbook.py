@@ -29,6 +29,9 @@ from .api import (
 from .const import (
     DOMAIN,
     EVENT_MESHTASTIC_DOMAIN_EVENT,
+    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_ID,
+    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_LONG_NAME,
+    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_SHORT_NAME,
     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION,
     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE,
     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID,
@@ -107,12 +110,19 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
     ) -> None:
         if (node_info := entry.runtime_data.client.get_node_info(int(from_node_id))) is not None:
             from_name = f"{node_info.long_name} ({node_info.user_id})"
+            from_short_name = node_info.short_name or None
+            from_long_name = node_info.long_name or None
         else:
-            from_name = f"!{from_node_id:08x}"
+            from_name = f"!{int(from_node_id):08x}"
+            from_short_name = None
+            from_long_name = None
         message_log_event_data: MeshtasticDomainMessageLogEventData = {
             "entity_id": cast("str", to_dm_entity_id or to_channel_entity_id),  # caller guards non-empty
             "device_id": from_device_id,
             "from_name": from_name,
+            "from_id": f"!{int(from_node_id):08x}",
+            "from_short_name": from_short_name,
+            "from_long_name": from_long_name,
             "pki": bool(to_dm_entity_id),
             "message": message,
         }
@@ -141,6 +151,12 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
         )
         message = data["message"]
 
+        # A Store & Forward replay is history, not a new message: it still
+        # reaches the log (and the flagged meshtastic_api_text_message event
+        # listeners opted into), but it must not fire the domain event, or an
+        # old message would run device-trigger automations.
+        produce_domain_event = produce_domain_event and not data.get("store_forward")
+
         if produce_domain_event:
             # the same message fields as meshtastic_api_text_message, so a device trigger can reply or react
             message_id = event_data.get("message_id")
@@ -154,6 +170,9 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE: message,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID: reply_id,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION: is_reaction,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_ID: data.get("from_id"),
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_SHORT_NAME: data.get("from_short_name"),
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_LONG_NAME: data.get("from_long_name"),
                 }
                 if message_id is not None:
                     domain_event_data[EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID] = message_id
@@ -170,6 +189,9 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE: message,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_REPLY_ID: reply_id,
                     EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_IS_REACTION: is_reaction,
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_ID: data.get("from_id"),
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_SHORT_NAME: data.get("from_short_name"),
+                    EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_FROM_LONG_NAME: data.get("from_long_name"),
                 }
                 if message_id is not None:
                     domain_event_data[EVENT_MESHTASTIC_DOMAIN_EVENT_DATA_ATTR_MESSAGE_ID] = message_id
