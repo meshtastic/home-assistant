@@ -990,6 +990,51 @@ async def test_websocket_channel_set_refuses_a_replaced_channel(
     await async_unload_chat(hass, entry)
 
 
+async def test_websocket_channel_set_checks_after_a_running_change(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    client = FakeClient()
+    entry = _make_entry(hass, client, require_admin=False, channel_management="admin")
+    await async_setup_chat(hass, entry)
+    ws = await hass_ws_client(hass)
+    writing, finish, write = asyncio.Event(), asyncio.Event(), client.async_write_channel
+
+    async def slow_write(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        writing.set()
+        await finish.wait()
+        return await write(*args, **kwargs)
+
+    client.async_write_channel = slow_write
+    opened = client.channel_url([1], add=True)
+    change = {"type": "meshtastic/chat/channel/set", "entry_id": entry.entry_id, "index": 1, "expected_url": opened}
+    await ws.send_json({"id": 1, **change, "name": "New"})
+    await writing.wait()
+    await ws.send_json({"id": 2, **change, "role": "DISABLED"})
+    await ws.send_json({"id": 3, "type": "ping"})
+    assert (await ws.receive_json())["type"] == "pong"  # the second change has started by now
+    finish.set()
+    responses = {r["id"]: r for r in [await ws.receive_json(), await ws.receive_json()]}
+    assert responses[1]["success"]
+    assert "changed since it was opened" in responses[2]["error"]["message"]
+    assert [c["name"] for c in client.written_channels] == ["New"]
+    await async_unload_chat(hass, entry)
+
+
+async def test_channel_details_url_belongs_to_the_settings(chat_setup: ChatSetup) -> None:
+    _, chat, client = chat_setup
+    opened = client.channel_url([1], add=True)
+    get_config = client.async_get_node_local_config
+
+    async def replace_channel() -> dict[str, Any]:
+        client.channels[1] = FakeClient._channel(1, "SECONDARY", "New", "AQ==")
+        return await get_config()
+
+    client.async_get_node_local_config = replace_channel
+    details = await chat.async_channel_details(1, share_urls=True)
+    assert details["name"] == "SOSPrivate"
+    assert details["url"] == opened
+
+
 async def test_interface_write_and_request_channel() -> None:
     interface = MeshInterface(connection=MagicMock())
     interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY)
