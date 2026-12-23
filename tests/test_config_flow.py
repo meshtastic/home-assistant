@@ -233,7 +233,9 @@ async def test_manual_tcp_flow_creates_entry_with_nodes_and_options(
     assert result["step_id"] == "web_client"
     result = await hass.config_entries.flow.async_configure(flow_id, {"enable": False})
     assert result["step_id"] == "tcp_proxy"
-    result = await hass.config_entries.flow.async_configure(flow_id, {"enable": False, "port": 4403})
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {"enable": False, "advertise_zeroconf": False, "port": 4403}
+    )
     assert result["step_id"] == "chat"
 
     with _setup_entry_patch() as setup_entry:
@@ -249,7 +251,7 @@ async def test_manual_tcp_flow_creates_entry_with_nodes_and_options(
         CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer"}, {"id": GATEWAY_NUM, "name": "Gateway"}],
         CONF_OPTION_NOTIFY_PLATFORM: {"channels": False, "nodes": "selected"},
         CONF_OPTION_WEB_CLIENT: {"enable": False},
-        CONF_OPTION_TCP_PROXY: {"enable": False, "port": 4403},
+        CONF_OPTION_TCP_PROXY: {"enable": False, "advertise_zeroconf": False, "port": 4403},
     }
     (entry,) = hass.config_entries.async_entries(DOMAIN)
     assert entry.unique_id == str(GATEWAY_NUM)
@@ -479,7 +481,9 @@ async def test_partial_metadata_survives_setup_and_options_reload(
     assert result["step_id"] == "notify_platform"
     await hass.config_entries.flow.async_configure(flow_id, {"channels": False, "nodes": "selected"})
     await hass.config_entries.flow.async_configure(flow_id, {"enable": False})
-    result = await hass.config_entries.flow.async_configure(flow_id, {"enable": False, "port": 4403})
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {"enable": False, "advertise_zeroconf": False, "port": 4403}
+    )
     assert result["step_id"] == "chat"
     result = await hass.config_entries.flow.async_configure(flow_id, {"enable": False})
     await hass.async_block_till_done()

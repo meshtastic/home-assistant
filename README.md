@@ -29,6 +29,7 @@ Supported Features:
  * Various other service actions (e.g. request metrics, trace route)
  * Bundled meshtastic web client for manual interaction with gateway, opened by Home Assistant admins
  * MQTT client proxy support (forwards messages from radio to MQTT broker, and broker messages for channels with downlink enabled back to the radio; refreshes broker settings and subscriptions when radio configuration changes)
+ * TCP proxy zeroconf advertising, off by default
  * [Mesh Chat](#mesh-chat): a sidebar chat to read and send messages, with replies, emoji, node and channel details,
    a map of the mesh and optional channel management
  * Nodes with incomplete user metadata remain selectable using their node number as a fallback name.
@@ -530,7 +531,7 @@ checks which devices a release supports using `meshtastic.github.io` or `release
 - A radio serves one phone-API client at a time. The Meshtastic phone apps and other tools can only connect while this integration is not using the radio, unless you enable the [web client](#meshtastic-web-client) or the TCP proxy and connect through it.
 - Messages are sent and received through the gateway radio only. Nodes the gateway does not hear are not reachable.
 - Waypoint geofence enter and exit are evaluated by the device and are not reported as events.
-- The TCP proxy has no authentication: anyone who can reach its port controls the gateway.
+- The TCP proxy has no authentication and listens on every network interface: anyone who can reach its port controls the gateway. Advertising it over zeroconf is a separate opt-in, off by default; the advertisement goes out on every address Home Assistant announces on, and older versions of this integration do not check the proxy marker, so they may offer an advertised proxy as a new gateway. The advertisement marks the proxy in the short name it advertises ("HA Proxy" before the gateway's short name) so the phone apps can tell it from the radio itself.
 - A TCP gateway sends nothing when it restarts. When Home Assistant, the web client or a TCP proxy client changes the gateway's settings or asks it to restart, Home Assistant checks the connection a few seconds after the restart is due instead of waiting for its five-minute heartbeat. While the gateway reconnects, Home Assistant skips these checks and heartbeats, including between retries. If reading the settings fails, the next attempt opens a fresh connection.
 
 ## Troubleshooting

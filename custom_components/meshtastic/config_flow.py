@@ -58,6 +58,8 @@ from .const import (
     CONF_OPTION_NOTIFY_PLATFORM_NODES,
     CONF_OPTION_NOTIFY_PLATFORM_NODES_DEFAULT,
     CONF_OPTION_TCP_PROXY,
+    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
+    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT,
     CONF_OPTION_TCP_PROXY_ENABLE,
     CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT,
     CONF_OPTION_TCP_PROXY_PORT,
@@ -67,6 +69,7 @@ from .const import (
     CURRENT_CONFIG_VERSION_MAJOR,
     DOMAIN,
     LOGGER,
+    ZEROCONF_PROXY_PROPERTY,
     ConfigOptionNotifyPlatformNodes,
     ConnectionType,
 )
@@ -100,7 +103,7 @@ def _step_user_data_connection_tcp_schema_factory(host: str | None = "", port: i
     return vol.Schema(
         {
             vol.Required(CONF_CONNECTION_TCP_HOST, default=host): cv.string,
-            vol.Required(CONF_CONNECTION_TCP_PORT, default=port or TcpConnection.DEFAULT_TCP_PORT): cv.positive_int,
+            vol.Required(CONF_CONNECTION_TCP_PORT, default=port or TcpConnection.DEFAULT_TCP_PORT): cv.port,
         }
     )
 
@@ -214,9 +217,18 @@ def _build_meshtastic_tcp_schema(
                 default=options.get(CONF_OPTION_TCP_PROXY_ENABLE, CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT),
             ): cv.boolean,
             vol.Required(
+                CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
+                default=options.get(
+                    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF,
+                    CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT,
+                ),
+            ): cv.boolean,
+            vol.Required(
                 CONF_OPTION_TCP_PROXY_PORT,
-                default=options.get(CONF_OPTION_TCP_PROXY_PORT, CONF_OPTION_TCP_PROXY_PORT_DEFAULT),
-            ): cv.positive_int,
+                # a stored 0 predates cv.port and already means the default
+                # port to the server; show that effective port, not 0
+                default=options.get(CONF_OPTION_TCP_PROXY_PORT) or CONF_OPTION_TCP_PROXY_PORT_DEFAULT,
+            ): cv.port,
         }
     )
 
@@ -295,18 +307,21 @@ async def validate_tcp_proxy_port(hass: HomeAssistant, config_entry: ConfigEntry
         ]
     other_tcp_proxies = [e.options.get(CONF_OPTION_TCP_PROXY, {}) for e in other_active_entries]
 
+    # a stored 0 predates cv.port and already means the default port to
+    # the server, so conflicts and changes are judged on effective ports
     other_ports = {
-        c.get(CONF_OPTION_TCP_PROXY_PORT, CONF_OPTION_TCP_PROXY_PORT_DEFAULT)
+        c.get(CONF_OPTION_TCP_PROXY_PORT) or CONF_OPTION_TCP_PROXY_PORT_DEFAULT
         for c in other_tcp_proxies
         if c.get(CONF_OPTION_TCP_PROXY_ENABLE, CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT)
     }
 
-    port = data[CONF_OPTION_TCP_PROXY].get(CONF_OPTION_TCP_PROXY_PORT, CONF_OPTION_TCP_PROXY_PORT_DEFAULT)
+    port = data[CONF_OPTION_TCP_PROXY].get(CONF_OPTION_TCP_PROXY_PORT) or CONF_OPTION_TCP_PROXY_PORT_DEFAULT
     if port in other_ports:
         return False
 
-    port_changed = config_entry is None or port != config_entry.options.get(CONF_OPTION_TCP_PROXY, {}).get(
-        CONF_OPTION_TCP_PROXY_PORT, CONF_OPTION_TCP_PROXY_PORT_DEFAULT
+    port_changed = config_entry is None or port != (
+        config_entry.options.get(CONF_OPTION_TCP_PROXY, {}).get(CONF_OPTION_TCP_PROXY_PORT)
+        or CONF_OPTION_TCP_PROXY_PORT_DEFAULT
     )
     if port_changed:
         try:
@@ -552,6 +567,11 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_zeroconf(self, discovery_info: ZeroconfServiceInfo) -> ConfigFlowResult:
         self._zeroconf_discovery_info = discovery_info
         if discovery_info.type == "_http._tcp.local." and discovery_info.name != "Meshtastic._http._tcp.local.":
+            return self.async_abort(reason="not_meshtastic_device")
+
+        # A TCP proxy advertises itself like a radio so apps can find it;
+        # it is not a new gateway, including another instance's proxy.
+        if discovery_info.properties.get(ZEROCONF_PROXY_PROPERTY):
             return self.async_abort(reason="not_meshtastic_device")
 
         if discovery_info.type == "_meshtastic._tcp.local.":
