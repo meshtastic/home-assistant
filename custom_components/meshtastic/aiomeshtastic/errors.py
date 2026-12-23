@@ -17,6 +17,10 @@ class MeshInterfaceRequestError(MeshtasticError):
     pass
 
 
+class MeshGatewayIdentityError(MeshtasticError):
+    """The connected radio is a different keyed gateway than the one expected."""
+
+
 # what the routing errors of the firmware mean for the person who sees them
 ROUTING_ERROR_HINTS = {
     "NO_ROUTE": "no route to the node is known",

@@ -67,6 +67,7 @@ class FakeClient:
         self.metadata = {"firmwareVersion": "2.8.0"}
         self.my_info = {"myNodeNum": gateway_num}
         self.connection_state = ConnectionState.CONNECTED
+        self.identity_refused = False
 
     def add_connection_state_listener(self, listener: Any) -> Any:  # noqa: ARG002
         return lambda: None

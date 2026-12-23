@@ -33,7 +33,7 @@ from .aiomeshtastic import (
 from .aiomeshtastic import (
     TcpConnection as AioTcpConnection,
 )
-from .aiomeshtastic.errors import MeshRoutingError, MeshtasticError
+from .aiomeshtastic.errors import MeshGatewayIdentityError, MeshRoutingError, MeshtasticError
 from .aiomeshtastic.protobuf import apponly_pb2, channel_pb2, mesh_pb2, portnums_pb2, storeforward_pb2
 from .const import (
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
@@ -125,6 +125,10 @@ class MeshtasticApiClientCommunicationError(
     """Exception to indicate a communication error."""
 
 
+class MeshtasticApiClientIdentityError(MeshtasticApiClientError):
+    """The endpoint serves a different keyed radio than the entry was set up for."""
+
+
 class MeshtasticApiClient:
     def __init__(
         self,
@@ -133,6 +137,7 @@ class MeshtasticApiClient:
         config_entry_id: str | None,
         *,
         no_nodes: bool = False,
+        expected_gateway_public_key: str | None = None,
     ) -> None:
         self._logger = LOGGER.getChild(self.__class__.__name__)
         self._connected = asyncio.Event()
@@ -164,7 +169,10 @@ class MeshtasticApiClient:
             raise ValueError(msg)
 
         self._interface = AioMeshInterface(
-            connection=connection, no_nodes=no_nodes, heartbeat_interval=timedelta(minutes=5)
+            connection=connection,
+            no_nodes=no_nodes,
+            heartbeat_interval=timedelta(minutes=5),
+            expected_gateway_public_key=expected_gateway_public_key,
         )
         self._packet_processor: asyncio.Task | None = None
         self._background_tasks: set[asyncio.Task] = set()
@@ -200,6 +208,8 @@ class MeshtasticApiClient:
     async def connect(self) -> None:
         try:
             await asyncio.wait_for(self._interface.start(), timeout=30)
+        except MeshGatewayIdentityError as e:
+            raise MeshtasticApiClientIdentityError from e
         except Exception as e:
             raise MeshtasticApiClientCommunicationError from e
 
@@ -213,6 +223,8 @@ class MeshtasticApiClient:
         if not ready:
             with contextlib.suppress(Exception):
                 await self._interface.stop()
+            if self.identity_refused:
+                raise MeshtasticApiClientIdentityError
             if exception:
                 raise MeshtasticApiClientCommunicationError from exception
             raise MeshtasticApiClientCommunicationError
@@ -243,6 +255,10 @@ class MeshtasticApiClient:
     def connection_state(self) -> ConnectionState:
         return self._interface.connection_state
 
+    @property
+    def identity_refused(self) -> bool:
+        return self._interface.identity_refused
+
     def add_connection_state_listener(self, listener: Callable[[ConnectionState], None]) -> Callable[[], None]:
         return self._interface.add_connection_state_listener(listener)
 
@@ -255,6 +271,8 @@ class MeshtasticApiClient:
             msg = f"Node not ready after {NODE_READY_TIMEOUT} seconds"
             raise MeshtasticApiClientError(msg) from e
         if not ready:
+            if self.identity_refused:
+                raise MeshtasticApiClientIdentityError
             # readiness was cleared again before this waiter resumed
             msg = "Node stopped being ready"
             raise MeshtasticApiClientError(msg)

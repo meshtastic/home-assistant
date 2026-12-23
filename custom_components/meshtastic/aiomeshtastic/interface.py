@@ -5,6 +5,7 @@
 # SPDX-License-Identifier: MIT
 
 import asyncio
+import base64
 import contextlib
 import copy
 import datetime as dt
@@ -45,7 +46,7 @@ from .connection import (
     ClientApiNotConnectedError,
 )
 from .const import LOGGER, UNDEFINED
-from .errors import MeshInterfaceRequestError, MeshRoutingError, MeshtasticError
+from .errors import MeshGatewayIdentityError, MeshInterfaceRequestError, MeshRoutingError, MeshtasticError
 from .packet import DatabaseNodeInfoPacket, FullNodeInfoPacket, Packet
 from .protobuf import (
     admin_pb2,
@@ -220,7 +221,7 @@ class MeshInterface:
     BROADCAST_NUM: int = 0xFFFFFFFF
     BROADCAST_ADDR = "^all"
 
-    def __init__(  # noqa: PLR0913
+    def __init__(  # noqa: PLR0913, PLR0915
         self,
         connection: "ClientApiConnection",
         *,
@@ -231,6 +232,7 @@ class MeshInterface:
         acknowledgement_timeout: dt.timedelta | None = None,
         response_timeout: dt.timedelta | None = None,
         enable_mqtt_proxy: bool = True,
+        expected_gateway_public_key: str | None = None,
     ) -> None:
         """Initialize radio state, packet listeners, and optional MQTT proxy lifecycle state."""
         self._logger = LOGGER.getChild(self.__class__.__name__)
@@ -253,6 +255,12 @@ class MeshInterface:
         self._connected_node_module_config = localonly_pb2.LocalModuleConfig()
 
         self._connected_node_ready = asyncio.Event()
+        # The gateway identity this interface may activate, as a base64 public key. A saved
+        # key is passed in; without one, the first keyed gateway to activate pins it, so a
+        # later reconnect to a different keyed radio at the same endpoint is still refused.
+        # A keyless gateway never pins and never mismatches: it loads as it always has.
+        self._expected_gateway_public_key = expected_gateway_public_key or None
+        self._identity_refused = asyncio.Event()
 
         self._heartbeat_interval_s = 600 if heartbeat_interval is None else heartbeat_interval.total_seconds()
 
@@ -360,6 +368,90 @@ class MeshInterface:
                 listener(state)
             except Exception:
                 self._logger.exception("Connection state listener failed")
+
+    @property
+    def identity_refused(self) -> bool:
+        """Whether a different keyed gateway was refused; terminal for this interface."""
+        return self._identity_refused.is_set()
+
+    def _gateway_identity_matches(self, connected_key: str | None, *, pin: bool) -> bool:
+        if not connected_key:
+            return True
+        if self._expected_gateway_public_key is None:
+            if pin:
+                self._expected_gateway_public_key = connected_key
+            return True
+        return connected_key == self._expected_gateway_public_key
+
+    def _connected_gateway_public_key(self) -> str | None:
+        if self._connected_node_info is None:
+            return None
+        node = self._node_database.get(self._connected_node_info.my_node_num) or {}
+        return node.get("user", {}).get("publicKey") or None
+
+    @staticmethod
+    def _staged_gateway_public_key(staged: list[mesh_pb2.FromRadio]) -> str | None:
+        # only the staged exchange is evidence: the live database still holds the
+        # previous gateway's record, which a replacement must not inherit
+        my_node_num = next(
+            (packet.my_info.my_node_num for packet in reversed(staged) if packet.HasField("my_info")), None
+        )
+        if my_node_num is None:
+            return None
+        for packet in reversed(staged):
+            if (
+                packet.HasField("node_info")
+                and packet.node_info.num == my_node_num
+                and packet.node_info.user.public_key
+            ):
+                return base64.b64encode(packet.node_info.user.public_key).decode("ascii")
+        return None
+
+    def _staged_identity_mismatches(self, staged: list[mesh_pb2.FromRadio]) -> bool:
+        # with nothing pinned yet there is nothing to mismatch, and the staged
+        # exchange need not be scanned for every packet it streams in
+        if self._expected_gateway_public_key is None:
+            return False
+        return not self._gateway_identity_matches(self._staged_gateway_public_key(staged), pin=False)
+
+    def _startup_exchange_identity_mismatches(self, packet: mesh_pb2.FromRadio) -> bool:
+        # During a startup exchange the packet loop applies records live, so
+        # the identity decision cannot wait for the completion response: the
+        # packet that identifies a different keyed gateway (its own record
+        # once my_info is known, or my_info once its record is in the rebuilt
+        # database) must be refused before it or anything after it is
+        # published, and whether or not the exchange ever completes. Only
+        # while an exchange is in flight is the database the cleared rebuild
+        # _start_config is filling, never a previous snapshot a replacement
+        # could inherit or be judged against.
+        if self._expected_gateway_public_key is None or not self._pending_config_completions:
+            return False
+        if packet.HasField("my_info"):
+            node = self._node_database.get(packet.my_info.my_node_num) or {}
+            connected_key = node.get("user", {}).get("publicKey") or None
+        elif (
+            packet.HasField("node_info")
+            and self._connected_node_info is not None
+            and packet.node_info.num == self._connected_node_info.my_node_num
+            and packet.node_info.user.public_key
+        ):
+            connected_key = base64.b64encode(packet.node_info.user.public_key).decode("ascii")
+        else:
+            return False
+        return not self._gateway_identity_matches(connected_key, pin=False)
+
+    async def _refuse_gateway_identity(self) -> None:
+        if self._identity_refused.is_set():
+            return
+        self._identity_refused.set()
+        self._connected_node_ready.clear()
+        self._fail_pending_config_completions()
+        self._logger.warning(
+            "The gateway at this address is a different radio than the one expected; disconnecting from it"
+        )
+        self._set_connection_state(ConnectionState.FAILED)
+        with contextlib.suppress(Exception):
+            await self._connection.disconnect()
 
     def nodes(self) -> Mapping[int, Mapping[str, Any]]:
         return MappingProxyType(self._node_database)
@@ -486,6 +578,9 @@ class MeshInterface:
         await self.stop()
 
     async def start(self) -> None:
+        if self.identity_refused:
+            msg = "Gateway identity was refused"
+            raise MeshGatewayIdentityError(msg)
         self._connection.on_write = self._on_write
         await self._connection.connect()
         self._is_running.set()
@@ -505,7 +600,7 @@ class MeshInterface:
             # restarts listening, and a heartbeat that still answers would never
             # trigger a reconnect to redo the exchange: giving up after one
             # attempt would leave the node unready with nobody left to ask again.
-            while self.is_running and not self._connected_node_ready.is_set():
+            while self.is_running and not self._connected_node_ready.is_set() and not self.identity_refused:
                 # the packet loop applies the exchange's records in stream order; the
                 # request must not go out before its listener is registered, or the
                 # loop would miss records the exchange then waits for it to apply
@@ -513,7 +608,7 @@ class MeshInterface:
                 # a reconnect that took the stream over owns the exchange; if it
                 # recovers the database, the startup exchange must not clear it again
                 await self._wait_for_reconnect_to_finish()
-                if not self.is_running or self._connected_node_ready.is_set():
+                if not self.is_running or self._connected_node_ready.is_set() or self.identity_refused:
                     # the stream dropped and reconnect recovery completed an exchange
                     # before this ran; clearing the rebuilt database to redo it would
                     # publish a partial snapshot over the recovered one
@@ -522,7 +617,7 @@ class MeshInterface:
                     await self._start_config()
                 except Exception:
                     self._logger.debug("Startup config exchange failed, retrying", exc_info=True)
-                if self.is_running and not self._connected_node_ready.is_set():
+                if self.is_running and not self._connected_node_ready.is_set() and not self.identity_refused:
                     await asyncio.sleep(_STARTUP_CONFIG_RETRY_S)
 
         self._add_background_task(get_config(), name="get-config")
@@ -617,8 +712,21 @@ class MeshInterface:
         return self._is_running.is_set()
 
     async def connected_node_ready(self) -> bool:
-        await self._connected_node_ready.wait()
-        return self._connected_node_ready.is_set()
+        # a refused identity is terminal, so waiters wake with False instead of
+        # hanging until their timeout on a connection that will never activate
+        if self._connected_node_ready.is_set() or self.identity_refused:
+            return self._connected_node_ready.is_set() and not self.identity_refused
+        waiters = [
+            asyncio.create_task(self._connected_node_ready.wait()),
+            asyncio.create_task(self._identity_refused.wait()),
+        ]
+        try:
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in waiters:
+                waiter.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+        return self._connected_node_ready.is_set() and not self.identity_refused
 
     async def _init_mqtt_client(self) -> None:
         """Start the manager even if MQTT is initially disabled on the radio."""
@@ -858,6 +966,8 @@ class MeshInterface:
             await self._check_connection("Heartbeat")
 
     async def _check_connection(self, kind: str, timeout: float = UNDEFINED) -> None:  # noqa: ASYNC109
+        if self.identity_refused:
+            return
         if self._reconnect_lock.locked():
             self._logger.debug("Skipping %s during reconnect", kind.lower())
             return
@@ -917,7 +1027,11 @@ class MeshInterface:
     async def _process_connected_node_packets(self, packet: mesh_pb2.FromRadio) -> None:  # noqa: PLR0912
         """Apply radio state updates and signal MQTT refreshes after channel changes."""
         if packet.HasField("rebooted") and packet.rebooted:
-            if not self._stop_requested and (self._reboot_restart is None or self._reboot_restart.done()):
+            if (
+                not self._stop_requested
+                and not self.identity_refused
+                and (self._reboot_restart is None or self._reboot_restart.done())
+            ):
                 self._reboot_restart = self._add_background_task(self._restart_after_reboot(), name="reconnect")
         elif packet.HasField("my_info"):
             self._connected_node_info = packet.my_info
@@ -1018,6 +1132,19 @@ class MeshInterface:
         stream = self._listen_while_running()
         try:
             async for from_radio in stream:
+                if self.identity_refused:
+                    # terminal: packets already queued from the refused radio
+                    # are dropped, never published after the refusal
+                    continue
+                if self._startup_exchange_identity_mismatches(from_radio):
+                    # refuse at identification, not at completion: this packet
+                    # and everything after it from the replacement is
+                    # suppressed, the partial rebuild is discarded, and the
+                    # pending exchange fails so get_config does not retry
+                    # against the refused radio
+                    self._node_database = {}
+                    await self._refuse_gateway_identity()
+                    continue
                 await self._process_connected_node_packets(from_radio)
                 await self._process_node_info(from_radio)
                 # stream order means every record before this completion is applied;
@@ -1132,6 +1259,11 @@ class MeshInterface:
         # delay it by the whole exchange and drop it with a failed attempt.
         # A reboot signal and an MQTT proxy message are not state either, so
         # they keep acting at once rather than being dropped with a failed attempt.
+        # Once the staged exchange identifies a different keyed gateway, though,
+        # nothing from that connection is delivered: the attempt is refused
+        # whole when it ends, instead of publishing the replacement meanwhile.
+        if self._staged_identity_mismatches(staged):
+            return
         if packet.HasField("rebooted") or packet.HasField("mqttClientProxyMessage"):
             await self._process_connected_node_packets(packet)
             await self._deliver_to_packet_stream_listeners(packet)
@@ -1141,6 +1273,8 @@ class MeshInterface:
         staged_packet = mesh_pb2.FromRadio()
         staged_packet.CopyFrom(packet)
         staged.append(staged_packet)
+        if self._staged_identity_mismatches(staged):
+            return
         if packet.HasField("packet"):
             await self._deliver_to_packet_stream_listeners(packet)
             parsed = self._parse_mesh_packet(packet)
@@ -1416,6 +1550,11 @@ class MeshInterface:
                 raise ClientApiNotConnectedError
 
             while self.is_running:
+                if self.identity_refused:
+                    # terminal: park until stop() instead of reconnecting to the
+                    # refused radio or spinning on its closed stream
+                    await self._is_stopped.wait()
+                    return
                 if self._reconnect_active.is_set():
                     # a reconnect owns the stream and stages its exchange; the
                     # loop must not register a listener that would also receive
@@ -1452,9 +1591,11 @@ class MeshInterface:
     async def _reconnect_while_running(self, *, force: bool = False) -> None:
         # Keep ownership across retry delays. A probe reconnecting during backoff
         # can report success while the packet loop is still asleep.
+        if self.identity_refused:
+            return
         in_progress = self._reconnect_lock.locked()
         async with self._reconnect_lock:
-            if in_progress:
+            if in_progress or self.identity_refused:
                 return
             # claim the stream before touching the transport, and do not send
             # the config request until the packet loop has dropped its session:
@@ -1483,7 +1624,7 @@ class MeshInterface:
             await asyncio.sleep(backoff)
             force_reconnect = True
 
-        while self.is_running:
+        while self.is_running and not self.identity_refused:
             if reconnect_counter < reconnect_counter_max:
                 reconnect_counter += 1
             else:
@@ -1510,6 +1651,12 @@ class MeshInterface:
                     ),
                     timeout=_CONFIG_EXCHANGE_TIMEOUT_S,
                 )
+                # the identity decision binds to the connection this exchange came
+                # from, checked before anything staged is committed or published;
+                # a different keyed radio is refused whole, never retried against
+                if not self._gateway_identity_matches(self._staged_gateway_public_key(staged), pin=configured):
+                    await self._refuse_gateway_identity()
+                    return
                 if configured:
                     await self._commit_staged_reconnect_packets(staged)
             except asyncio.CancelledError:
@@ -1520,6 +1667,9 @@ class MeshInterface:
                 self._logger.debug("Reconnecting cancelled", exc_info=True)
                 raise
             except Exception:  # noqa: BLE001
+                if self._staged_identity_mismatches(staged):
+                    await self._refuse_gateway_identity()
+                    return
                 self._logger.debug("Reconnecting failed, retrying in %.0f seconds", reconnect_delay)
             else:
                 if configured:
@@ -1541,12 +1691,19 @@ class MeshInterface:
         except Exception:
             self._logger.debug("Stopping the rebooted radio's transport failed", exc_info=True)
         delay = _REBOOT_RESTART_RETRY_S
-        while not self._stop_requested:
+        while not self._stop_requested and not self.identity_refused:
             try:
                 await self.start()
                 # start() clears the node database and requests the config in the background
-                await asyncio.wait_for(self.connected_node_ready(), timeout=_REBOOT_CONFIG_TIMEOUT_S)
+                ready = await asyncio.wait_for(self.connected_node_ready(), timeout=_REBOOT_CONFIG_TIMEOUT_S)
+                if self.identity_refused:
+                    return
+                if not ready:
+                    msg = "Rebooted radio did not become ready"
+                    raise MeshInterfaceError(msg)  # noqa: TRY301
             except Exception:
+                if self.identity_refused:
+                    return
                 self._logger.warning(
                     "Could not reconnect to the rebooted radio, retrying in %.0f seconds", delay, exc_info=True
                 )
@@ -1564,6 +1721,8 @@ class MeshInterface:
 
     async def _start_config(self) -> None:
         async with self._connected_node_config_lock:
+            if self.identity_refused:
+                return
             if self._connected_node_ready.is_set():
                 # reconnect recovery completed an exchange while this waited for
                 # the lock; checked here, with no await before the clear below,
@@ -1601,7 +1760,18 @@ class MeshInterface:
             finally:
                 self._pending_config_completions.pop(want_config_id, None)
 
-            if configured:
+            if self.identity_refused:
+                # the packet loop identified and refused a different gateway
+                # mid-exchange and failed this completion; the partial rebuild
+                # is the refused radio's and is not served or retried
+                self._node_database = {}
+            elif configured and not self._gateway_identity_matches(self._connected_gateway_public_key(), pin=True):
+                # readiness is the activation this exchange would publish, so the
+                # identity decision is enforced here, on this connection; the
+                # rebuilt database is the refused radio's and is not served
+                self._node_database = {}
+                await self._refuse_gateway_identity()
+            elif configured:
                 self._connected_node_ready.set()
             else:
                 # the stream ended before the exchange completed, so the node database just cleared
@@ -1845,7 +2015,9 @@ class MeshInterface:
         expect_response: bool = True,
     ) -> Packet[admin_pb2.AdminMessage]:
         if node is None:
-            await self._connected_node_ready.wait()
+            if not await self.connected_node_ready():
+                msg = "Gateway identity was refused"
+                raise MeshGatewayIdentityError(msg)
             assert self._connected_node_info is not None  # noqa: S101  # dereferenced on the next line
             node = self._connected_node_info.my_node_num
         return await self._send_message_await_response(

@@ -8,21 +8,23 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
-from custom_components.meshtastic import services
+from custom_components.meshtastic import async_setup_meshtastic_chat, services
 from custom_components.meshtastic.api import (
     EVENT_MESHTASTIC_API_TELEMETRY,
     EventMeshtasticApiTelemetryType,
     MeshtasticApiClient,
     MeshtasticApiClientError,
 )
+from custom_components.meshtastic.chat import DATA_CHAT
 from custom_components.meshtastic.const import CONF_GATEWAY_PUBLIC_KEY, DOMAIN
+from custom_components.meshtastic.frontend import CHAT_PANEL_URL_PATH
 from custom_components.meshtastic.services import SUPPORTED_SERVICES
 
 from .conftest import GATEWAY_KEY, GATEWAY_NUM, PEER_NUM, FakeClient, canonical, make_node
@@ -391,3 +393,88 @@ async def test_setup_allows_renumbered_gateway_with_saved_key(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.LOADED
+
+
+async def test_setup_fails_when_gateway_identity_is_refused_mid_setup(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY})
+
+    async def refuse_during_device_setup(*_args: object, **_kwargs: object) -> dict:
+        # the link dropped and reconnected to a different keyed radio, which the client refused
+        fake_client.identity_refused = True
+        return {}
+
+    with patch("custom_components.meshtastic._setup_meshtastic_devices", new=refuse_during_device_setup):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+    assert entry.entry_id not in services._service_handlers
+    fake_client.disconnect.assert_awaited_once()
+
+
+async def test_setup_fails_when_gateway_identity_is_refused_after_services_register(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY})
+
+    async def refuse_during_proxy_setup(*_args: object, **_kwargs: object) -> None:
+        fake_client.identity_refused = True
+
+    with patch("custom_components.meshtastic.async_setup_tcp_proxy", new=refuse_during_proxy_setup):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+    assert entry.entry_id not in services._service_handlers
+    fake_client.disconnect.assert_awaited_once()
+
+
+async def test_setup_refusal_is_not_converted_to_a_retry(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY})
+
+    async def refuse_and_fail(*_args: object, **_kwargs: object) -> dict:
+        fake_client.identity_refused = True
+        msg = "Node not ready"
+        raise MeshtasticApiClientError(msg)
+
+    with patch("custom_components.meshtastic._setup_meshtastic_devices", new=refuse_and_fail):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+
+
+async def test_setup_failure_after_chat_setup_unregisters_the_chat(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    hass.config_entries.async_update_entry(
+        entry,
+        data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY},
+        options={**entry.options, "chat": {"enable": True, "require_admin": False}},
+    )
+
+    async def refuse_after_chat_setup(*args: object, **kwargs: object) -> bool:
+        # chat registers, then the final identity check refuses the gateway
+        result = await async_setup_meshtastic_chat(*args, **kwargs)  # type: ignore[arg-type]
+        assert entry.entry_id in hass.data[DATA_CHAT]
+        fake_client.identity_refused = True
+        return result
+
+    with (
+        patch("custom_components.meshtastic.async_setup_meshtastic_chat", new=refuse_after_chat_setup),
+        patch("custom_components.meshtastic.frontend._async_register_static_path", AsyncMock()),
+    ):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.entry_id not in hass.data.get(DATA_CHAT, {})
+    assert CHAT_PANEL_URL_PATH not in hass.data.get("frontend_panels", {})
+    fake_client.disconnect.assert_awaited_once()

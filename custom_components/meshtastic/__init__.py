@@ -39,6 +39,7 @@ from .aiomeshtastic.interface import ConnectionState
 from .api import (
     MeshtasticApiClient,
     MeshtasticApiClientError,
+    MeshtasticApiClientIdentityError,
 )
 from .chat import (
     MeshtasticChat,
@@ -155,10 +156,20 @@ async def async_setup_entry(
 ) -> bool:
     coordinator = MeshtasticDataUpdateCoordinator(hass=hass, config_entry=entry)
 
-    client = MeshtasticApiClient(entry.data, hass=hass, config_entry_id=entry.entry_id)
+    # the saved identity is enforced by the client on every connection it
+    # activates, not just compared once here: a reconnect to a different
+    # keyed radio at the same endpoint is refused before it can publish
+    client = MeshtasticApiClient(
+        entry.data,
+        hass=hass,
+        config_entry_id=entry.entry_id,
+        expected_gateway_public_key=entry.data.get(CONF_GATEWAY_PUBLIC_KEY),
+    )
 
     try:
         await client.connect()
+    except MeshtasticApiClientIdentityError as e:
+        raise ConfigEntryError(translation_domain=DOMAIN, translation_key="different_gateway") from e
     except Exception as e:
         raise ConfigEntryNotReady from e
 
@@ -173,11 +184,26 @@ async def async_setup_entry(
         # listener would hold the port against the retry
         with contextlib.suppress(Exception):
             await async_unload_tcp_proxy(hass, entry)
+        # a chat registered before the failure (the final identity check sits
+        # after chat setup) must not keep answering for a failed entry either
+        with contextlib.suppress(Exception):
+            await async_unload_meshtastic_chat(hass, entry)
         with contextlib.suppress(Exception):
             await client.disconnect()
+        # gateway handlers and listeners registered before the failure must not
+        # outlive it either: they would keep answering on the stopped client
+        with contextlib.suppress(Exception):
+            await services.async_unregister_gateway(entry)
+        for remove_listener in _remove_listeners.pop(entry.entry_id, []):
+            with contextlib.suppress(Exception):
+                remove_listener()
         # a retry must not find the entity platform of the failed attempt still registered
         with contextlib.suppress(ValueError):
             await hass.data[DATA_COMPONENT].async_unload_entry(entry)
+        # a refusal can also surface wrapped as a retryable error (the
+        # coordinator's first refresh converts client errors); it is not retryable
+        if isinstance(e, MeshtasticApiClientIdentityError) or client.identity_refused:
+            raise ConfigEntryError(translation_domain=DOMAIN, translation_key="different_gateway") from e
         # the radio stopped answering mid-setup (a reboot, a slow node DB): retry, as a failed connect does
         if isinstance(e, MeshtasticApiClientError):
             raise ConfigEntryNotReady from e
@@ -200,6 +226,7 @@ async def _async_setup_connected_entry(
         # for; attaching it would overwrite the saved identity and follow the replacement.
         raise ConfigEntryError(translation_domain=DOMAIN, translation_key="different_gateway")
     keep_device_nums = await _async_follow_renumbered_nodes(hass, entry, client, gateway_node)
+    _raise_if_gateway_identity_refused(client)
     entry.runtime_data = MeshtasticData(
         client=client,
         integration=async_get_loaded_integration(hass, entry.domain),
@@ -213,6 +240,7 @@ async def _async_setup_connected_entry(
 
     if entry.state == ConfigEntryState.SETUP_IN_PROGRESS:
         await coordinator.async_config_entry_first_refresh()
+    _raise_if_gateway_identity_refused(client)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))
@@ -221,6 +249,7 @@ async def _async_setup_connected_entry(
     # the devices exist first, so the platform's entities attach to them
     await hass.data[DATA_COMPONENT].async_setup_entry(entry)
 
+    _raise_if_gateway_identity_refused(client)
     await services.async_register_gateway(hass, entry)
 
     # listeners
@@ -239,6 +268,15 @@ async def _async_setup_connected_entry(
 
     if chat_enabled(entry):
         await async_setup_meshtastic_chat(hass, entry)
+
+    # last, with no await after it: a refusal during any setup step above
+    # fails the entry instead of registering the replacement as this gateway
+    _raise_if_gateway_identity_refused(client)
+
+
+def _raise_if_gateway_identity_refused(client: MeshtasticApiClient) -> None:
+    if client.identity_refused:
+        raise ConfigEntryError(translation_domain=DOMAIN, translation_key="different_gateway")
 
 
 def _rewrite_renumbered_unique_ids(  # noqa: PLR0913

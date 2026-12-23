@@ -40,6 +40,7 @@ class FakeApiClient(FakeClient):
         self.metadata = {}
 
     connection_state = ConnectionState.CONNECTED
+    identity_refused = False
 
     def add_connection_state_listener(self, listener: Any) -> Callable[[], None]:  # noqa: ARG002
         return lambda: None
