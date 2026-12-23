@@ -344,9 +344,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult | None:
         try:
             assert user_input is not None  # noqa: S101 - data.update(None) below would raise
-            data = dict(self.data)
-            data.update(user_input)
-            gateway_node, nodes = await validate_input_for_connection(self.hass, data, no_nodes=no_full_load)
+            self.data.update(user_input)
+            gateway_node, nodes = await validate_input_for_connection(self.hass, dict(self.data), no_nodes=no_full_load)
         except CannotConnectError:
             errors["base"] = "cannot_connect"
         except Exception:
@@ -364,7 +363,6 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             self.gateway_node = gateway_node
             self.nodes = nodes
-            self.data.update(user_input)
             self.options = {CONF_OPTION_FILTER_NODES: []}
 
             # Now call the second step but set user_input to None for the first time to force data entry in step 2
@@ -609,6 +607,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 port=self.data.get(CONF_CONNECTION_TCP_PORT, None),
             ),
             description_placeholders=self.context["title_placeholders"],
+            errors=errors,
         )
 
     async def async_step_usb(self, discovery_info: UsbServiceInfo) -> ConfigFlowResult:
@@ -663,6 +662,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 device=self.data.get(CONF_CONNECTION_SERIAL_PORT, ""),
             ),
             description_placeholders=self.context["title_placeholders"],
+            errors=errors,
         )
 
     async def async_step_node(
