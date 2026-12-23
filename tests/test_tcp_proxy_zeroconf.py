@@ -84,7 +84,10 @@ async def test_proxy_advertised_on_setup_and_withdrawn_on_unload(fake_proxy: tup
     assert info.name == "Meshtastic Proxy DUBM (!a2e9e984)._meshtastic._tcp.local."
     assert info.port == 4404
     assert info.parsed_addresses() == ["192.168.1.10"]
-    assert info.properties == {b"ha_proxy": b"1", b"id": b"!a2e9e984", b"shortname": b"DUBM"}
+    # apps display shortname + id, so the shortname carries the proxy
+    # marker or the proxy and the radio both read DUBM_e984; the id
+    # itself stays the gateway's
+    assert info.properties == {b"ha_proxy": b"1", b"id": b"!a2e9e984", b"shortname": b"HA Proxy DUBM"}
     digest = hashlib.sha256(b"entry1").hexdigest()[:32]
     assert info.server == f"meshtastic-proxy-{digest}.local."
     assert "entry1" not in info.server
@@ -650,3 +653,24 @@ async def test_unload_withdraws_even_when_platform_unload_raises(
     server.stop.assert_awaited_once()
     assert "entry1" not in meshtastic_tcp._advertisements
     assert "entry1" not in meshtastic_tcp._servers
+
+
+async def test_stored_zero_port_listens_and_advertises_on_default(
+    fake_proxy: tuple[AsyncMock, AsyncMock],
+) -> None:
+    """
+    A stored port of 0 must not advertise port 0 while listening on 4403.
+
+    cv.positive_int used to accept 0, and the server treats 0 as its
+    4403 default, so an existing config with port 0 already listens on
+    4403. The advertisement (and every other use of the stored port)
+    has to name that same effective port.
+    """
+    _server, aiozc = fake_proxy
+    entry = FakeEntry("entry1", _node(0xA2E9E984, "DUBM"), port=0)
+
+    assert await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry) is True  # type: ignore[arg-type]
+
+    assert meshtastic_tcp.MeshtasticTcpProxy.call_args.kwargs["port"] == 4403  # type: ignore[attr-defined]
+    info = aiozc.async_register_service.await_args.args[0]
+    assert info.port == 4403

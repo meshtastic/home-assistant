@@ -67,7 +67,11 @@ def _gateway_identity(entry: MeshtasticConfigEntry) -> tuple[str, dict[str, str]
     if node_id:
         properties["id"] = str(node_id)
     if short_name:
-        properties["shortname"] = str(short_name)
+        # The apps build the display name from the shortname and id TXT
+        # records, so an unmarked shortname reads exactly like the radio
+        # itself (DUBM_e984 either way). Prefixing the shortname marks
+        # the proxy in that display while the id stays the gateway's.
+        properties["shortname"] = f"HA Proxy {short_name}"
 
     # The node id keeps instance names unique across gateway entries (and
     # across Home Assistant instances proxying different radios); a hash
@@ -188,7 +192,12 @@ async def async_setup_tcp_proxy(
             await _async_withdraw_proxy(hass, entry.entry_id)
         return False
 
-    tcp_proxy_port = tcp_proxy_config.get(CONF_OPTION_TCP_PROXY_PORT, CONF_OPTION_TCP_PROXY_PORT_DEFAULT)
+    # A stored 0 predates cv.port validation in the config flow, and the
+    # server already treats 0 as the default port. Normalize here, the
+    # one place the stored port is read for setup, so the listener, the
+    # stale-record checks and the advertisement all name the same port
+    # instead of advertising port 0 while listening on the default.
+    tcp_proxy_port = tcp_proxy_config.get(CONF_OPTION_TCP_PROXY_PORT) or CONF_OPTION_TCP_PROXY_PORT_DEFAULT
 
     if not advertise and entry.entry_id in _advertisements:
         # Same stale record, advertising now off: retry the withdrawal

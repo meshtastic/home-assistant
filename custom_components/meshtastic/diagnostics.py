@@ -104,9 +104,10 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: Meshtas
             "enabled": entry.options.get(CONF_OPTION_TCP_PROXY, {}).get(
                 CONF_OPTION_TCP_PROXY_ENABLE, CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT
             ),
-            "port": entry.options.get(CONF_OPTION_TCP_PROXY, {}).get(
-                CONF_OPTION_TCP_PROXY_PORT, CONF_OPTION_TCP_PROXY_PORT_DEFAULT
-            ),
+            # effective port: a stored 0 listens on the default; the raw
+            # stored value stays verbatim in config_entry.options above
+            "port": entry.options.get(CONF_OPTION_TCP_PROXY, {}).get(CONF_OPTION_TCP_PROXY_PORT)
+            or CONF_OPTION_TCP_PROXY_PORT_DEFAULT,
         },
         "web_client": {
             "enabled": entry.options.get(CONF_OPTION_WEB_CLIENT, {}).get(
