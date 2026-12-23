@@ -1202,7 +1202,11 @@ async def websocket_chat_gateways(
     # undo a newer update.
     loaded = _chats_for_user(hass, connection.user)
     result = [
-        {**item, "available": loaded[item["entry_id"]].gateway_available}
+        {
+            **item,
+            "connected": (connected := loaded[item["entry_id"]].gateway_available),
+            "available": connected and item["targets_loaded"],
+        }
         for item in result
         if item["entry_id"] in loaded
     ]

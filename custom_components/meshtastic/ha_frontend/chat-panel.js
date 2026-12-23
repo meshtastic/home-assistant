@@ -26,7 +26,7 @@ const TARGET_REFRESH_MS = 120 * 1000;
 const TARGET_RETRY_MS = 10 * 1000;
 const TOOLTIP_DELAY_MS = 350;
 const OFFLINE_TEXT = "The gateway is not connected. History is still available.";
-const CHANNELS_LOADING_TEXT = "Waiting for the channels of the gateway. History is still available.";
+const TARGETS_LOADING_TEXT = "Waiting for the channels and nodes of the gateway. History is still available.";
 
 const STATUS_ICONS = {
   sending: { icon: "mdi:clock-outline", label: "Sending" },
@@ -679,6 +679,7 @@ class MeshtasticChatPanel extends HTMLElement {
       if (load < this._loadShown) return;
       this._loadShown = load;
       for (const gateway of gateways) {
+        gateway.available = gateway.connected ?? gateway.available;
         if (gateway.targets_loaded === false) {
           const loaded = this._gateways.find((g) => g.entry_id === gateway.entry_id);
           if (loaded) Object.assign(gateway, { channels: loaded.channels, nodes: loaded.nodes });
@@ -808,11 +809,11 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _gatewayNotice(gateway) {
     if (!gateway.available) return OFFLINE_TEXT;
-    return gateway.targets_loaded === false ? CHANNELS_LOADING_TEXT : "";
+    return gateway.targets_loaded === false ? TARGETS_LOADING_TEXT : "";
   }
 
   _isUnconfirmedChannel(gateway, conversation) {
-    return gateway.targets_loaded === false && conversation.startsWith("channel:");
+    return !!gateway && !!conversation && gateway.targets_loaded === false && conversation.startsWith("channel:");
   }
 
   _defaultConversation(gateway) {
@@ -2473,17 +2474,17 @@ class MeshtasticChatPanel extends HTMLElement {
   _updateComposer() {
     if (!this._textarea) return;
     const gateway = this._gateway();
-    const unconfirmed = !!(gateway && this._conversation && this._isUnconfirmedChannel(gateway, this._conversation));
-    const enabled = !!(gateway && this._conversation && gateway.available && !unconfirmed);
+    const notice = gateway ? this._gatewayNotice(gateway) : "";
+    const enabled = !!(gateway && this._conversation && !notice);
     const text = this._textarea.value.trim();
     const length = gateway ? this._composedLength(text) : 0;
     const max = gateway ? gateway.max_bytes : 200;
     const tooLong = length > max;
 
-    this._offlineEl.hidden = !gateway || (gateway.available && !unconfirmed);
-    this._offlineEl.textContent = gateway ? this._gatewayNotice(gateway) : "";
+    this._offlineEl.hidden = !notice;
+    this._offlineEl.textContent = notice;
     const clearButton = this._headerEl.querySelector("[data-action=clear]");
-    if (clearButton) clearButton.disabled = unconfirmed;
+    if (clearButton) clearButton.disabled = this._isUnconfirmedChannel(gateway, this._conversation);
     this._textarea.disabled = !enabled;
     this._emojiButton.disabled = !enabled;
     this._sendButton.disabled = !enabled || !text || tooLong || !!this._sending;

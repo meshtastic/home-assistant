@@ -546,7 +546,7 @@ async def test_chat_gateways_report_the_link_as_it_is_when_they_answer(
         loaded.set()
         result = (await ws.receive_json())["result"]
 
-    assert {g["entry_id"]: g["available"] for g in result} == {first.entry_id: False, slow.entry_id: True}
+    assert {g["entry_id"]: g["connected"] for g in result} == {first.entry_id: False, slow.entry_id: True}
 
     assert await hass.config_entries.async_unload(first.entry_id)
     assert await hass.config_entries.async_unload(slow.entry_id)
@@ -571,10 +571,11 @@ async def test_chat_gateway_with_a_link_is_available_when_its_targets_fail_to_lo
 
     with patch.object(entry.runtime_data.client, "async_get_channels", side_effect=RuntimeError("not ready")):
         failed = await gateway()
-    assert (failed["available"], failed["targets_loaded"], failed["channels"]) == (True, False, [])
+    assert (failed["connected"], failed["targets_loaded"], failed["channels"]) == (True, False, [])
+    assert failed["available"] is False
 
     loaded = await gateway()
-    assert (loaded["available"], loaded["targets_loaded"]) == (True, True)
+    assert (loaded["connected"], loaded["targets_loaded"], loaded["available"]) == (True, True, True)
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()
