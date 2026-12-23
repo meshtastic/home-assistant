@@ -1,47 +1,73 @@
 {
   "deleteMessages": {
-    "description": "Это действие очистит всю историю сообщений. Это нельзя отменить. Вы уверены, что хотите продолжить?",
+    "description": "Это действие очистит всю историю сообщений. Это действие нельзя будет отменить. Вы уверены, что хотите продолжить?",
     "title": "Очистить все сообщения"
   },
   "import": {
-    "description": "Импортируйте набор каналов по URL Meshtastic. <br />Корректные URL Meshtastic начинаются с \"<italic>https://meshtastic.org/e/...</italic>\"",
+    "title": "Импорт каналов",
+    "description": "Paste a channel link or the link from a channel QR code. Channel links start with \"<italic>https://meshtastic.org/e/</italic>\".",
     "error": {
-      "invalidUrl": "Некорректный URL Meshtastic"
+      "invalidUrl": "This isn't a Meshtastic channel link.",
+      "noChannels": "This link has no channels."
     },
-    "channelPrefix": "Канал ",
-    "primary": "Первичный ",
-    "doNotImport": "Не импортировать",
-    "channelName": "Имя",
-    "channelSlot": "Слот",
-    "channelSetUrl": "URL набора каналов/QR-кода",
-    "useLoraConfig": "Импортировать конфигурацию LoRa",
-    "presetDescription": "Текущая конфигурация LoRa будет заменена.",
-    "title": "Импорт каналов"
+    "channelSetUrl": "Установки канала/QR-код ссылка",
+    "mode": "Режим импорта",
+    "replace": "Заменить",
+    "add": "Добавить",
+    "replaceDescription": "Removes the channels on your radio and applies the selected channels and the link's LoRa settings.",
+    "addDescription": "Adds the selected channels to free slots on your radio. Your channels and LoRa settings stay as they are.",
+    "addOnly": "This link carries no LoRa settings, so it can only add channels.",
+    "channelsHeading": "Channels in this link",
+    "unnamed": "Unnamed (preset default)",
+    "slotPrimary": "Первичный",
+    "slot": "Slot {{slot}}",
+    "notImported": "Not imported",
+    "alreadyOnRadio": "Already on your radio",
+    "duplicate": "Same as a channel above",
+    "noSlot": "No free slot",
+    "nameConflict": "Your radio has a channel with this name and a different key.",
+    "freeSlots_one": "Your radio has {{count}} free channel slot.",
+    "freeSlots_other": "Your radio has {{count}} free channel slots.",
+    "alreadyOnRadioCount_one": "{{count}} channel is already on your radio and is left out.",
+    "alreadyOnRadioCount_other": "{{count}} channels are already on your radio and are left out.",
+    "noSlotCount_one": "{{count}} channel doesn't fit: your radio has no free slot for it.",
+    "noSlotCount_other": "{{count}} channels don't fit: your radio has no free slots for them.",
+    "replaces_one": "The {{count}} channel on your radio will be replaced.",
+    "replaces_other": "The {{count}} channels on your radio will be replaced.",
+    "loraApplied": "Your LoRa settings change to the link's modem settings, frequency slot and region.",
+    "loraNotLoaded": "Your radio's LoRa settings haven't loaded yet. You can replace once they do.",
+    "regionChange": "Region changes from {{from}} to {{to}}.",
+    "waitingForRadio": "Каналы твоего радиоприемника еще не загружены. Как только они будут загружены, ты сможешь выполнить импорт.",
+    "selectOne": "Select at least one channel to import.",
+    "confirmReplace": "Заменить каналы",
+    "confirmAdd": "Добавить каналы",
+    "beacon": {
+      "addTitle": "Joining a Mesh Beacon offer",
+      "addDescription": "The offered channel goes into a free secondary slot and your radio stays on its current settings. Apply stages the change; save it in Settings.",
+      "noFreeSlot": "Every secondary slot on your radio is in use. Remove a channel to make room, then join again.",
+      "switchTitle": "Switching to another mesh",
+      "switchDescription": "The offered channel replaces your primary channel and the LoRa settings change to the offered mesh. Apply stages the change. When you save it in Settings, the radio retunes and reboots, and you leave your current mesh."
+    }
   },
   "locationResponse": {
-    "title": "Местоположение: {{identifier}}",
-    "altitude": "Высота: ",
-    "coordinates": "Координаты: ",
+    "title": "Расположение: {{identifier}}",
+    "altitude": "Высота:",
+    "coordinates": "Координаты:",
     "noCoordinates": "Нет координат"
   },
-  "pkiRegenerateDialog": {
-    "title": "Сгенерировать Pre-Shared Key заново?",
-    "description": "Вы уверены, что хотите пересоздать Pre-Shared Key?",
-    "regenerate": "Сгенерировать заново"
-  },
   "addConnection": {
-    "title": "Добавить подключение",
-    "description": "Выберите тип подключения и заполните параметры",
+    "title": "Добавить соединение",
+    "description": "Выберите тип подключения и заполните детали",
     "validation": {
-      "requiresWebBluetooth": "Для этого типа подключения требуется <0>Web Bluetooth</0>. Используйте поддерживаемый браузер, например Chrome или Edge.",
-      "requiresWebSerial": "Для этого типа подключения требуется <0>Web Serial</0>. Используйте поддерживаемый браузер, например Chrome или Edge.",
-      "requiresSecureContext": "Этому приложению требуется <0>безопасный контекст</0>. Подключайтесь через HTTPS или localhost.",
-      "additionallyRequiresSecureContext": "Кроме того, требуется <0>безопасный контекст</0>. Подключайтесь через HTTPS или localhost."
+      "requiresWebBluetooth": "Этот тип подключения требует <0>Web Bluetooth</0>. Пожалуйста, используйте поддерживаемый браузер, например Chrome или Edge.",
+      "requiresWebSerial": "Этот тип подключения требует <0>Web Serial</0>. Пожалуйста, используйте поддерживаемый браузер, например Chrome или Edge.",
+      "requiresSecureContext": "Это приложение требует <0>безопасное соединение</0>. Пожалуйста, подключитесь через HTTPS или localhost.",
+      "additionallyRequiresSecureContext": "Кроме того, для этого требуется <0>безопасное соединение</0>. Пожалуйста, подключитесь через HTTPS или localhost."
     },
     "bluetoothConnection": {
       "namePlaceholder": "Моя Bluetooth-нода",
       "supported": {
-        "title": "Web Bluetooth поддерживается"
+        "title": "Поддерживается Web Bluetooth"
       },
       "notSupported": {
         "title": "Web Bluetooth не поддерживается",
@@ -51,23 +77,19 @@
       "long": "Bluetooth-устройство",
       "device": "Устройство",
       "selectDevice": "Выберите устройство",
-      "selected": "Bluetooth-устройство выбрано",
+      "selected": "Устройство Bluetooth выбрано",
       "notSelected": "Устройство не выбрано",
-      "helperText": "Используется служба Meshtastic Bluetooth для обнаружения."
+      "helperText": "Использует Meshtastic Bluetooth для обнаружения"
     },
     "serialConnection": {
-      "namePlaceholder": "Моя COM-нода",
-      "helperText": "Выбор порта даёт разрешение, чтобы приложение могло открыть его для подключения.",
+      "namePlaceholder": "Моя нода по COM-порту",
+      "helperText": "Выбор порта дает разрешение, чтобы приложение могло открыть его для подключения.",
       "supported": {
-        "title": "Web Serial поддерживается"
+        "title": "Поддерживается Web Serial"
       },
       "notSupported": {
         "title": "Web Serial не поддерживается",
         "description": "Ваш браузер или устройство не поддерживает Web Serial"
-      },
-      "portSelected": {
-        "title": "Порт выбран",
-        "description": "Разрешения на порт предоставлены."
       },
       "port": "Порт",
       "selectPort": "Выберите порт",
@@ -77,27 +99,28 @@
     "httpConnection": {
       "namePlaceholder": "Моя HTTP-нода",
       "inputPlaceholder": "192.168.1.10 или meshtastic.local",
-      "heading": "URL или IP",
+      "heading": "URL или IP-адрес",
       "useHttps": "Использовать HTTPS",
+      "localNetwork": {
+        "denied": "Local network access is blocked for this site. Allow it in the site settings (the icon next to the address bar), or switch to HTTPS.",
+        "unsupported": "This browser requires HTTPS on this page. Chrome and Edge can connect over HTTP to devices on your local network."
+      },
       "invalidUrl": {
-        "title": "Неверный URL",
-        "description": "Введите корректный URL HTTP или HTTPS."
+        "title": "Неверный URL-адрес",
+        "description": "Пожалуйста, введите правильный HTTP или HTTPS URL-адрес"
       },
       "connectionTest": {
-        "description": "Проверьте подключение перед сохранением, чтобы убедиться, что устройство доступно.",
+        "description": "Test the connection before saving to verify the device is reachable.",
         "button": {
-          "loading": "Проверка...",
-          "label": "Проверить подключение"
+          "loading": "Тестирование...",
+          "label": "Проверить соединение"
         },
         "reachable": "Доступно",
         "notReachable": "Недоступно",
+        "slowLocalName": "Looking up this .local name took a few seconds. Using the radio's IP address instead connects faster.",
         "success": {
-          "title": "Проверка подключения успешна",
-          "description": "Устройство доступно."
-        },
-        "failure": {
-          "title": "Проверка подключения не удалась",
-          "description": "Не удалось связаться с устройством. Проверьте URL и попробуйте снова."
+          "title": "Проверка соединения прошла успешно",
+          "description": "Похоже, что устройство доступно"
         }
       }
     }
@@ -106,133 +129,348 @@
     "message": "Сообщение",
     "requestPosition": "Запросить позицию",
     "traceRoute": "Трассировка маршрута",
-    "airTxUtilization": "Загрузка TX в эфире",
-    "allRawMetrics": "Все сырые метрики:",
-    "batteryLevel": "Уровень батареи",
-    "channelUtilization": "Загрузка канала",
-    "details": "Детали:",
-    "deviceMetrics": "Метрики устройства:",
-    "hardware": "Оборудование: ",
-    "lastHeard": "Последний раз слышен: ",
-    "nodeHexPrefix": "HEX ноды: ",
-    "nodeNumber": "Номер ноды: ",
-    "position": "Позиция:",
-    "role": "Роль: ",
-    "uptime": "Время работы: ",
+    "airTxUtilization": "Использование эфира",
+    "allRawMetrics": "Все показатели:",
+    "batteryLevel": "Уровень заряда батареи",
+    "channelUtilization": "Использование канала",
+    "details": "Подробности:",
+    "deviceMetrics": "Показатели устройства:",
+    "hardware": "Модель:",
+    "lastHeard": "Последний раз слышали: ",
+    "nodeHexPrefix": "ID ноды (HEX):",
+    "nodeNumber": "ID ноды:",
+    "position": "Местоположение:",
+    "role": "Роль:",
+    "uptime": "Время непр. работы:",
     "voltage": "Напряжение",
-    "title": "Детали ноды {{identifier}}",
+    "title": "Детали {{identifier}} ноды",
     "ignoreNode": "Игнорировать ноду",
     "removeNode": "Удалить ноду",
     "unignoreNode": "Не игнорировать ноду",
     "security": "Безопасность:",
-    "publicKey": "Публичный ключ: ",
-    "messageable": "Доступен для сообщений: ",
-    "KeyManuallyVerifiedTrue": "Публичный ключ вручную подтверждён",
-    "KeyManuallyVerifiedFalse": "Публичный ключ не подтверждён вручную"
+    "publicKey": "Открытый ключ:",
+    "messageable": "Доступен для общения: ",
+    "KeyManuallyVerifiedTrue": "Открытый ключ был проверен вручную",
+    "KeyManuallyVerifiedFalse": "Открытый ключ не проверен вручную",
+    "verifyKey": "Verify Key",
+    "telemetry": {
+      "title": "Sensors:",
+      "kind": {
+        "environmentMetrics": "Окружающая среда",
+        "airQualityMetrics": "Качество воздуха",
+        "soilWaterMetrics": "Soil & Water",
+        "powerMetrics": "Питание",
+        "healthMetrics": "Health",
+        "localStats": "Локальная статистика",
+        "trafficManagementStats": "Управление движением",
+        "hostMetrics": "Хост"
+      },
+      "field": {
+        "environmentMetrics": {
+          "temperature": "Температура",
+          "relativeHumidity": "Relative humidity",
+          "barometricPressure": "Барометрическое давление",
+          "gasResistance": "Gas resistance",
+          "iaq": "Indoor air quality (IAQ)",
+          "voltage": "Напряжение",
+          "current": "Ток",
+          "lux": "Светлая",
+          "whiteLux": "White light",
+          "irLux": "Infrared light",
+          "uvLux": "Ultraviolet light",
+          "windDirection": "Wind direction",
+          "windSpeed": "Скорость ветра",
+          "windGust": "Wind gust",
+          "windLull": "Wind lull",
+          "rainfall1h": "Rainfall (1 h)",
+          "rainfall24h": "Rainfall (24 h)",
+          "lightningStrikeCount1h": "Lightning strikes (1 h)",
+          "lightningDistanceKm": "Storm distance",
+          "soilMoisture": "Soil moisture",
+          "soilTemperature": "Soil temperature",
+          "distance": "Расстояние",
+          "weight": "Вес",
+          "radiation": "Радиация",
+          "oneWireTemperature": "One-wire temperature (ch {{channel}})",
+          "adcVoltage": "ADC voltage (ch {{channel}})"
+        },
+        "airQualityMetrics": {
+          "pm10Standard": "PM1.0 (standard)",
+          "pm25Standard": "PM2.5 (standard)",
+          "pm40Standard": "PM4.0 (standard)",
+          "pm100Standard": "PM10 (standard)",
+          "pm10Environmental": "PM1.0 (environmental)",
+          "pm25Environmental": "PM2.5 (environmental)",
+          "pm100Environmental": "PM10 (environmental)",
+          "particles03um": "Particles ≥0.3 µm",
+          "particles05um": "Particles ≥0.5 µm",
+          "particles10um": "Particles ≥1.0 µm",
+          "particles25um": "Particles ≥2.5 µm",
+          "particles40um": "Particles ≥4.0 µm",
+          "particles50um": "Particles ≥5.0 µm",
+          "particles100um": "Particles ≥10 µm",
+          "particlesTps": "Typical particle size",
+          "co2": "CO₂",
+          "co2Temperature": "CO₂ sensor temperature",
+          "co2Humidity": "CO₂ sensor humidity",
+          "formFormaldehyde": "Formaldehyde",
+          "formTemperature": "Formaldehyde sensor temperature",
+          "formHumidity": "Formaldehyde sensor humidity",
+          "pmTemperature": "PM sensor temperature",
+          "pmHumidity": "PM sensor humidity",
+          "pmVocIdx": "VOC index",
+          "pmNoxIdx": "NOx index",
+          "pmStatusFlags": "PM sensor status flags"
+        },
+        "soilWaterMetrics": {
+          "soilPh": "pH почвы",
+          "ph": "pH",
+          "electricalConductivity": "Electrical conductivity",
+          "salinity": "Солёность",
+          "nitrogen": "Азот",
+          "phosphorus": "Фосфор",
+          "potassium": "Калий",
+          "nitrate": "Нитрат",
+          "ammonium": "Аммоний",
+          "dissolvedOxygen": "Dissolved oxygen",
+          "orp": "Oxidation-reduction potential",
+          "chemicalOxygenDemand": "Chemical oxygen demand",
+          "biochemicalOxygenDemand": "Biochemical oxygen demand",
+          "turbidity": "Мутность",
+          "solarIrradiance": "Solar irradiance"
+        },
+        "powerMetrics": {
+          "channelVoltage": "Channel {{channel}} voltage",
+          "channelCurrent": "Channel {{channel}} current"
+        },
+        "healthMetrics": {
+          "heartBpm": "Heart rate",
+          "spO2": "SpO₂",
+          "temperature": "Body temperature"
+        },
+        "localStats": {
+          "uptimeSeconds": "Аптайм",
+          "channelUtilization": "Использование канала",
+          "airUtilTx": "Использование эфира",
+          "noiseFloor": "Уровень шума",
+          "numOnlineNodes": "Nodes online",
+          "numTotalNodes": "Nodes total",
+          "numPacketsTx": "Packets sent",
+          "numPacketsRx": "Packets received",
+          "numPacketsRxBad": "Bad packets received",
+          "numRxDupe": "Duplicate packets received",
+          "numTxRelay": "Packets relayed",
+          "numTxRelayCanceled": "Ретрансляция отменена",
+          "numTxDropped": "Packets dropped (queue full)",
+          "heapFreeBytes": "Free heap",
+          "heapTotalBytes": "Heap total"
+        },
+        "trafficManagementStats": {
+          "packetsInspected": "Packets inspected",
+          "positionDedupDrops": "Duplicate positions dropped",
+          "nodeinfoCacheHits": "NodeInfo cache hits",
+          "rateLimitDrops": "Rate limit drops",
+          "unknownPacketDrops": "Unknown packets dropped",
+          "hopExhaustedPackets": "Hop limit exhausted",
+          "routerHopsPreserved": "Router hops preserved"
+        },
+        "hostMetrics": {
+          "uptimeSeconds": "Аптайм",
+          "freememBytes": "Свободная память",
+          "diskfree1Bytes": "Free disk (/)",
+          "diskfree2Bytes": "Free disk (secondary)",
+          "diskfree3Bytes": "Free disk (tertiary)",
+          "load": "Load (1 / 5 / 15 min)",
+          "userString": "Информация"
+        }
+      }
+    },
+    "statusMessage": "Status: ",
+    "signedTrue": "Signs its packets (XEdDSA)"
   },
-  "pkiBackup": {
-    "loseKeysWarning": "Если вы потеряете ключи, потребуется сбросить устройство.",
-    "secureBackup": "Важно сделать резервную копию публичного и приватного ключей и хранить её безопасно!",
-    "footer": "=== КОНЕЦ КЛЮЧЕЙ ===",
-    "header": "=== КЛЮЧИ MESHTASTIC ДЛЯ {{longName}} ({{shortName}}) ===",
-    "privateKey": "Приватный ключ:",
-    "publicKey": "Публичный ключ:",
-    "fileName": "meshtastic_keys_{{longName}}_{{shortName}}.txt",
-    "title": "Резервное копирование ключей"
-  },
-  "pkiBackupReminder": {
-    "description": "Рекомендуем регулярно делать резервную копию ключевых данных. Хотите сделать копию сейчас?",
-    "title": "Напоминание о резервной копии",
-    "remindLaterPrefix": "Напомнить через",
-    "remindNever": "Никогда не напоминать",
-    "backupNow": "Сделать копию сейчас"
+  "regionSetup": {
+    "title": "Установите ваш регион",
+    "description": "This device has no LoRa region configured and won't transmit until you pick one.",
+    "cta": "Set region"
   },
   "pkiRegenerate": {
     "description": "Вы уверены, что хотите пересоздать пару ключей?",
-    "title": "Пересоздать пару ключей"
+    "title": "Пересоздать ключевую пару"
   },
   "qr": {
-    "addChannels": "Добавить каналы",
-    "replaceChannels": "Заменить каналы",
-    "description": "Текущая конфигурация LoRa также будет передана.",
-    "sharableUrl": "Ссылка для обмена",
-    "title": "Сгенерировать QR-код"
+    "title": "Сгенерировать QR-код",
+    "description": "Pick the channels to share. Anyone with this link or code can use these channels, so share it only with people you trust.",
+    "linkMode": "What scanning the code does",
+    "replaceChannels": "Заменить",
+    "addChannels": "Добавить",
+    "replaceHint": "Replace overwrites every channel on their radio with these and applies your LoRa settings.",
+    "addHint": "Add keeps their channels and LoRa settings and adds these. The link carries no LoRa settings.",
+    "selectOne": "Select at least one channel to share.",
+    "waitingForLora": "Waiting for this radio's LoRa settings to load. A Replace link needs them; an Add link doesn't.",
+    "sharableUrl": "URL-адрес для общего доступа",
+    "shareTitle": "Каналы Meshtastic"
   },
   "reboot": {
-    "title": "Перезагрузка устройства",
-    "description": "Перезагрузить сейчас или запланировать перезагрузку подключённой ноды. При желании можно перезагрузить в режим OTA (Over-the-Air).",
-    "ota": "Перезагрузить в режим OTA",
-    "enterDelay": "Укажите задержку",
+    "title": "Перезагрузить устройство",
+    "description": "Выполните немедленную или запланированную перезагрузку подключённой ноды. При необходимости можно перезагрузить её в режиме OTA (беспроводного обновления).",
+    "ota": "Перезагрузиться в режиме OTA ",
+    "enterDelay": "Введите задержку",
     "scheduled": "Перезагрузка запланирована",
-    "schedule": "Запланировать перезагрузку",
+    "schedule": "Запланировать",
     "now": "Перезагрузить сейчас",
-    "cancel": "Отменить запланированную перезагрузку"
+    "cancel": "Отменить плановую перезагрузку"
   },
   "refreshKeys": {
     "description": {
       "acceptNewKeys": "Это удалит ноду с устройства и запросит новые ключи.",
-      "keyMismatchReasonSuffix": ". Это связано с тем, что текущий публичный ключ удалённой ноды не совпадает с ранее сохранённым ключом для этой ноды.",
+      "keyMismatchReasonSuffix": "Текущий открытый ключ удаленной ноды не соответствует ранее сохранённому ключу для неё.",
       "unableToSendDmPrefix": "Ваша нода не может отправить личное сообщение ноде: "
     },
     "acceptNewKeys": "Принять новые ключи",
-    "title": "Несоответствие ключей — {{identifier}}"
+    "title": "Несоответствие ключей - {{identifier}}"
   },
   "removeNode": {
-    "description": "Вы уверены, что хотите удалить эту ноду?",
+    "description": "Вы уверены, что хотите удалить ноду?",
     "title": "Удалить ноду?"
   },
   "shutdown": {
     "title": "Запланировать выключение",
-    "description": "Выключить подключённую ноду через X минут."
+    "description": "Выключить подключенную ноду через x минут"
   },
   "traceRoute": {
-    "routeToDestination": "Маршрут к месту назначения:",
-    "routeBack": "Маршрут обратно:"
+    "routeToDestination": "Путь до адресата:",
+    "routeBack": "Путь от адресата:"
   },
   "tracerouteResponse": {
     "title": "Трассировка: {{identifier}}"
   },
   "unsafeRoles": {
-    "confirmUnderstanding": "Да, я понимаю, что делаю",
-    "conjunction": " и запись в блоге о ",
+    "confirmUnderstanding": "Да, я понимаю что я делаю",
+    "conjunction": " и пост про",
     "postamble": " и понимаю последствия изменения роли.",
-    "preamble": "Я прочитал(а) ",
-    "choosingRightDeviceRole": "Как выбрать правильную роль устройства",
-    "deviceRoleDocumentation": "Документация по ролям устройств",
+    "preamble": "Я прочитал ",
+    "choosingRightDeviceRole": "Правильный Выбор Роли Устройства",
+    "deviceRoleDocumentation": "Документацию Ролей Устройств",
     "title": "Вы уверены?"
   },
   "managedMode": {
-    "confirmUnderstanding": "Да, я понимаю, что делаю",
+    "confirmUnderstanding": "Да, я понимаю что я делаю",
     "title": "Вы уверены?",
-    "description": "Включение управляемого режима блокирует клиентские приложения (включая веб-клиент) от записи конфигурации в радио. После включения конфигурации радиомодуля можно менять только через сообщения удалённого администратора. Эта настройка не требуется для удалённого администрирования нод."
+    "description": "Включение управляемого режима блокирует возможность клиентских приложений (включая веб-клиент) записывать конфигурации в радиоустройство. После включения конфигурации радиоустройства можно изменять только с помощью сообщений удаленного администрирования. Этот параметр не требуется для удаленных администририрующих нод."
   },
   "clientNotification": {
-    "title": "Уведомление клиента",
-    "TraceRoute can only be sent once every 30 seconds": "Трассировку можно отправлять не чаще одного раза в 30 секунд",
-    "Compromised keys were detected and regenerated.": "Обнаружены скомпрометированные ключи и они были пересозданы."
+    "title": "Уведомления клиента",
+    "TraceRoute can only be sent once every 30 seconds": "Трассировка соединения может отправляться только раз в 30 секунд",
+    "Compromised keys were detected and regenerated.": "Скомпрометированные ключи были обнаружены и пересозданы"
   },
   "resetNodeDb": {
-    "title": "Сброс базы нод",
-    "description": "Это действие удалит все ноды из базы нод подключённого устройства и очистит всю историю сообщений в клиенте. Это нельзя отменить. Вы уверены, что хотите продолжить?",
-    "confirm": "Сбросить базу нод",
-    "failedTitle": "Произошла ошибка при сбросе базы нод. Повторите попытку."
+    "title": "Очистить базу данных нод",
+    "description": "Это очистит все ноды из базы данных нод подключенных устройств и удалит всю историю сообщений в клиенте. Это действие нельзя отменить. Вы уверены, что хотите продолжить?",
+    "confirm": "Очистить базу данных нод",
+    "failedTitle": "Произошла ошибка при сбросе БД нод. Пожалуйста, попробуйте еще раз."
   },
   "clearAllStores": {
     "title": "Очистить всё локальное хранилище",
-    "description": "Это действие очистит все локально сохранённые данные, включая историю сообщений и базы нод для всех ранее подключённых устройств. После завершения потребуется заново подключиться к ноде. Это нельзя отменить. Вы уверены, что хотите продолжить?",
+    "description": "Это очистит все локально сохраненные данные, включая историю сообщений и базы данных нод для всех ранее подключенных устройств. Это потребует повторного подключения к ноде после завершения и не может быть отменено. Вы уверены, что хотите продолжить?",
     "confirm": "Очистить всё локальное хранилище",
-    "failedTitle": "Произошла ошибка при очистке локального хранилища. Повторите попытку."
+    "failedTitle": "Произошла ошибка при очистке локального хранилища. Пожалуйста, попробуйте еще раз."
   },
   "factoryResetDevice": {
-    "title": "Сброс устройства к заводским настройкам",
-    "description": "Это действие выполнит сброс подключённого устройства к заводским настройкам, удалив все конфигурации и данные на устройстве, а также все ноды и сообщения, сохранённые в клиенте. Это нельзя отменить. Вы уверены, что хотите продолжить?",
-    "confirm": "Сбросить устройство к заводским настройкам",
-    "failedTitle": "Произошла ошибка при выполнении сброса. Повторите попытку."
+    "title": "Сброс устройства к заводским установкам",
+    "description": "Это приведет к сбросу настроек подключенного устройства до заводских настроек, удалению всех конфигураций и данных на устройстве, а также всех нод и сообщений, сохраненных в клиенте. Это действие нельзя отменить. Вы уверены, что хотите продолжить?",
+    "confirm": "Сброс устройства к заводским установкам",
+    "failedTitle": "Произошла ошибка при выполнении сброса до заводских настроек. Пожалуйста, попробуйте еще раз."
   },
   "factoryResetConfig": {
-    "title": "Сброс конфигурации к заводским настройкам",
-    "description": "Это действие выполнит сброс конфигурации на подключённом устройстве, удалив все конфигурации на устройстве. Это нельзя отменить. Вы уверены, что хотите продолжить?",
-    "confirm": "Сбросить конфигурацию к заводским настройкам",
-    "failedTitle": "Произошла ошибка при выполнении сброса. Повторите попытку."
+    "title": "Сброс настроек к заводским установкам",
+    "description": "Это приведет к сбросу настроек подключенного устройства до заводских установок. Это действие нельзя отменить. Вы уверены, что хотите продолжить?",
+    "confirm": "Сброс настроек к заводским установкам",
+    "failedTitle": "Произошла ошибка при выполнении сброса до заводских настроек. Пожалуйста, попробуйте еще раз."
+  },
+  "keyVerification": {
+    "continue": "Продолжить",
+    "cancel": "Отмена",
+    "inform": {
+      "title": "Проверка ключа",
+      "description": "Share this security number with {{name}} so they can enter it on their device:"
+    },
+    "request": {
+      "title": "Проверка ключа",
+      "description": "Enter the security number shown on {{name}}'s device:",
+      "placeholder": "Security number",
+      "submit": "Продолжить"
+    },
+    "final": {
+      "title": "Verify Key",
+      "description": "Confirm these characters match the ones shown on {{name}}'s device:",
+      "verify": "Verify",
+      "reject": "Don't Verify"
+    }
+  },
+  "lockdown": {
+    "title": "Radio locked",
+    "description": "This radio is in lockdown. Enter its passphrase to unlock it. Its channels and nodes stay hidden until you do.",
+    "provision": {
+      "title": "Set a lockdown passphrase",
+      "description": "This radio needs a lockdown passphrase before you can use it. The passphrase you set here encrypts its stored settings, and you will enter it to unlock the radio from now on.",
+      "warning": "A lost passphrase can't be recovered. Lockdown also permanently locks the radio's debug port, even if you disable lockdown later.",
+      "submit": "Set passphrase and unlock"
+    },
+    "failed": {
+      "title": "Unlock failed",
+      "description": "The radio rejected the passphrase.",
+      "backoff": "Too many attempts. You can try again in {{seconds}}s."
+    },
+    "reason": {
+      "label": "Reason: {{reason}}",
+      "needs_auth": "This connection needs the passphrase",
+      "token_missing": "No unlock is stored on the radio",
+      "token_expired": "The previous unlock has expired",
+      "token_boots_zero": "The previous unlock ran out of reboots",
+      "token_hmac_fail": "The stored unlock is invalid",
+      "token_dek_fail": "The stored unlock is invalid",
+      "token_wrong_size": "The stored unlock is damaged",
+      "token_bad_magic": "The stored unlock is damaged",
+      "not_provisioned": "No passphrase has been set yet"
+    },
+    "passphrase": {
+      "label": "Пароль",
+      "confirmLabel": "Подтвердить парольную фразу",
+      "length": "Use 1 to 32 bytes.",
+      "mismatch": "The passphrases don't match."
+    },
+    "advanced": {
+      "label": "Расширенные",
+      "boots": {
+        "label": "Reboots before it locks again",
+        "description": "The radio stays unlocked for this many reboots. 0 uses the radio's default."
+      },
+      "validFor": {
+        "label": "Expires after (hours)",
+        "description": "0 means no time limit."
+      },
+      "maxSession": {
+        "label": "Session limit (seconds)",
+        "description": "Longest a session can last after each boot. 0 means unlimited."
+      }
+    },
+    "unlock": "Unlock",
+    "waiting": "Waiting for the radio…",
+    "disconnect": "Отключить",
+    "disable": {
+      "title": "Disable lockdown?",
+      "description": "The radio decrypts its stored settings, removes the passphrase and reboots out of lockdown. This can't be undone: to use lockdown again you have to set it up from scratch. The radio's debug port stays locked.",
+      "confirmUnderstanding": "I understand that this can't be undone",
+      "submit": "Отключить блокировку"
+    }
+  },
+  "generateAdminKey": {
+    "title": "Generate admin key pair",
+    "description": "This radio gets the public key. The private key goes on the radio that will manage this one.",
+    "privateKey": "Private key for the managing radio",
+    "warningTitle": "Save this key now",
+    "warning": "It won’t be shown again. Set it as the managing radio’s private key in Settings → Security. That replaces the managing radio’s identity, so others must hear its new key before they can send it direct messages.",
+    "saved": "I’ve saved the private key",
+    "use": "Use this key"
   }
 }

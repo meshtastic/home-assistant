@@ -23,6 +23,7 @@ CONF_CONNECTION_SERIAL_PORT = "serial_port"
 
 CONF_CONNECTION_TCP_HOST = "tcp_host"
 CONF_CONNECTION_TCP_PORT = "tcp_port"
+CONF_GATEWAY_PUBLIC_KEY = "gateway_public_key"
 
 CONF_OPTION_FILTER_NODES = "nodes"
 CONF_OPTION_NODE = "node"
@@ -41,6 +42,11 @@ class ConfigOptionNotifyPlatformNodes(enum.StrEnum):
 
 CONF_OPTION_NOTIFY_PLATFORM_CHANNELS_DEFAULT = True
 CONF_OPTION_NOTIFY_PLATFORM_NODES_DEFAULT = ConfigOptionNotifyPlatformNodes.ALL
+
+# public keys of the nodes that have a notify entity, kept so a renumber can be followed
+# even for nodes the entry does not select (only selected nodes carry a key in the options)
+NOTIFY_NODE_KEYS_STORAGE_VERSION = 1
+NOTIFY_NODE_KEYS_SAVE_DELAY = 10  # seconds new keys are held back so a burst of nodes writes the store once
 
 CONF_OPTION_WEB_CLIENT = "web_client"
 CONF_OPTION_WEB_CLIENT_ENABLE = "enable"

@@ -151,6 +151,12 @@ async def async_setup_message_logger(hass: HomeAssistant, entry: MeshtasticConfi
         )
         message = data["message"]
 
+        # A Store & Forward replay is history, not a new message: it still
+        # reaches the log (and the flagged meshtastic_api_text_message event
+        # listeners opted into), but it must not fire the domain event, or an
+        # old message would run device-trigger automations.
+        produce_domain_event = produce_domain_event and not data.get("store_forward")
+
         if produce_domain_event:
             # the same message fields as meshtastic_api_text_message, so a device trigger can reply or react
             message_id = event_data.get("message_id")

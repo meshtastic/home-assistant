@@ -1,448 +1,660 @@
 {
   "page": {
-    "tabAmbientLighting": "Подсветка",
-    "tabAudio": "Аудио",
-    "tabCannedMessage": "Шаблоны",
+    "tabAmbientLighting": "Световое освещение",
+    "tabAudio": "Звук",
+    "tabCannedMessage": "Шаблонные сообщения",
     "tabDetectionSensor": "Датчик обнаружения",
-    "tabExternalNotification": "Внешн. уведомл.",
+    "tabExternalNotification": "Внешние уведомления",
     "tabMqtt": "MQTT",
-    "tabNeighborInfo": "Инфо о соседях",
-    "tabPaxcounter": "Paxcounter",
-    "tabRangeTest": "Тест дальности",
+    "tabNeighborInfo": "Информация об окружности",
+    "tabPaxcounter": "Счётчик прохожих",
+    "tabRangeTest": "Проверка дальности",
     "tabSerial": "COM-порт",
-    "tabStoreAndForward": "S&F",
-    "tabTelemetry": "Телеметрия"
+    "tabStoreAndForward": "Store & Forward",
+    "tabTelemetry": "Телеметрия",
+    "tabRemoteHardware": "Удаленное устройство",
+    "tabTak": "Тактический",
+    "tabMeshBeacon": "Маяк сети"
   },
   "ambientLighting": {
-    "title": "Настройки подсветки",
-    "description": "Настройки модуля подсветки",
+    "title": "Световая индикация",
+    "description": "Конфигурация модуля световой индикации. Убедитесь, что соответствующий модуль установлен на вашем устройстве.",
     "ledState": {
-      "label": "Состояние LED",
-      "description": "Включить или выключить LED"
+      "label": "Состояние светодиода",
+      "description": "Включить или выключить светодиод"
     },
     "current": {
       "label": "Ток",
-      "description": "Устанавливает ток для LED-выхода. По умолчанию 10"
+      "description": "Устанавливает текущий пин светодиодного модуля (I²C). По умолчанию 10."
     },
     "red": {
       "label": "Красный",
-      "description": "Устанавливает яркость красного LED. Значения 0–255"
+      "description": "Устанавливает уровень красного светодиода. Значения 0-255."
     },
     "green": {
-      "label": "Зелёный",
-      "description": "Устанавливает яркость зелёного LED. Значения 0–255"
+      "label": "Зеленый",
+      "description": "Устанавливает уровень зелёного светодиода. Значения 0-255."
     },
     "blue": {
       "label": "Синий",
-      "description": "Устанавливает яркость синего LED. Значения 0–255"
+      "description": "Устанавливает уровень синего светодиода. Значения равны 0-255."
+    },
+    "ambientLightingConfig": {
+      "label": "Настройки Ambient Lighting",
+      "description": "Ambient Lighting configuration"
+    },
+    "color": {
+      "label": "Цвет",
+      "description": "LED color"
+    },
+    "advanced": {
+      "label": "Расширенные",
+      "description": "Red, green and blue levels, 0-255"
     }
   },
   "audio": {
-    "title": "Настройки аудио",
-    "description": "Настройки аудио-модуля",
+    "title": "Аудио",
+    "description": "Конфигурация аудиомодуля. Убедитесь, что ваше устройство поддерживает данный функционал.",
     "codec2Enabled": {
-      "label": "Codec 2 включён",
-      "description": "Включить аудиокодирование Codec 2"
+      "label": "CODEC 2 включен",
+      "description": "Включить кодирование Codec 2"
     },
     "pttPin": {
       "label": "Пин PTT",
-      "description": "GPIO-пин для PTT"
+      "description": "GPIO Push-To-Talk (PTT)"
     },
     "bitrate": {
       "label": "Битрейт",
-      "description": "Битрейт для аудиокодирования"
+      "description": "Битрейт аудиокодирования"
     },
     "i2sWs": {
-      "label": "i2S WS",
-      "description": "GPIO-пин для i2S WS"
+      "label": "I2S Word Select",
+      "description": "GPIO I²S Word Select (WS)"
     },
     "i2sSd": {
-      "label": "i2S SD",
-      "description": "GPIO-пин для i2S SD"
+      "label": "I2S Data In",
+      "description": "GPIO I²S Data IN (SD)"
     },
     "i2sDin": {
-      "label": "i2S DIN",
-      "description": "GPIO-пин для i2S DIN"
+      "label": "I2S Data Out",
+      "description": "GPIO I²S Data OUT (DIN)"
     },
     "i2sSck": {
-      "label": "i2S SCK",
-      "description": "GPIO-пин для i2S SCK"
+      "label": "I2S Clock",
+      "description": "GPIO I²S Clock (SCK)"
+    },
+    "audioConfig": {
+      "label": "Настройка звука",
+      "description": "Audio configuration"
     }
   },
   "cannedMessage": {
     "title": "Настройки шаблонных сообщений",
-    "description": "Настройки модуля шаблонных сообщений",
+    "description": "Конфигурация службы шаблонных сообщений. Убедитесь, что соответствующие модули установлены на вашем устройстве.",
     "moduleEnabled": {
-      "label": "Модуль включён",
+      "label": "Включить службу",
       "description": "Включить шаблонные сообщения"
     },
     "rotary1Enabled": {
-      "label": "Энкодер #1 включён",
-      "description": "Включить энкодер"
+      "label": "Поворотный энкодер #1 включен",
+      "description": "Включить поворотное кодирующие устройство"
     },
     "inputbrokerPinA": {
-      "label": "Пин энкодера A",
-      "description": "Значение GPIO (1–39) для порта A энкодера"
+      "label": "Контакт GPIO для порта A поворотного энкодера",
+      "description": "Значение GPIO (1-39) для порта A кодировщика "
     },
     "inputbrokerPinB": {
-      "label": "Пин энкодера B",
-      "description": "Значение GPIO (1–39) для порта B энкодера"
+      "label": "Контакт GPIO для порта B поворотного энкодера",
+      "description": "Значение GPIO (1-39) для порта B кодировщика "
     },
     "inputbrokerPinPress": {
-      "label": "Пин нажатия энкодера",
-      "description": "Значение GPIO (1–39) для нажатия энкодера"
+      "label": "Контакт GPIO для порта Press поворотного энкодера",
+      "description": "Значение GPIO (1-39) для кнопки кодировщика "
     },
     "inputbrokerEventCw": {
-      "label": "Событие по часовой",
-      "description": "Выберите событие ввода."
+      "label": "Создать событие ввода для CW",
+      "description": "Выберите действие, которое произойдёт при вращении кодировщика по часовой стрелки"
     },
     "inputbrokerEventCcw": {
-      "label": "Событие против часовой",
-      "description": "Выберите событие ввода."
+      "label": "Создать событие ввода для CCW",
+      "description": "Выберите действие, которое произойдёт при вращении кодировщика против часовой стрелки"
     },
     "inputbrokerEventPress": {
-      "label": "Событие нажатия",
-      "description": "Выберите событие ввода"
+      "label": "Создать событие ввода при нажатии",
+      "description": "Выберите действие, которое произойдет при нажатии на кнопку кодировщика"
     },
     "updown1Enabled": {
-      "label": "Вверх/вниз включён",
-      "description": "Включить энкодер вверх/вниз"
+      "label": "Вверх/Вниз/Выбирать включён",
+      "description": "Использование вращения кодировщика для навигации по меню и спискам устройства"
     },
     "allowInputSource": {
-      "label": "Разрешённый источник ввода",
-      "description": "Выберите из: '_any', 'rotEnc1', 'upDownEnc1', 'cardkb'"
+      "label": "Разрешить источник ввода",
+      "description": "Выберите из: '_any', 'rotEnc1', 'upDownEnc1', 'scanAndSelect', 'cardkb', 'serialkb'"
     },
     "sendBell": {
-      "label": "Отправлять звонок",
-      "description": "Отправляет символ звонка с каждым сообщением"
+      "label": "Отправлять 🔔",
+      "description": "Отправлять ASKII-символ колокольчика (\\a) с каждым сообщением. Другие модули могут реагировать на входящие сообщения с символом 🔔."
+    },
+    "cannedMessageConfig": {
+      "label": "Конфигурация шаблонных сообщений",
+      "description": "Canned Message configuration"
+    },
+    "enabled": {
+      "label": "Шаблонные сообщения включены",
+      "description": "Включить шаблонные сообщения"
+    },
+    "messages": {
+      "label": "Сообщения",
+      "description": "The messages to choose from on the device, separated by |. Up to 200 bytes",
+      "loading": "Reading the messages from the device…",
+      "unavailable": "Couldn't read the messages from the device"
     }
   },
   "detectionSensor": {
-    "title": "Настройки датчика обнаружения",
-    "description": "Настройки модуля датчика обнаружения",
+    "title": "Настройка датчиков состояния",
+    "description": "Конфигурация датчиков состояния. Убедитесь, что на вашем устройстве подключены датчики, выдающие в качестве логических значений только HIGH или LOW.",
     "enabled": {
-      "label": "Включено",
+      "label": "Датчик определения включен",
       "description": "Включить или отключить модуль датчика обнаружения"
     },
     "minimumBroadcastSecs": {
-      "label": "Мин. интервал рассылки",
-      "description": "Минимальный интервал в секундах между отправкой сообщений по mesh-сети при изменении состояния"
+      "label": "Минимальное время между передачами обнаружения",
+      "description": "Защита от спама. После срабатывания модуль игнорирует новые события на указанное число секунд"
     },
     "stateBroadcastSecs": {
-      "label": "Интервал рассылки состояния",
-      "description": "Интервал в секундах между отправкой сообщений с текущим состоянием, независимо от изменений"
+      "label": "Интервал передачи состояния",
+      "description": "Отправляет сообщение о текущем состоянии датчика через заданный интервал"
     },
     "sendBell": {
-      "label": "Отправлять звонок",
-      "description": "Отправлять ASCII-звонок с тревожным сообщением"
+      "label": "Отправлять 🔔",
+      "description": "Отправлять ASKII-символ колокольчика (\\a) с каждым сообщением. Другие модули могут реагировать на входящие сообщения с символом 🔔."
     },
     "name": {
       "label": "Понятное имя",
-      "description": "Используется для форматирования сообщения, отправляемого по mesh-сети. Максимум 20 символов"
+      "description": "Имя, которое будет в сообщении (макс. 20 символов)"
     },
     "monitorPin": {
-      "label": "Пин мониторинга",
-      "description": "GPIO-пин для мониторинга изменений состояния"
+      "label": "GPIO контакт для мониторинга",
+      "description": "GPIO-пин, к которому подключён датчик"
     },
     "detectionTriggerType": {
-      "label": "Тип триггера",
-      "description": "Тип события-триггера"
+      "label": "Trigger Type",
+      "description": "Тип события на пине датчика, который будет расценен нодой как его срабатывание"
     },
     "usePullup": {
-      "label": "Использовать подтяжку",
-      "description": "Использовать режим INPUT_PULLUP для GPIO-пина"
+      "label": "Использовать режим INPUT_PULLUP",
+      "description": "Включить встроенную в ноду подтяжку  пина к HIGH (3.3В) для корректного считывания состояния датчика"
+    },
+    "detectionSensorConfig": {
+      "label": "Настройка датчика обнаружения",
+      "description": "Detection Sensor configuration"
     }
   },
   "externalNotification": {
-    "title": "Настройки внешних уведомлений",
-    "description": "Настройка модуля внешних уведомлений",
+    "title": "Настройка внешних уведомлений",
+    "description": "Конфигурация модуля внешних уведомлений. Убедитесь, что модули внешней индикации установлены на вашем устройстве.",
     "enabled": {
-      "label": "Модуль включён",
+      "label": "Внешние уведомления включены",
       "description": "Включить внешние уведомления"
     },
     "outputMs": {
-      "label": "Длительность (мс)",
-      "description": "Длительность (мс)"
+      "label": "GPIO Output Duration",
+      "description": "Длительность активного уведомляющего сигнала"
     },
     "output": {
-      "label": "Выход",
-      "description": "Выход"
+      "label": "Выход LED (GPIO)",
+      "description": "GPIO на который выводится любое уведомляющее устройство (напр. светодиод)"
     },
     "outputVibra": {
-      "label": "Выход вибро",
-      "description": "Выход вибро"
+      "label": "Вибросигнал (GPIO)",
+      "description": "GPIO вибромотора"
     },
     "outputBuzzer": {
-      "label": "Выход зуммера",
-      "description": "Выход зуммера"
+      "label": "Выход Буззера (GPIO)",
+      "description": "GPIO зуммера"
     },
     "active": {
-      "label": "Активен",
-      "description": "Активен"
+      "label": "Активный выход ",
+      "description": "При значении «включено» активным уровнем является HIGH (3.3 В), при «выключено» — LOW (0 В)."
     },
     "alertMessage": {
-      "label": "Сообщение тревоги",
-      "description": "Сообщение тревоги"
+      "label": "LED-индикатор уведомлений",
+      "description": "Включить уведомление о входящем сообщении"
     },
     "alertMessageVibra": {
-      "label": "Вибро при сообщении",
-      "description": "Вибро при сообщении"
+      "label": "Вибрация при уведомлении",
+      "description": "Активировать вибромотор при уведомлении"
     },
     "alertMessageBuzzer": {
-      "label": "Зуммер при сообщении",
-      "description": "Зуммер при сообщении"
+      "label": "Звуковой уведомитель сообщений",
+      "description": "Активировать зуммер при уведомлении"
     },
     "alertBell": {
-      "label": "Звонок тревоги",
-      "description": "Запускать тревогу при получении входящего звонка?"
+      "label": "Светодиодный индикатор",
+      "description": "Уведомлять, когда во входящем сообщении есть ASCII-символ колокольчика (\\a)"
     },
     "alertBellVibra": {
-      "label": "Вибро при звонке",
-      "description": "Вибро при звонке"
+      "label": "Вибросигнал",
+      "description": "Активировать вибромотор при получении сообщения с ASCII- символом колокольчика (\\a)"
     },
     "alertBellBuzzer": {
-      "label": "Зуммер при звонке",
-      "description": "Зуммер при звонке"
+      "label": "Бузер оповещений",
+      "description": "Активировать зуммер при получении сообщения с ASCII- символом колокольчика (\\a)"
     },
     "usePwm": {
-      "label": "Использовать PWM",
-      "description": "Использовать PWM"
+      "label": "Использовать PWM-звукоизлучатель",
+      "description": "Использовать широтно-импульсную модуляцию для воспроизведения звука на пассивном зуммере"
     },
     "nagTimeout": {
-      "label": "Тайм-аут напоминания",
-      "description": "Тайм-аут напоминания"
+      "label": "Интервал повтора",
+      "description": "Периодично повторять уведомления, до тех пор, пока пользователь не отреагирует (0 для отключения)"
     },
     "useI2sAsBuzzer": {
-      "label": "Использовать пин I²S как зуммер",
-      "description": "Назначить пин I²S как выход зуммера"
+      "label": "Use I²S As Buzzer",
+      "description": "Использовать пин I²S в качестве выхода для цифрового зуммера"
+    },
+    "externalNotificationConfig": {
+      "label": "Настройка внешнего уведомления",
+      "description": "External notification configuration"
+    },
+    "notificationsOnMessage": {
+      "label": "Уведомления о получении сообщения",
+      "description": "Alerts on incoming text messages"
+    },
+    "notificationsOnAlert": {
+      "label": "Уведомления при получении оповещения/звонка",
+      "description": "Alerts on incoming bell/alert packets"
+    },
+    "advanced": {
+      "label": "Расширенные",
+      "description": "Pin assignments and timing"
+    },
+    "ringtone": {
+      "label": "Рингтон",
+      "description": "Tune played on the buzzer, in RTTTL format. Up to 230 bytes",
+      "loading": "Reading the ringtone from the device…",
+      "unavailable": "Couldn't read the ringtone from the device"
     }
   },
   "mqtt": {
     "title": "Настройки MQTT",
-    "description": "Настройки модуля MQTT",
+    "description": "Конфигурация взаимодействия ноды с брокером MQTT",
     "enabled": {
-      "label": "Включено",
+      "label": "MQTT включен",
       "description": "Включить или отключить MQTT"
     },
     "address": {
-      "label": "Адрес сервера MQTT",
-      "description": "Адрес сервера MQTT для стандартных/пользовательских серверов"
+      "label": "Адрес",
+      "description": "Адрес сервера MQTT по умолчанию/пользовательский"
     },
     "username": {
-      "label": "Имя пользователя MQTT",
-      "description": "Имя пользователя MQTT для стандартных/пользовательских серверов"
+      "label": "Имя пользователя",
+      "description": "Имя пользователя MQTT для серверов по умолчанию/пользовательских"
     },
     "password": {
-      "label": "Пароль MQTT",
-      "description": "Пароль MQTT для стандартных/пользовательских серверов"
+      "label": "Пароль",
+      "description": "Пароль MQTT для серверов по умолчанию/пользовательских"
     },
     "encryptionEnabled": {
-      "label": "Шифрование включено",
-      "description": "Включить или отключить шифрование MQTT. Примечание: если опция не включена, все сообщения отправляются брокеру MQTT без шифрования, даже если на каналах аплинка заданы ключи шифрования. Это включает данные позиции."
+      "label": "Включить шифрование",
+      "description": "Если опция выключена, все данные (включая координаты) отправляются на брокер открыто, независимо от настроек шифрования в Mesh-сети."
     },
     "jsonEnabled": {
-      "label": "JSON включён",
-      "description": "Отправлять/получать JSON-пакеты по MQTT"
+      "label": "Вывод JSON включен",
+      "description": "Включить отправку/приём пакетов в формате JSON через MQTT"
     },
     "tlsEnabled": {
-      "label": "TLS включён",
-      "description": "Включить или отключить TLS"
+      "label": "Включить TLS",
+      "description": "Если включено, устройство попытается установить безопасное соединение с использованием TLS."
     },
     "root": {
-      "label": "Корневой топик",
-      "description": "Корневой топик MQTT для стандартных/пользовательских серверов"
+      "label": "Корневая тема",
+      "description": "Базовый топик для MQTT-сообщений. Полезно для разделения нескольких сетей Meshtastic на одном сервере."
     },
     "proxyToClientEnabled": {
-      "label": "Прокси MQTT-клиента",
-      "description": "Использует сетевое подключение для проксирования MQTT-сообщений клиенту."
+      "label": "Прокси клиенту включен",
+      "description": "Подключается к MQTT-серверу через устройство клиента. Иначе, через WiFi/Ethernet."
     },
     "mapReportingEnabled": {
-      "label": "Отправка отчётов карты включена",
-      "description": "Ваша нода будет периодически отправлять незашифрованный пакет отчёта карты на настроенный MQTT-сервер; он включает ID, короткое и полное имя, приблизительное местоположение, модель оборудования, роль, версию прошивки, регион LoRa, пресет модема и имя первичного канала."
+      "label": "Публикация на карте",
+      "description": "Если включено, нода будет периодически отправлять незашифрованный отчёт на MQTT-сервер для отображения на онлайн-картах. Отчёт включает имя, ID, позицию, данные об оборудовании и т.д.\n"
     },
     "mapReportSettings": {
       "publishIntervalSecs": {
-        "label": "Интервал публикации отчёта (с)",
-        "description": "Интервал в секундах для публикации отчётов карты"
+        "label": "Интервал отправки отчёта",
+        "description": "Как часто отправлять отчёт на сервер. По умолчанию - 3600 сек (1 час), это также минимальное значение."
       },
       "positionPrecision": {
         "label": "Приблизительное местоположение",
-        "description": "Передаваемая позиция будет точной в пределах этого расстояния",
+        "description": "Точность передаваемого в отчёте местоположения будет в радиусе этого расстояния",
         "options": {
-          "metric_km23": "В пределах 23 км",
-          "metric_km12": "В пределах 12 км",
-          "metric_km5_8": "В пределах 5,8 км",
-          "metric_km2_9": "В пределах 2,9 км",
-          "metric_km1_5": "В пределах 1,5 км",
-          "metric_m700": "В пределах 700 м",
-          "metric_m350": "В пределах 350 м",
-          "metric_m200": "В пределах 200 м",
-          "metric_m90": "В пределах 90 м",
-          "metric_m50": "В пределах 50 м",
-          "imperial_mi15": "В пределах 15 миль",
-          "imperial_mi7_3": "В пределах 7,3 мили",
-          "imperial_mi3_6": "В пределах 3,6 мили",
-          "imperial_mi1_8": "В пределах 1,8 мили",
-          "imperial_mi0_9": "В пределах 0,9 мили",
-          "imperial_mi0_5": "В пределах 0,5 мили",
-          "imperial_mi0_2": "В пределах 0,2 мили",
-          "imperial_ft600": "В пределах 600 футов",
-          "imperial_ft300": "В пределах 300 футов",
-          "imperial_ft150": "В пределах 150 футов"
+          "metric_km23": "В пределах 23 километров",
+          "metric_km12": "В пределах 12 километров",
+          "metric_km5_8": "В пределах 5.8 километров",
+          "metric_km2_9": "В пределах 2.9 километров",
+          "metric_km1_5": "В пределах 1.5 километра",
+          "metric_m700": "В пределах 200 метров",
+          "metric_m350": "В пределах 350 метров",
+          "metric_m200": "В пределах 200 метров",
+          "metric_m90": "В пределах 90 метров",
+          "metric_m50": "В пределах 50 метров ",
+          "imperial_mi15": "Около 15 миль",
+          "imperial_mi7_3": "Около 7.3 миль",
+          "imperial_mi3_6": "Около 3.6 миль",
+          "imperial_mi1_8": "Около 1.8 миль",
+          "imperial_mi0_9": "Около 0.9 миль",
+          "imperial_mi0_5": "Около 0.5 миль",
+          "imperial_mi0_2": "Около 0.2 миль",
+          "imperial_ft600": "Около 600 футов",
+          "imperial_ft300": "Около 300 футов",
+          "imperial_ft150": "Около 150 футов"
         }
+      },
+      "shouldReportLocation": {
+        "label": "Я согласен.",
+        "description": "Я прочитал и понимаю вышесказанное. Я добровольно соглашаюсь на незашифрованную передачу данных моей ноды через MQTT.",
+        "consentHeader": "Согласие на передачу незашифрованных данных ноды через MQTT",
+        "consentText": "By enabling this feature, you acknowledge and expressly consent to the transmission of your device's real-time geographic location over the MQTT protocol without encryption. This location data may be used for purposes such as live map reporting, device tracking, and related telemetry functions."
       }
+    },
+    "mqttConfigCard": {
+      "label": "Настройка MQTT",
+      "description": "MQTT broker connection"
+    },
+    "mapReportingCard": {
+      "label": "Публикация на карте",
+      "description": "Periodic unencrypted map report"
     }
   },
   "neighborInfo": {
-    "title": "Настройки информации о соседях",
-    "description": "Настройки модуля информации о соседях",
+    "title": "Соседи",
+    "description": "Конфигурация службы информирования о ближайших нодах (соседях)",
     "enabled": {
-      "label": "Включено",
-      "description": "Включить или отключить модуль информации о соседях"
+      "label": "Информация о соседях включена",
+      "description": "Активирует службу информирования о соседях"
     },
     "updateInterval": {
       "label": "Интервал обновления",
-      "description": "Интервал в секундах между попытками отправки информации о соседях по mesh-сети"
+      "description": "Как часто ноде отправлять информацию о соседях в Mesh-сеть (не меньше 14400с./4ч.)"
+    },
+    "neighborInfoConfig": {
+      "label": "Настройки соседей",
+      "description": "Neighbor Info configuration"
+    },
+    "transmitOverLora": {
+      "label": "Передать через LoRa",
+      "description": "Whether NeighborInfo should be transmitted over LoRa. Not available on a channel with default key and name."
     }
   },
   "paxcounter": {
-    "title": "Настройки Paxcounter",
-    "description": "Настройки модуля Paxcounter",
+    "title": "Счётчик устройств",
+    "description": "Конфигурация службы подсчета устройств, появившихся в зоне действия ноды",
     "enabled": {
-      "label": "Модуль включён",
-      "description": "Включить Paxcounter"
+      "label": "Paxcounter включен",
+      "description": "Включить службу подсчета "
     },
     "paxcounterUpdateInterval": {
-      "label": "Интервал обновления (сек.)",
-      "description": "Сколько ждать между отправкой пакетов Paxcounter"
+      "label": "Интервал опроса GPS",
+      "description": "Время ожидания между посылаемыми пакетами"
     },
     "wifiThreshold": {
-      "label": "Порог WiFi RSSI",
-      "description": "При каком уровне WiFi RSSI увеличивать счётчик. По умолчанию -80."
+      "label": "Порог WiFi RSSI (по умолчанию -80)",
+      "description": "На каком уровне WiFi RSSI должен увеличиваться счетчик. По умолчанию -80 дБм."
     },
     "bleThreshold": {
-      "label": "Порог BLE RSSI",
-      "description": "При каком уровне BLE RSSI увеличивать счётчик. По умолчанию -80."
+      "label": "BLE RSSI порог (по умолчанию -80)",
+      "description": "На каком уровне BLE RSSI должен увеличиваться счетчик. По умолчанию -80 дБм."
+    },
+    "paxcounterConfig": {
+      "label": "Настройки Paxcounter",
+      "description": "Paxcounter configuration"
     }
   },
   "rangeTest": {
-    "title": "Настройки теста дальности",
-    "description": "Настройки модуля теста дальности",
+    "title": "Тест дальности",
+    "description": "Конфигурация службы тестирования дальности Meshtastic",
     "enabled": {
-      "label": "Модуль включён",
-      "description": "Включить тест дальности"
+      "label": "Проверка дальности включена",
+      "description": "Включить службу тестирования дальности"
     },
     "sender": {
-      "label": "Интервал сообщений",
-      "description": "Сколько ждать между отправкой тестовых пакетов"
+      "label": "Sender Interval",
+      "description": "Время ожидания между отправкой тестовых пакетов"
     },
     "save": {
-      "label": "Сохранять CSV в хранилище",
-      "description": "Только ESP32"
-    }
+      "label": "Сохранить .CSV в хранилище (только ESP32)",
+      "description": "Поддерживается только на устройствах с ESP32"
+    },
+    "rangeTestConfig": {
+      "label": "Настройка проверки дальности",
+      "description": "Range Test configuration"
+    },
+    "publicChannel": "Range test can't run while the primary channel uses the default key or no key, so it is turned off when you save."
   },
   "serial": {
-    "title": "Настройки COM-порта",
-    "description": "Настройки модуля COM-порта",
+    "title": "COM-порт",
+    "description": "Конфигурация службы последовательного порта",
     "enabled": {
-      "label": "Модуль включён",
-      "description": "Включить вывод в COM-порт"
+      "label": "COM-порт включен",
+      "description": "Включить серийный выход"
     },
     "echo": {
       "label": "Эхо",
-      "description": "Все отправляемые вами пакеты будут возвращаться на устройство"
+      "description": "Если включено, все отправленные вами пакеты будут возвращены (эхом) обратно на ваше устройство"
     },
     "rxd": {
-      "label": "Пин приёма",
-      "description": "Установите GPIO-пин для RXD."
+      "label": "RX",
+      "description": "Установите номер GPIO-пина, соответствующий настроенному вами выводу RXD"
     },
     "txd": {
-      "label": "Пин передачи",
-      "description": "Установите GPIO-пин для TXD."
+      "label": "TX",
+      "description": "Установите номер GPIO-пина, соответствующий настроенному вами выводу TXD"
     },
     "baud": {
-      "label": "Скорость (бод)",
-      "description": "Скорость передачи по COM-порту"
+      "label": "Скорость COM-порта",
+      "description": "Скорость обмена данными через последовательный порт"
     },
     "timeout": {
-      "label": "Тайм-аут",
-      "description": "Секунды ожидания, прежде чем считать пакет «завершённым»"
+      "label": "Время ожидания истекло",
+      "description": "Количество секунд ожидания, после которого пакет считается «законченным»"
     },
     "mode": {
-      "label": "Режим",
-      "description": "Выберите режим"
+      "label": "Режим обмена",
+      "description": "Выберите режим обмена данными через последовательный порт"
     },
     "overrideConsoleSerialPort": {
-      "label": "Переопределить консольный COM-порт",
-      "description": "Если к консоли подключён COM-порт, этот параметр его переопределит."
+      "label": "Переопределить COM-порт консоли",
+      "description": "Вывод COM на USB-порт, может вызывать ошибки. Игнорируется, если указаны пины RXD/TXD выше"
+    },
+    "serialConfig": {
+      "label": "Настройка COM-порта",
+      "description": "Serial module configuration"
     }
   },
   "storeForward": {
-    "title": "Настройки Store & Forward",
-    "description": "Настройки модуля Store & Forward",
+    "title": "Настройки хранения и пересылки",
+    "description": "Конфигурация службы хранения и пересылки пакетов (только для нод с ESP32)",
     "enabled": {
-      "label": "Модуль включён",
-      "description": "Включить Store & Forward"
+      "label": "Store &amp; Forward включена",
+      "description": "Включить службу хранения и пересылки пакетов"
     },
     "heartbeat": {
-      "label": "Heartbeat включён",
-      "description": "Включить heartbeat Store & Forward"
+      "label": "Heartbeat",
+      "description": "Слать в Mesh-сеть сообщения о доступности ноды хранения и пересылки"
     },
     "records": {
       "label": "Количество записей",
-      "description": "Количество записей для хранения"
+      "description": "Количество записей "
     },
     "historyReturnMax": {
-      "label": "Максимум возврата истории",
-      "description": "Максимальное число записей для возврата"
+      "label": "Макс возврат истории",
+      "description": "Макс. кол-во сообщений, которые сохранит нода. Значение 0 будет использовать 2/3 PSRAM (~11.000 записей)."
     },
     "historyReturnWindow": {
       "label": "Окно возврата истории",
-      "description": "Возвращать записи из этого временного окна (минуты)"
+      "description": "Период, в который другая нода сможет запросить историю сообщений после их получения (в минутах)"
+    },
+    "storeForwardConfig": {
+      "label": "Настройки Store & Forward",
+      "description": "Store & Forward configuration"
+    },
+    "isServer": {
+      "label": "Сервер",
+      "description": "Run as a Store & Forward server"
     }
   },
   "telemetry": {
     "title": "Настройки телеметрии",
-    "description": "Настройки модуля телеметрии",
+    "description": "Конфигурация службы телеметрии. Убедитесь, что на вашем устройстве установлены соответствующие датчики.",
     "deviceUpdateInterval": {
-      "label": "Метрики устройства",
-      "description": "Интервал обновления метрик устройства (секунды)"
+      "label": "Интервал обновления метрик устройства",
+      "description": "How often to send device metrics over the mesh"
     },
     "environmentUpdateInterval": {
-      "label": "Интервал обновления метрик окружения (секунды)",
-      "description": ""
+      "label": "Интервал обновления метрик среды",
+      "description": "How often to send environment metrics over the mesh"
     },
     "environmentMeasurementEnabled": {
-      "label": "Модуль включён",
-      "description": "Включить телеметрию окружения"
+      "label": "Модуль метрик окружения включен",
+      "description": "Включить мониторинг окружающей среды"
     },
     "environmentScreenEnabled": {
-      "label": "Показывать на экране",
-      "description": "Показывать модуль телеметрии на OLED-экране"
+      "label": "Показатели окружения на экране включены",
+      "description": "Отображать данные телеметрии на OLED-экране\n"
     },
     "environmentDisplayFahrenheit": {
-      "label": "Показывать Фаренгейт",
-      "description": "Показывать температуру в Фаренгейтах"
+      "label": "Отображать в Фаренгейтах\n",
+      "description": "Формат температуры в градусах Фаренгейта"
     },
     "airQualityEnabled": {
-      "label": "Качество воздуха включено",
-      "description": "Включить телеметрию качества воздуха"
+      "label": "Модуль измерения качества воздуха включен",
+      "description": "Включить мониторинг качества воздуха"
     },
     "airQualityInterval": {
-      "label": "Интервал обновления качества воздуха",
-      "description": "Как часто отправлять данные о качестве воздуха по mesh-сети"
+      "label": "Интервал обновления данных качества воздуха",
+      "description": "Как часто отправлять данные о качестве воздуха по Mesh-сети"
     },
     "powerMeasurementEnabled": {
-      "label": "Измерение питания включено",
-      "description": "Включить телеметрию измерения питания"
+      "label": "Телеметрия батареи",
+      "description": "Включить мониторинг питания"
     },
     "powerUpdateInterval": {
-      "label": "Интервал обновления питания",
-      "description": "Как часто отправлять данные о питании по mesh-сети"
+      "label": "Интервал обновления метрик электропитания",
+      "description": "Как часто отправлять данные о питании по Mesh-сети\n"
     },
     "powerScreenEnabled": {
-      "label": "Экран питания включён",
-      "description": "Включить экран телеметрии питания"
+      "label": "Включить метрики питания на экране",
+      "description": "Отображать телеметрию питания на OLED-экране"
+    },
+    "telemetryConfig": {
+      "label": "Настройка телеметрии",
+      "description": "Telemetry configuration"
+    },
+    "deviceTelemetryEnabled": {
+      "label": "Отправлять телеметрию устройства",
+      "description": "Enable/Disable the device telemetry module to send metrics to the mesh."
     }
+  },
+  "remoteHardware": {
+    "title": "Remote Hardware Settings",
+    "description": "Settings for the Remote Hardware module",
+    "enabled": {
+      "label": "Удаленное оборудование включено",
+      "description": "Enable the Remote Hardware module"
+    },
+    "allowUndefinedPinAccess": {
+      "label": "Разрешить неопределённый контакт",
+      "description": "Allow reading/writing GPIO pins not defined in the available pins list"
+    },
+    "availablePins": {
+      "label": "Доступные контакты",
+      "description": "GPIO pins other nodes may read or write through this module, up to four",
+      "gpioPin": "Контакт GPIO",
+      "name": "Понятное имя",
+      "type": "Тип",
+      "types": {
+        "1": "Digital read",
+        "2": "Digital write"
+      },
+      "add": "Добавить",
+      "remove": "Удалить"
+    }
+  },
+  "tak": {
+    "title": "TAK Settings",
+    "description": "Settings for the ATAK (Team Awareness Kit) plugin module",
+    "team": {
+      "label": "Командой",
+      "description": "Team color / designation reported to ATAK"
+    },
+    "role": {
+      "label": "Роль",
+      "description": "Member role reported to ATAK"
+    },
+    "teamColor": {
+      "label": "Team color",
+      "description": "Pick a team by its color"
+    }
+  },
+  "meshBeacon": {
+    "title": "Маяк сети",
+    "description": "Hear and send invitations that let nearby radios join a channel",
+    "regionRequired": "Укажите регион твоего радио перед настройкой маяка.",
+    "requiresPreset": "Трансляция маяка объявляет пресет модема, чтобы другие могли присоединиться. Это радио использует собственные настройки LoRa вместо стандартного пресета, поэтому маяк может пригласить людей на настройки, которые они не смогут услышать. Здесь можно отключить трансляцию, но не включить её, пока радио не начнёт использовать стандартный пресет модема.",
+    "region": {
+      "label": "Регион / Страна",
+      "description": "The beacon always advertises this radio's region and preset"
+    },
+    "listenEnabled": {
+      "label": "Слушать маяки",
+      "description": "Receive beacons from other nodes. Their text goes to your messages, and their channel offers appear on the Channels page"
+    },
+    "broadcastEnabled": {
+      "label": "Трансляция маяка",
+      "description": "Периодически рекламировать эту сеть на близлежащие ноды"
+    },
+    "broadcastMessage": {
+      "label": "Сообщение",
+      "description": "Text sent with each beacon, up to 100 bytes"
+    },
+    "broadcastIntervalSecs": {
+      "label": "Период трансляции",
+      "description": "How often to send a beacon. The minimum is one hour"
+    },
+    "offerChannel": {
+      "groupLabel": "Предложенный канал",
+      "groupDescription": "The channel the beacon invites nearby radios to join",
+      "label": "Предложенный канал",
+      "description": "Channel whose name and key the beacon offers to listeners",
+      "keep": "Current: {{name}}"
+    },
+    "targets": {
+      "label": "Цели передачи",
+      "description": "Where each beacon is sent. Default uses the radio's running preset and channel",
+      "target": "Target {{number}}",
+      "channel": "Канал",
+      "preset": "Передать преднастройку",
+      "default": "По умолчанию",
+      "channelNumber": "Channel {{index}}",
+      "add": "Добавить цель",
+      "remove": "Удалить цель"
+    }
+  },
+  "summary": {
+    "mqtt": "Bridge the mesh to an MQTT server over the internet.",
+    "serial": "Send and receive messages over a serial port.",
+    "externalNotification": "Buzzers, LEDs or vibration for new messages.",
+    "storeForward": "Keep messages for radios that were out of range.",
+    "rangeTest": "Send test messages to measure range.",
+    "telemetry": "Share battery, environment and air quality readings.",
+    "cannedMessage": "Preset messages for radios without a keyboard.",
+    "audio": "Push-to-talk audio on supported hardware.",
+    "remoteHardware": "Control the radio’s pins from another node.",
+    "neighborInfo": "Share which radios you hear directly.",
+    "ambientLighting": "Control an RGB LED on supported hardware.",
+    "detectionSensor": "Send an alert when a sensor pin changes.",
+    "paxcounter": "Count nearby Wi-Fi and Bluetooth devices.",
+    "tak": "Settings for ATAK and other TAK clients.",
+    "meshBeacon": "Hear and send invitations that let nearby radios join a channel."
   }
 }
