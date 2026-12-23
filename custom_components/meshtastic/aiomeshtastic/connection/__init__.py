@@ -303,6 +303,7 @@ class ClientApiConnection:
         reply_id: int | None = None,
         emoji: bool = False,
         want_response: bool = False,
+        hop_limit: int | None = None,
         packet_id: int | None = None,
         out_callback: Callable[[Packet], Awaitable[None]] | None = None,
         ack_callback: Callable[[Packet[mesh_pb2.Routing]], Awaitable[None]] | None = None,
@@ -326,6 +327,8 @@ class ClientApiConnection:
         mesh_packet.to = to_node
         mesh_packet.priority = priority
         mesh_packet.want_ack = ack
+        if hop_limit is not None:
+            mesh_packet.hop_limit = hop_limit
 
         to_radio = mesh_pb2.ToRadio()
         to_radio.packet.CopyFrom(mesh_packet)

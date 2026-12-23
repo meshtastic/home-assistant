@@ -215,6 +215,7 @@ _RESTART_TIMERS = {"reboot_seconds": "reboot", "reboot_ota_seconds": "reboot", "
 
 class MeshInterface:
     PKC_CHANNEL_INDEX = 8
+    MAX_HOP_LIMIT = 7
 
     BROADCAST_NUM: int = 0xFFFFFFFF
     BROADCAST_ADDR = "^all"
@@ -1943,6 +1944,7 @@ class MeshInterface:
             priority=priority or (MeshPacket.Priority.RELIABLE if want_ack else MeshPacket.Priority.DEFAULT),
             want_response=False,
             ack=want_ack,
+            hop_limit=min(self._connected_node_local_config.lora.hop_limit, self.MAX_HOP_LIMIT),
             packet_id=packet_id,
             reply_id=reply_id,
             emoji=is_reaction,
