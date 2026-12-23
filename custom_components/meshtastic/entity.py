@@ -220,13 +220,21 @@ class MeshtasticCoordinatorEntity(CoordinatorEntity[MeshtasticDataUpdateCoordina
     def __init__(self, coordinator: MeshtasticDataUpdateCoordinator) -> None:
         super().__init__(coordinator)
 
+    def _can_update_attrs(self) -> bool:
+        return True
+
     @callback
     def _handle_coordinator_update(self) -> None:
-        self._async_update_attrs()
+        # an entity whose node is missing from the coordinator data (a reboot
+        # rebuilt the node DB without it) stays unavailable until the node
+        # rejoins; reading its attributes would raise KeyError on every update
+        if self._can_update_attrs():
+            self._async_update_attrs()
         super()._handle_coordinator_update()
 
     def update(self) -> None:
-        self._async_update_attrs()
+        if self._can_update_attrs():
+            self._async_update_attrs()
         self.async_write_ha_state()
 
     @abstractmethod
@@ -276,6 +284,9 @@ class MeshtasticNodeEntity(MeshtasticCoordinatorEntity, ABC):
     def node_id(self) -> int:
         return self._node_id
 
+    def _can_update_attrs(self) -> bool:
+        return bool(self.coordinator.data) and self.node_id in self.coordinator.data
+
     @property
     def available(self) -> bool:
-        return super().available and self.node_id in self.coordinator.data
+        return super().available and self._can_update_attrs()

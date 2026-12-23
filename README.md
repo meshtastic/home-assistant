@@ -77,7 +77,7 @@ A gateway is any Meshtastic radio the integration can reach with the phone API, 
 | --- | --- |
 | TCP | Radios with Wi-Fi or Ethernet (ESP32 and similar), and `meshtasticd` |
 | Bluetooth LE | Any radio with Bluetooth, directly or through a [Bluetooth Proxy](https://esphome.io/components/bluetooth_proxy.html) |
-| Serial (USB) | Radios on a USB port of the Home Assistant host, including nRF52 boards that have no TCP |
+| Serial (USB) | Radios on a USB port of the Home Assistant host, including nRF52 boards that have no TCP. A port shared over the network, e.g. by ser2net, works as `socket://host:port` |
 
 On Home Assistant OS, an app running `meshtasticd` can announce its TCP gateway through Supervisor. Install the Meshtastic integration, then open **Settings > Devices & services** and confirm the discovered gateway. The integration waits for confirmation before connecting, since a second client can disconnect the first. Confirming a moved TCP gateway updates its host and port when the node number matches and any known public key is present and unchanged. If its number also changed, a matching key directs you to **Reconfigure** on the existing entry. Existing Bluetooth and serial connections are kept. If the app does not announce itself, use manual TCP setup.
 
@@ -122,6 +122,8 @@ Polling is only a fallback should the push mechanism stop working.
 ### [Notification](https://www.home-assistant.io/integrations/notify/)
 Using notification platform and the generated `notify.mesh_*` entities is the recommended way to send messages to the mesh when you don't need control over all the details 
 (which gateway to use, acknowledgements, etc.)
+
+Messages travel as many hops as the gateway radio's own hop limit allows (in its LoRa settings, 3 by default).
 
 Depending on your needs, all nodes from the gateway's node database as well as the channels can be made available as notification targets.
 
@@ -175,7 +177,7 @@ channel broadcast; the channel index is the gateway's own.
 
 | Event | Fired when | `data` |
 | --- | --- | --- |
-| `meshtastic_api_text_message` | a text message is received | `from`, `from_id` (`!xxxxxxxx`), `from_short_name`, `from_long_name` (both null when the node database does not know the sender), `to`, `gateway`, `message`, `hops_away` (null when unknown), `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi`, `via_mqtt`, `xeddsa_signed`, `reply_id`, `is_reaction` |
+| `meshtastic_api_text_message` | a text message is received | `from`, `from_id` (`!xxxxxxxx`), `from_short_name`, `from_long_name` (both null when the node database does not know the sender), `to`, `gateway`, `message`, `hops_away` (null when unknown), `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi`, `via_mqtt`, `xeddsa_signed`, `reply_id`, `is_reaction`, `store_forward` |
 | `meshtastic_api_text_message_out` | the gateway sends a text message | `from` (the gateway), `from_id`, `from_short_name`, `from_long_name`, `to`, `gateway`, `message`, `reply_id`, `is_reaction` |
 | `meshtastic_api_detection_sensor` | a detection sensor packet is received | `from`, `to`, `gateway`, `message` (the sensor text) |
 | `meshtastic_api_mesh_beacon` | a Mesh Beacon is received | `from`, `to`, `gateway`, `beacon`, `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi` |
@@ -194,7 +196,7 @@ On text messages, `hop_start` minus `hop_limit` is the number of hops the messag
 set `hop_start` (it is 0 otherwise). `rx_snr` and `rx_rssi` are as measured by the gateway, `via_mqtt` is true
 when the message came in over MQTT, and `xeddsa_signed` is true only when firmware verified the sender's
 signature. `reply_id` is the `message_id` the message replies to, or empty, and `is_reaction` is true when
-the message is an emoji reaction to that message. `beacon` holds `message` and, when offered, `offerChannel`, `offerRegion`, `offerPreset` and
+the message is an emoji reaction to that message. `store_forward` is true when the message is a Store & Forward replay of a message the gateway missed; its `message_id` is the original packet id. A replay still fires this flagged event (so Mesh Chat, the logbook and listeners that opt in see it), but it does not fire the device triggers, so an old message cannot run an automation. Deduplication is in memory only: a message already received since the gateway entry started is not fired again when it is replayed, but after a restart or entry reload the same replay can fire again, still flagged. `beacon` holds `message` and, when offered, `offerChannel`, `offerRegion`, `offerPreset` and
 `offerFrequencySlot`.
 
 #### Examples

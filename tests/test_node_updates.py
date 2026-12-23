@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import defaultdict
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -16,6 +17,8 @@ from homeassistant.const import STATE_UNKNOWN
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.meshtastic import api, helpers
+from custom_components.meshtastic.aiomeshtastic.interface import MeshInterface
+from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2, storeforward_pb2
 from custom_components.meshtastic.api import MeshtasticApiClient, MeshtasticApiClientError
 from custom_components.meshtastic.const import (
     CONF_CONNECTION_TCP_HOST,
@@ -43,6 +46,7 @@ def bare_client(hass: HomeAssistant | None = None) -> MeshtasticApiClient:
     client._seen_public_keys = set()
     client._node_discovery_seeded = False
     client._interface.connected_node_info.return_value = None
+    client._store_forward_seen = {}
     return client
 
 
@@ -251,3 +255,53 @@ async def test_connect_seeds_discovery_from_the_node_db(hass: HomeAssistant) -> 
             task.cancel()
 
     assert [e.data["node"] for e in discovered] == [0x33333333]
+
+
+async def test_only_replayed_text_packets_do_not_refresh_sender_last_heard() -> None:
+    """Receipt of replayed text is not contact; every other packet still is."""
+    interface = object.__new__(MeshInterface)
+    old = 1_700_000_000
+    interface._node_database = {PEER_NUM: {"num": PEER_NUM, "lastHeard": old, "user": {"id": f"!{PEER_NUM:08x}"}}}
+    interface._app_listeners = defaultdict(list)
+
+    async def send(portnum: int, payload: bytes, rx_time: int, packet_id: int) -> None:
+        mesh_packet = mesh_pb2.MeshPacket(
+            id=packet_id,
+            to=GATEWAY_NUM,
+            rx_time=rx_time,
+            rx_snr=5.5,
+            decoded=mesh_pb2.Data(portnum=portnum, payload=payload),
+        )
+        setattr(mesh_packet, "from", PEER_NUM)
+        await interface._process_node_info(mesh_pb2.FromRadio(packet=mesh_packet))
+
+    def store_forward(rr: storeforward_pb2.StoreAndForward.RequestResponse.ValueType) -> bytes:
+        return storeforward_pb2.StoreAndForward(rr=rr, text=b"old", original_id=42).SerializeToString()
+
+    # both replayed text types: history, not contact with the original sender
+    for index, rr in enumerate(
+        (
+            storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST,
+            storeforward_pb2.StoreAndForward.ROUTER_TEXT_DIRECT,
+        )
+    ):
+        await send(portnums_pb2.STORE_FORWARD_APP, store_forward(rr), old + 100_000 + index, 9000 + index)
+        assert interface._node_database[PEER_NUM]["lastHeard"] == old
+
+    # every other Store & Forward type is live contact with the router
+    rx_time = old
+    for index, rr in enumerate(
+        (
+            storeforward_pb2.StoreAndForward.ROUTER_HEARTBEAT,
+            storeforward_pb2.StoreAndForward.ROUTER_HISTORY,
+            storeforward_pb2.StoreAndForward.ROUTER_STATS,
+            storeforward_pb2.StoreAndForward.CLIENT_HISTORY,
+        )
+    ):
+        rx_time = old + 200_000 + index
+        await send(portnums_pb2.STORE_FORWARD_APP, store_forward(rr), rx_time, 9100 + index)
+        assert interface._node_database[PEER_NUM]["lastHeard"] == rx_time
+
+    # and a live text packet refreshes it as before
+    await send(portnums_pb2.TEXT_MESSAGE_APP, b"hi", rx_time + 100_000, 9200)
+    assert interface._node_database[PEER_NUM]["lastHeard"] == rx_time + 100_000

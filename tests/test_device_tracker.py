@@ -417,3 +417,52 @@ async def test_coordinator_preserves_local_receipt_across_snapshots(
     assert coordinator_instance.data[PEER_NUM]["lastHeard"] == now
     assert coordinator_instance.data[PEER_NUM]["user"]["longName"] == "Peer2"
     await coordinator_instance.async_shutdown()
+
+
+async def test_a_rejoining_selected_node_keeps_its_receipt_freshness(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    """
+    The generic packet event lands before the position event that recreates a selected node.
+
+    Its rxTime is the receipt evidence; dropping it because the node has no
+    entry yet would recreate the node with a position but no lastHeard, and
+    the tracker would clear that fresh position as stale. A bare packet must
+    still not create a timestamp-only node.
+    """
+    fake_client.nodes[PEER_NUM] = make_node(
+        PEER_NUM,
+        "Peer",
+        position=POSITION,
+        lastHeard=int((dt_util.utcnow() - timedelta(hours=3)).timestamp()),
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    coordinator = entry.runtime_data.coordinator
+    # a reboot rebuilt the node DB without the selected peer
+    coordinator.async_set_updated_data(
+        {node_id: node for node_id, node in coordinator.data.items() if node_id != PEER_NUM}
+    )
+    await hass.async_block_till_done()
+    assert PEER_NUM not in coordinator.data
+
+    heard_at = int(dt_util.utcnow().timestamp())
+    hass.bus.async_fire(
+        EVENT_MESHTASTIC_API_PACKET,
+        {
+            "config_entry_id": entry.entry_id,
+            "node": PEER_NUM,
+            "data": {"from": PEER_NUM, "rxTime": heard_at, "decoded": {"portnum": "POSITION_APP"}},
+        },
+    )
+    await hass.async_block_till_done()
+    assert PEER_NUM not in coordinator.data
+
+    hass.bus.async_fire(
+        EVENT_MESHTASTIC_API_POSITION,
+        {"config_entry_id": entry.entry_id, "node": PEER_NUM, "data": dict(POSITION)},
+    )
+    await hass.async_block_till_done()
+
+    assert coordinator.data[PEER_NUM]["lastHeard"] == heard_at
+    assert _tracker_state(hass, entry, PEER_NUM) not in (STATE_UNAVAILABLE, STATE_UNKNOWN)
