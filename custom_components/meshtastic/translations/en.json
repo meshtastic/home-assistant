@@ -18,6 +18,9 @@
           "tcp_host": "IP Address or Hostname"
         }
       },
+      "hassio_confirm": {
+        "description": "Connect to the Meshtastic gateway provided by {name} at {host}:{port}? This may disconnect another client using the radio."
+      },
       "discovery_zeroconf_confirm": {
         "description": "Connect via TCP/IP",
         "data": {
@@ -46,7 +49,7 @@
           "serial_port": "Serial Port"
         },
         "data_description": {
-          "serial_port": "Path to serial port, e.g. /dev/ttyUSB0"
+          "serial_port": "Path to serial port, e.g. /dev/ttyUSB0, or socket://host:port for one shared over the network, e.g. by ser2net"
         }
       },
       "discovery_usb_confirm": {
@@ -91,7 +94,7 @@
           "serial_port": "Serial Port"
         },
         "data_description": {
-          "serial_port": "Path to serial port, e.g. /dev/ttyUSB0"
+          "serial_port": "Path to serial port, e.g. /dev/ttyUSB0, or socket://host:port for one shared over the network, e.g. by ser2net"
         }
       },
       "node": {
@@ -122,7 +125,11 @@
         "description": "Experimental: You can enable meshtastic tcp proxy if you like to interact with your gateway manually as well. Note that meshtastic devices only allow one single connection, so this integration will pose as a meshtastic device and the tcp client will connect to home assistant rather directly to the device. Connecting directly to the meshtastic device will interrupt the home assistant connection. Using python cli, use 'meshtastic --host homeassistant:port'",
         "data": {
           "enable": "Enable TCP Proxy",
+          "advertise_zeroconf": "Advertise proxy over zeroconf",
           "port": "TCP Port"
+        },
+        "data_description": {
+          "advertise_zeroconf": "Off by default. When on, the proxy is advertised over zeroconf like a radio for service discovery. The proxy has no authentication and listens on every network interface, and the advertisement goes out on every address Home Assistant announces on, so anyone who can reach Home Assistant on those networks can use the proxy and control the gateway. Older versions of this integration do not check the proxy marker and may offer an advertised proxy as a new gateway."
         }
       },
       "chat": {
@@ -154,6 +161,8 @@
     },
     "abort": {
       "already_configured": "Meshtastic device is already configured",
+      "gateway_renumbered": "This gateway is already configured under another node number. Select Reconfigure on the existing gateway to update its connection.",
+      "invalid_discovery_port": "The app reported an invalid TCP port.",
       "different_device": "The device at this address is a different radio than the one this entry was set up for. Add it as a new entry instead.",
       "reconfigure_successful": "The connection was updated."
     }
@@ -192,7 +201,11 @@
             "description": "Experimental: You can enable meshtastic tcp proxy if you like to interact with your gateway manually as well.  IMPORTANT SECURITY CONSIDERATION: Meshtastic protocol is unauthenticated, enabling this option gives everybody control over your gateway that can reach your Home Assistant installation. Note that meshtastic devices only allow one single connection, so this integration will pose as a meshtastic device and the tcp client will connect to home assistant rather directly to the device. Connecting directly to the meshtastic device will interrupt the home assistant connection. Using python cli, use 'meshtastic --host homeassistant:port'",
             "data": {
               "enable": "Enable TCP Proxy",
+              "advertise_zeroconf": "Advertise proxy over zeroconf",
               "port": "TCP Port"
+            },
+            "data_description": {
+              "advertise_zeroconf": "Off by default. When on, the proxy is advertised over zeroconf like a radio for service discovery. The proxy has no authentication and listens on every network interface, and the advertisement goes out on every address Home Assistant announces on, so anyone who can reach Home Assistant on those networks can use the proxy and control the gateway. Older versions of this integration do not check the proxy marker and may offer an advertised proxy as a new gateway."
             }
           },
           "chat": {
@@ -760,6 +773,9 @@
     }
   },
   "exceptions": {
+    "different_gateway": {
+      "message": "The gateway at this address is a different radio than the one this entry was set up for"
+    },
     "no_gateway_for_request": {
       "message": "No gateway could handle the request"
     },

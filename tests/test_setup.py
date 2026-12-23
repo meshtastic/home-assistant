@@ -22,10 +22,10 @@ from custom_components.meshtastic.api import (
     MeshtasticApiClient,
     MeshtasticApiClientError,
 )
-from custom_components.meshtastic.const import DOMAIN
+from custom_components.meshtastic.const import CONF_GATEWAY_PUBLIC_KEY, DOMAIN
 from custom_components.meshtastic.services import SUPPORTED_SERVICES
 
-from .conftest import GATEWAY_NUM, PEER_NUM, FakeClient, make_node
+from .conftest import GATEWAY_KEY, GATEWAY_NUM, PEER_NUM, FakeClient, canonical, make_node
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -332,3 +332,62 @@ async def test_environment_sensor_becomes_unavailable_and_recovers(
 
     assert hass.states.get(entity_id).state == "131"
     assert hass.states.get(entity_id).state != "unavailable"
+
+
+@pytest.mark.parametrize(
+    ("short_name", "long_name", "prefix"),
+    [
+        pytest.param("Gate", "Gateway", "gate_", id="plain"),
+        pytest.param("😀", "😀 Base", "b_", id="emoji"),
+        pytest.param("Дом", "Домашний", "dom_", id="cyrillic"),
+        pytest.param("A b", "Gateway", "a_b_", id="space"),
+        pytest.param("A-b.", "Gateway", "a_b_", id="punctuation"),
+        pytest.param("", "", "", id="empty"),
+    ],
+)
+async def test_gateway_name_gives_valid_entity_ids(  # noqa: PLR0913
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    fake_client: FakeClient,
+    caplog: pytest.LogCaptureFixture,
+    short_name: str,
+    long_name: str,
+    prefix: str,
+) -> None:
+    fake_client.nodes[GATEWAY_NUM]["user"].update(shortName=short_name, longName=long_name)
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    entity_id = er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, f"{entry.entry_id}_sensor_{PEER_NUM}_node_long_name"
+    )
+    assert entity_id == f"sensor.meshtastic_{prefix}{PEER_NUM}_node_long_name"
+    assert "invalid entity ID" not in caplog.text
+
+
+async def test_setup_refuses_gateway_with_different_key_than_saved(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: "b3RoZXI="})
+    assert GATEWAY_KEY != "b3RoZXI="
+
+    assert not await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == "b3RoZXI="
+    fake_client.disconnect.assert_awaited_once()
+
+
+async def test_setup_allows_renumbered_gateway_with_saved_key(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY})
+    renumbered = make_node(canonical(GATEWAY_KEY), "Gateway", GATEWAY_KEY)
+    fake_client.nodes[renumbered["num"]] = renumbered
+    fake_client.gateway_num = renumbered["num"]
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
