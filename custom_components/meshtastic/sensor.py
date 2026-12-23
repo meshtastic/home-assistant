@@ -99,6 +99,9 @@ class MeshtasticSensor(MeshtasticNodeEntity, SensorEntity):
         node_id: int,
     ) -> None:
         super().__init__(coordinator, gateway, node_id, SENSOR_DOMAIN, entity_description)
+        if entity_description.attributes_fn is not None:
+            # known already; without this the attributes wait for the next coordinator update
+            self._attr_extra_state_attributes = entity_description.attributes_fn(self)
 
     @callback
     def _async_update_attrs(self) -> None:
