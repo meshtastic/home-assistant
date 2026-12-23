@@ -1,71 +1,174 @@
 {
   "page": {
-    "sectionLabel": "Каналы",
     "channelName": "Канал: {{channelName}}",
     "broadcastLabel": "Первичный",
-    "channelIndex": "Канал {{index}}",
-    "import": "Импорт",
-    "export": "Экспорт"
+    "channelIndex": "Канал {{index}}"
   },
-  "validation": {
-    "pskInvalid": "Введите корректный PSK длиной {{bits}} бит."
+  "header": {
+    "frequency": "Freq: {{frequency}} MHz",
+    "slot": "Slot: {{slot}}",
+    "slotAuto": "Slot: Auto"
   },
-  "settings": {
-    "label": "Настройки канала",
-    "description": "Шифрование, MQTT и прочие настройки"
-  },
-  "role": {
-    "label": "Роль",
-    "description": "Телеметрия устройства отправляется по ПЕРВИЧНОМУ каналу. Допускается только один ПЕРВИЧНЫЙ канал",
-    "options": {
-      "primary": "ПЕРВИЧНЫЙ",
-      "disabled": "ОТКЛЮЧЕН",
-      "secondary": "ВТОРИЧНЫЙ"
+  "legend": {
+    "primary": "Первичный",
+    "secondary": "Вторичный",
+    "dialog": {
+      "title": "Особенности канала",
+      "description": "What the primary and secondary channels do and what the channel icons mean.",
+      "primaryFeature": "Периодическая трансляция местоположения и телеметрии",
+      "secondaryNoTelemetry": "Нет периодической телеметрической передачи",
+      "secondaryPositionFeature": "Отключение позиции на первичном канале позволяет периодические передачи позиции на первом вторичном канале с включенной позицией, в противном случае требуется ручной запрос позиции.",
+      "manualPositionRequest": "Требуется запрос позиции вручную",
+      "iconMeanings": "Обозначение значков"
     }
   },
-  "psk": {
-    "label": "Pre-Shared Key (PSK)",
-    "description": "Поддерживаемая длина PSK: 256 бит, 128 бит, 8 бит, пустой (0 бит)",
-    "generate": "Сгенерировать"
+  "icons": {
+    "location": {
+      "label": "Поделиться местоположением",
+      "description": "Периодическое вещание позиции"
+    },
+    "uplink": {
+      "label": "MQTT Uplink включён",
+      "description": "Сообщения из сети будут отправляться в публичный интернет через любую ноду настроенного шлюза."
+    },
+    "downlink": {
+      "label": "MQTT Downlink включён",
+      "description": "Сообщения от публичного интернет шлюза пересылаются в локальную сетку. Из-за политики нулевого хоста, трафик сервера MQTT по умолчанию не будет распространяться дальше, чем это устройство."
+    }
   },
-  "name": {
-    "label": "Имя",
-    "description": "Уникальное имя канала (до 12 байт); оставьте пустым для значения по умолчанию"
+  "security": {
+    "label": "Статус безопасности",
+    "secure": {
+      "label": "Безопасный",
+      "description": "Зеленый замок означает, что канал надежно зашифрован либо 128, либо 256 битным ключом AES."
+    },
+    "insecureNoPrecise": {
+      "label": "Небезопасный канал, не точный",
+      "description": "Желтый открытый замок означает, что канал небезопасно зашифрован, не используется для точного определения местоположения и не использует ни один ключ вообще, ни один из известных байтовых ключей."
+    },
+    "insecurePreciseOnly": {
+      "label": "Небезопасный канал, точное местоположение",
+      "description": "Красный открытый замок означает, что канал не зашифрован, используется для точного определения местоположения и не использует ни один ключ вообще, ни один байтный известный ключ."
+    },
+    "insecurePreciseMqtt": {
+      "label": "Warning: Insecure, Precise Location & MQTT Uplink",
+      "description": "Красный открытый замок с предупреждением означает, что канал не зашифрован, используется для получения точных данных о местоположении, которые передаются через Интернет по MQTT, и не использует ни один ключ вообще, ни один байтовый известный ключ."
+    }
   },
-  "uplinkEnabled": {
-    "label": "Аплинк включён",
-    "description": "Отправлять сообщения из локальной mesh-сети в MQTT"
-  },
-  "downlinkEnabled": {
-    "label": "Даунлинк включён",
-    "description": "Отправлять сообщения из MQTT в локальную mesh-сеть"
+  "validation": {
+    "pskInvalid": "Введите правильный {{bits}}-битовый PSK-ключ",
+    "pskAnyLength": "Use no key, the 1 byte default key, or a 128 or 256 bit key."
   },
   "positionPrecision": {
-    "label": "Местоположение",
-    "description": "Точность местоположения для обмена в канале. Можно отключить.",
     "options": {
-      "none": "Не делиться местоположением",
-      "precise": "Точное местоположение",
-      "metric_km23": "В пределах 23 километров",
-      "metric_km12": "В пределах 12 километров",
-      "metric_km5_8": "В пределах 5,8 километра",
-      "metric_km2_9": "В пределах 2,9 километра",
+      "metric_km23": "В пределах 23 километрoв",
+      "metric_km12": "В пределах 12 километрoв",
+      "metric_km5_8": "В пределах 5,8 километров",
+      "metric_km2_9": "В пределах 2,9 километров",
       "metric_km1_5": "В пределах 1,5 километра",
       "metric_m700": "В пределах 700 метров",
       "metric_m350": "В пределах 350 метров",
       "metric_m200": "В пределах 200 метров",
       "metric_m90": "В пределах 90 метров",
       "metric_m50": "В пределах 50 метров",
-      "imperial_mi15": "В пределах 15 миль",
-      "imperial_mi7_3": "В пределах 7,3 мили",
-      "imperial_mi3_6": "В пределах 3,6 мили",
-      "imperial_mi1_8": "В пределах 1,8 мили",
-      "imperial_mi0_9": "В пределах 0,9 мили",
-      "imperial_mi0_5": "В пределах 0,5 мили",
-      "imperial_mi0_2": "В пределах 0,2 мили",
-      "imperial_ft600": "В пределах 600 футов",
-      "imperial_ft300": "В пределах 300 футов",
-      "imperial_ft150": "В пределах 150 футов"
+      "imperial_mi15": "Около 15 миль",
+      "imperial_mi7_3": "Около 7,3 миль",
+      "imperial_mi3_6": "Около 3.6 миль",
+      "imperial_mi1_8": "Около 1.8 миль",
+      "imperial_mi0_9": "Около 0.9 миль",
+      "imperial_mi0_5": "Около 0.5 миль",
+      "imperial_mi0_2": "Около 0.2 миль",
+      "imperial_ft600": "Около 600 футов",
+      "imperial_ft300": "Около 300 футов",
+      "imperial_ft150": "Около 150 футов"
     }
+  },
+  "beaconOffers": {
+    "title": "Mesh Beacon offers",
+    "from": "Invitation from {{sender}}",
+    "defaultChannel": "Default channel",
+    "addHint": "Joining adds this channel. The radio stays on its current settings.",
+    "switchHint": "Joining replaces your primary channel and LoRa settings. The radio retunes and reboots.",
+    "join": "Присоединиться",
+    "switch": "Переключатель",
+    "dismiss": "Отменить"
+  },
+  "slots": {
+    "listLabel": "Channel slots",
+    "empty": "Пусто",
+    "summary": "{{role}} · {{key}}",
+    "role": {
+      "primary": "Первичный",
+      "secondary": "Вторичный",
+      "disabled": "Включено"
+    },
+    "keyKind": {
+      "default": "Default key",
+      "aes128": "AES-128",
+      "aes256": "AES-256",
+      "none": "No encryption",
+      "custom": "Custom key"
+    },
+    "sharesPosition": "Shares position",
+    "unsaved": "Несохраненные изменения"
+  },
+  "editor": {
+    "title": "Slot {{index}} · {{name}}",
+    "disabledHelp": "This slot is off. Make it secondary to add a channel here.",
+    "name": {
+      "label": "Понятное имя",
+      "help": "Up to 11 bytes. Leave blank for the default name."
+    },
+    "role": {
+      "label": "Роль",
+      "help": "Slot 0 is the primary channel. Others are secondary or off."
+    },
+    "encryption": {
+      "label": "Шифрование",
+      "help": "Default key is public: anyone with the app can read it."
+    },
+    "key": {
+      "label": "Key",
+      "help": "Share it only through the channel link or QR code.",
+      "show": "Показать",
+      "hide": "Скрыть",
+      "generate": "Generate new",
+      "edit": "Редактировать",
+      "done": "Готово"
+    },
+    "precision": {
+      "label": "Share position",
+      "help": "How precisely your location is shared on this channel.",
+      "off": "Выкл",
+      "precise": "Precise"
+    },
+    "mute": {
+      "label": "Отключить уведомления",
+      "help": "Silences notifications for this channel on this device and in apps that honour it."
+    },
+    "mqttCard": "MQTT for this channel",
+    "uplink": {
+      "label": "Uplink",
+      "help": "Send this channel’s messages to the MQTT server."
+    },
+    "downlink": {
+      "label": "Downlink",
+      "help": "Bring messages from the MQTT server into this channel."
+    },
+    "discardTitle": "Discard invalid changes?",
+    "discardDescription": "Slot {{index}} has changes that can’t be saved yet. Switching slots throws them away.",
+    "discardConfirm": "Discard and switch"
+  },
+  "share": {
+    "title": "Share this channel",
+    "qrLabel": "QR code for {{name}}",
+    "linkLabel": "Channel link",
+    "replaceHint": "A Replace link: it replaces the channels on the receiver's radio and applies your LoRa settings.",
+    "addHint": "An Add link: it adds this channel and keeps the receiver's channels and LoRa settings.",
+    "download": "Download QR",
+    "more": "More sharing options",
+    "import": "Импорт каналов",
+    "notOnRadio": "Save this channel to the radio to share it.",
+    "waitingForLora": "Waiting for the radio's LoRa settings, which this link shares."
   }
 }

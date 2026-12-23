@@ -6,6 +6,7 @@
 
 import asyncio
 import contextlib
+import copy
 import datetime as dt
 import enum
 import functools
@@ -14,7 +15,7 @@ import random
 import time
 import zoneinfo
 from collections import defaultdict, deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, MutableMapping
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Mapping, MutableMapping
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -55,6 +56,7 @@ from .protobuf import (
     mesh_pb2,
     module_config_pb2,
     portnums_pb2,
+    storeforward_pb2,
     telemetry_pb2,
 )
 from .protobuf.mesh_pb2 import MeshPacket
@@ -137,7 +139,7 @@ def process_while_running(f):  # noqa: ANN001, ANN201
                     "Processing while running failed, restarting soon, function: %s", f.__name__, exc_info=True
                 )
                 try:
-                    await asyncio.sleep(5)
+                    await asyncio.sleep(_PROCESS_RESTART_DELAY_S)
                 except asyncio.CancelledError:
                     self._logger.debug("Processing cancelled, aborting, function: %s", f.__name__)
                     break
@@ -170,6 +172,20 @@ _RESTART_PROBE_TIMEOUT_S = 15.0
 _REBOOT_RESTART_RETRY_S = 2.0
 _REBOOT_RESTART_RETRY_MAX_S = 30.0
 _REBOOT_CONFIG_TIMEOUT_S = 60.0
+# a config exchange, startup or reconnect, gets this long to complete; the callers that
+# wait on readiness (api connect, reboot restart) already give up after the same 60 s
+_CONFIG_EXCHANGE_TIMEOUT_S = 60.0
+# a processing loop that died restarts after this long
+_PROCESS_RESTART_DELAY_S = 5.0
+# a startup exchange that failed (the packet loop died under it, the stream
+# ended, it timed out) is retried after this long, once the loop is listening
+# again; readiness stays unset until an exchange actually completes
+_STARTUP_CONFIG_RETRY_S = 2.0
+# packets already queued in the packet loop's stream listener (its queue holds
+# 16) are drained before a reconnect handover, so live traffic that arrived
+# before the claim is not dropped with the session; the cap keeps a busy
+# stream from starving the reconnect that is waiting for the handover
+_HANDOVER_DRAIN_MAX = 16
 
 
 # admin that restarts the radio after its own delay, and the firmware timer each sets: a negative delay cancels it
@@ -199,6 +215,7 @@ _RESTART_TIMERS = {"reboot_seconds": "reboot", "reboot_ota_seconds": "reboot", "
 
 class MeshInterface:
     PKC_CHANNEL_INDEX = 8
+    MAX_HOP_LIMIT = 7
 
     BROADCAST_NUM: int = 0xFFFFFFFF
     BROADCAST_ADDR = "^all"
@@ -249,8 +266,25 @@ class MeshInterface:
         self._background_tasks: set[asyncio.Task] = set()
 
         self._reconnect_lock = asyncio.Lock()
-        self._reconnect_done = asyncio.Event()
         self._listen_lock = asyncio.Lock()
+        # set once the packet loop's stream listener is registered, so the startup
+        # config exchange cannot send its request before the loop can hear the reply
+        self._packet_loop_listening = asyncio.Event()
+        self._packet_loop_task: asyncio.Task | None = None
+        # Stream ownership: exactly one consumer applies packets at a time. Normally
+        # that is the packet loop; while a reconnect runs, whoever started it (the
+        # loop itself, the heartbeat, the restart probe), ownership passes to the
+        # reconnect's staging callback and the loop drops its stream session and
+        # waits, so an unfinished exchange cannot also be applied live by the loop.
+        self._reconnect_active = asyncio.Event()
+        # pulsed whenever packet-loop listening or reconnect ownership changes, so
+        # the side waiting for the handover wakes without polling
+        self._stream_ownership_changed = asyncio.Event()
+        # startup config exchanges waiting for their completion response, keyed by
+        # want_config_id. The packet loop resolves them after applying every
+        # record before the completion, so it stays the only writer of the node
+        # database while it is listening instead of racing a second consumer.
+        self._pending_config_completions: dict[int, asyncio.Future[bool]] = {}
 
         self._packet_stream_listeners: list[ClientApiConnectionPacketStreamListener] = []
         self._app_listeners: dict[
@@ -458,13 +492,38 @@ class MeshInterface:
         self._is_stopped.clear()
 
         self._processing_tasks.clear()
+        self._set_packet_loop_listening(listening=False)
         self._processing_tasks.add(asyncio.create_task(self._heartbeat_loop(), name="heartbeat"))
-        self._processing_tasks.add(
-            asyncio.create_task(self._process_from_radio_packets_loop(), name="process_from_radio_packets")
+        self._packet_loop_task = asyncio.create_task(
+            self._process_from_radio_packets_loop(), name="process_from_radio_packets"
         )
+        self._processing_tasks.add(self._packet_loop_task)
 
         async def get_config() -> None:
-            await self._start_config()
+            # Retry until an exchange completes or the interface stops. A packet
+            # loop that dies mid-exchange fails the pending completion and then
+            # restarts listening, and a heartbeat that still answers would never
+            # trigger a reconnect to redo the exchange: giving up after one
+            # attempt would leave the node unready with nobody left to ask again.
+            while self.is_running and not self._connected_node_ready.is_set():
+                # the packet loop applies the exchange's records in stream order; the
+                # request must not go out before its listener is registered, or the
+                # loop would miss records the exchange then waits for it to apply
+                await self._packet_loop_listening.wait()
+                # a reconnect that took the stream over owns the exchange; if it
+                # recovers the database, the startup exchange must not clear it again
+                await self._wait_for_reconnect_to_finish()
+                if not self.is_running or self._connected_node_ready.is_set():
+                    # the stream dropped and reconnect recovery completed an exchange
+                    # before this ran; clearing the rebuilt database to redo it would
+                    # publish a partial snapshot over the recovered one
+                    return
+                try:
+                    await self._start_config()
+                except Exception:
+                    self._logger.debug("Startup config exchange failed, retrying", exc_info=True)
+                if self.is_running and not self._connected_node_ready.is_set():
+                    await asyncio.sleep(_STARTUP_CONFIG_RETRY_S)
 
         self._add_background_task(get_config(), name="get-config")
 
@@ -497,6 +556,9 @@ class MeshInterface:
         self._is_running.clear()
         self._connected_node_ready.clear()
         self._is_stopped.set()
+        # a startup exchange still waiting for the packet loop to drain will never
+        # see its completion applied now; release it without signalling readiness
+        self._fail_pending_config_completions()
 
         # the reboot handler calls stop() from a background task; cancelling it here would skip the start() after
         self._background_tasks.discard(asyncio.current_task())
@@ -953,82 +1015,232 @@ class MeshInterface:
 
     @process_while_running
     async def _process_from_radio_packets_loop(self) -> None:
-        async for from_radio in self._listen_while_running():
-            await self._process_connected_node_packets(from_radio)
-            await self._process_node_info(from_radio)
+        stream = self._listen_while_running()
+        try:
+            async for from_radio in stream:
+                await self._process_connected_node_packets(from_radio)
+                await self._process_node_info(from_radio)
+                # stream order means every record before this completion is applied;
+                # a startup exchange waiting on it may signal readiness now, without
+                # also waiting for packet-stream subscribers to catch up
+                self._resolve_pending_config_completion(from_radio)
 
-            for listener in self._packet_stream_listeners:
-                await listener.notify(from_radio)
+                await self._deliver_to_packet_stream_listeners(from_radio)
 
-            await self._process_packet_for_app_listener(from_radio)
+                await self._process_packet_for_app_listener(from_radio)
+        finally:
+            # however the loop ends -- stream error, stop(), or dying while
+            # processing a packet -- a startup exchange waiting for the loop to
+            # reach its completion response will never see it applied now, so
+            # fail it instead of leaving the waiter (and the config lock) stranded
+            with contextlib.suppress(Exception):
+                await stream.aclose()
+            self._fail_pending_config_completions()
 
-    async def _process_packet_for_app_listener(self, from_radio: mesh_pb2.FromRadio) -> None:  # noqa: PLR0912
+    def _parse_mesh_packet(self, from_radio: mesh_pb2.FromRadio) -> Packet[Any] | None:
+        """Return the decoded mesh packet, or None for a packet no app listener can use."""
         packet: Packet[Any] = Packet(from_radio)
         if packet.mesh_packet is None:
-            return
+            return None
 
         if packet.data is None:
             self._logger.debug("Packet could not be decoded: %s", repr(packet.mesh_packet).replace("\n", ""))
-            return
+            return None
 
         if packet.port_num is None:
-            return
+            return None
 
         if packet.app_payload is None:
             self._logger.debug("Packet has no payload: %s", repr(packet.data).replace("\n", ""))
+            return None
+
+        return packet
+
+    async def _apply_mesh_packet_state(self, packet: Packet[Any], *, notify: bool) -> None:
+        """
+        Fold a mesh packet's node state (telemetry, position, announcement) into the database.
+
+        With notify=False the write is silent: a reconnect commit applies the
+        whole staged exchange and then notifies once per changed node, so
+        notifying here too would report the same node twice.
+        """
+        node_id = int(cast("int", packet.from_id))
+        if packet.port_num == portnums_pb2.PortNum.TELEMETRY_APP:
+            updates: dict[str, Any] = json_format.MessageToDict(packet.app_payload)
+        elif packet.port_num == portnums_pb2.PortNum.POSITION_APP:
+            updates = {"position": json_format.MessageToDict(packet.app_payload)}
+        elif packet.port_num == portnums_pb2.PortNum.NODEINFO_APP:
+            updates = json_format.MessageToDict(packet.app_payload)
+        else:
             return
 
+        if node_id in self._node_database:
+            if notify:
+                await self._node_database_update(node_id, **updates)
+            else:
+                self._node_database[node_id].update(**updates)
+        elif packet.port_num == portnums_pb2.PortNum.NODEINFO_APP:
+            # an announcement is the one packet that creates a node on its own
+            self._create_db_node(node_id, updates)
+            if notify:
+                await self._notify_node_update(node_id)
+
+    def _notify_app_listeners(self, packet: Packet[Any]) -> None:
         node_id = int(cast("int", packet.from_id))
         node = self.find_node(node_id) or MeshNode.stub_node(node_id)
-
-        if packet.port_num == portnums_pb2.PortNum.TELEMETRY_APP:
-            telemetry = packet.app_payload
-            telemetry_info = json_format.MessageToDict(telemetry)
-            if node_id in self._node_database:
-                await self._node_database_update(node_id, **telemetry_info)
-        elif packet.port_num == portnums_pb2.PortNum.POSITION_APP:
-            position = packet.app_payload
-            position_info = json_format.MessageToDict(position)
-            if node_id in self._node_database:
-                await self._node_database_update(node_id, position=position_info)
-        elif packet.port_num == portnums_pb2.PortNum.NODEINFO_APP:
-            node_info = packet.app_payload
-            node_info_dict = json_format.MessageToDict(node_info)
-            if node_id in self._node_database:
-                await self._node_database_update(node_id, **node_info_dict)
-            else:
-                self._create_db_node(node_info.num, node_info_dict)
-                await self._notify_node_update(node_id)
-        elif packet.port_num == portnums_pb2.PortNum.TRACEROUTE_APP:
-            pass
-
-        for listener in self._app_listeners[packet.port_num]:
+        for listener in list(self._app_listeners[cast("portnums_pb2.PortNum.ValueType", packet.port_num)]):
             self._add_background_task(listener(node, packet), name=f"app-listener-{packet.port_num}")
 
-    async def _process_node_info(self, packet: mesh_pb2.FromRadio) -> None:
-        p: Packet[Any] = Packet(packet)
+    async def _process_packet_for_app_listener(self, from_radio: mesh_pb2.FromRadio) -> None:
+        packet = self._parse_mesh_packet(from_radio)
+        if packet is None:
+            return
+        await self._apply_mesh_packet_state(packet, notify=True)
+        self._notify_app_listeners(packet)
+
+    def _resolve_pending_config_completion(self, packet: mesh_pb2.FromRadio) -> None:
+        if not packet.HasField("config_complete_id"):
+            return
+        pending = self._pending_config_completions.pop(packet.config_complete_id, None)
+        if pending is not None and not pending.done():
+            pending.set_result(True)
+
+    def _fail_pending_config_completions(self) -> None:
+        # the stream that would have carried the completion response is gone, so
+        # the exchange cannot be shown to have completed: fail it rather than
+        # signalling readiness over whatever part of the rebuild was applied
+        pending, self._pending_config_completions = self._pending_config_completions, {}
+        for future in pending.values():
+            if not future.done():
+                future.set_result(False)
+
+    async def _deliver_to_packet_stream_listeners(self, packet: mesh_pb2.FromRadio) -> None:
+        for listener in list(self._packet_stream_listeners):
+            await listener.notify(packet)
+
+    async def _stage_reconnect_packet(self, packet: mesh_pb2.FromRadio, staged: list[mesh_pb2.FromRadio]) -> None:
+        # During a reconnect the packet loop has handed the stream over (see
+        # _reconnect_active), so this callback is the only consumer of the exchange. State-bearing packets
+        # are staged, not applied: the live cache keeps serving the last
+        # confirmed snapshot until the exchange completes, and a failed attempt
+        # is discarded whole instead of leaving unconfirmed records behind for
+        # a later successful attempt to publish. Live mesh traffic is not
+        # exchange state, though: a text or telemetry packet that arrives in
+        # the window really arrived, so it is delivered to the app and packet
+        # stream listeners at once, as the packet loop would have, while only
+        # its node state waits for the commit. Holding it for the commit would
+        # delay it by the whole exchange and drop it with a failed attempt.
+        # A reboot signal and an MQTT proxy message are not state either, so
+        # they keep acting at once rather than being dropped with a failed attempt.
+        if packet.HasField("rebooted") or packet.HasField("mqttClientProxyMessage"):
+            await self._process_connected_node_packets(packet)
+            await self._deliver_to_packet_stream_listeners(packet)
+            return
+        # other stream listeners share this packet object; stage a copy so the
+        # commit applies what the radio sent, not a later mutation of it
+        staged_packet = mesh_pb2.FromRadio()
+        staged_packet.CopyFrom(packet)
+        staged.append(staged_packet)
+        if packet.HasField("packet"):
+            await self._deliver_to_packet_stream_listeners(packet)
+            parsed = self._parse_mesh_packet(packet)
+            # an announcement is node state: the commit notifies it once, with
+            # the final record, instead of also firing it here half-applied
+            if parsed is not None and parsed.port_num != portnums_pb2.PortNum.NODEINFO_APP:
+                self._notify_app_listeners(parsed)
+        elif packet.HasField("log_record"):
+            await self._deliver_to_packet_stream_listeners(packet)
+
+    async def _commit_staged_reconnect_packets(self, staged: list[mesh_pb2.FromRadio]) -> None:
+        # Apply the completed exchange in arrival order, then notify once per
+        # node that is new or actually changed, with its final record. Known
+        # nodes the dump merely repeats stay silent, so a reconnect re-dump
+        # does not report the whole database as updated or discovered.
+        before: dict[int, dict[str, Any] | None] = {}
+        for packet in staged:
+            touched = self._node_touched_by(packet)
+            if touched is not None and touched not in before:
+                before[touched] = copy.deepcopy(self._node_database.get(touched))
+            await self._process_connected_node_packets(packet)
+            self._apply_node_info_record(packet)
+            # mesh traffic delivered live during the window staged its node
+            # state here; apply it silently, in arrival order, so the notify
+            # below reports each changed node once with its final record
+            if packet.HasField("packet"):
+                parsed = self._parse_mesh_packet(packet)
+                if parsed is not None:
+                    await self._apply_mesh_packet_state(parsed, notify=False)
+            self._apply_node_timestamp(packet)
+
+        for node_id, previous in before.items():
+            if self._node_database.get(node_id) != previous:
+                await self._notify_node_update(node_id)
+
+    @staticmethod
+    def _node_touched_by(packet: mesh_pb2.FromRadio) -> int | None:
         if packet.HasField("node_info"):
-            node_info = packet.node_info
-            node_id = node_info.num
-            try:
-                node_info_dict = json_format.MessageToDict(node_info)
-                db_node = self._get_or_create_node(node_info.num)
-                db_node.update(node_info_dict)
+            return packet.node_info.num
+        # any mesh sender: its telemetry, position or announcement may change
+        # the record even with rx_time 0, and a sender the exchange does not
+        # create or change compares equal to its snapshot and stays silent
+        parsed: Packet[Any] = Packet(packet)
+        return parsed.from_id or None
 
-                node = self.find_node(node_id) or MeshNode.stub_node(node_id)
-                node_info_packet = FullNodeInfoPacket(packet)
-                for listener in self._app_listeners[portnums_pb2.PortNum.NODEINFO_APP]:
-                    self._add_background_task(
-                        listener(node, node_info_packet), name=f"app-listener-{portnums_pb2.PortNum.NODEINFO_APP}"
-                    )
+    async def _process_node_info(self, packet: mesh_pb2.FromRadio) -> None:
+        node_id = self._apply_node_info_record(packet)
+        if node_id is not None:
+            node = self.find_node(node_id) or MeshNode.stub_node(node_id)
+            node_info_packet = FullNodeInfoPacket(packet)
+            for listener in list(self._app_listeners[portnums_pb2.PortNum.NODEINFO_APP]):
+                self._add_background_task(
+                    listener(node, node_info_packet), name=f"app-listener-{portnums_pb2.PortNum.NODEINFO_APP}"
+                )
 
-            except Exception:
-                self._logger.warning("Failed to process node info", exc_info=True)
+        timestamped = self._apply_node_timestamp(packet)
+        if timestamped is not None:
+            await self._notify_node_update(timestamped)
 
+    def _apply_node_info_record(self, packet: mesh_pb2.FromRadio) -> int | None:
+        if not packet.HasField("node_info"):
+            return None
+        try:
+            node_info_dict = json_format.MessageToDict(packet.node_info)
+            db_node = self._get_or_create_node(packet.node_info.num)
+            db_node.update(node_info_dict)
+        except Exception:
+            self._logger.warning("Failed to process node info", exc_info=True)
+            return None
+        return packet.node_info.num
+
+    def _apply_node_timestamp(self, packet: mesh_pb2.FromRadio) -> int | None:
+        parsed: Packet[Any] = Packet(packet)
         # rx_time is 0 on packets the radio could not timestamp; writing it would
         # clobber a good lastHeard with the epoch.
-        if p.from_id and p.rx_time:
-            await self._node_database_update(p.from_id, lastHeard=p.rx_time, snr=p.rx_snr)
+        # Receipt of a replayed text is not contact with the original
+        # sender: its header time describes the replay reaching this
+        # gateway, so it must not refresh the sender's lastHeard (the
+        # tracker judges location freshness from it). Every other packet,
+        # Store & Forward heartbeat/history/stats included, is live
+        # contact and updates as before.
+        if (
+            not parsed.from_id
+            or not parsed.rx_time
+            or parsed.from_id not in self._node_database
+            or self._is_store_forward_text_replay(parsed)
+        ):
+            return None
+        self._node_database[parsed.from_id].update(lastHeard=parsed.rx_time, snr=parsed.rx_snr)
+        return parsed.from_id
+
+    @staticmethod
+    def _is_store_forward_text_replay(p: Packet[Any]) -> bool:
+        if p.port_num != portnums_pb2.PortNum.STORE_FORWARD_APP:
+            return False
+        payload = p.app_payload
+        return isinstance(payload, storeforward_pb2.StoreAndForward) and payload.rr in (
+            storeforward_pb2.StoreAndForward.ROUTER_TEXT_DIRECT,
+            storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST,
+        )
 
     def _get_or_create_node(self, node_num: int) -> MutableMapping[str, Any]:
         if node_num == self.BROADCAST_NUM:
@@ -1084,22 +1296,178 @@ class MeshInterface:
                 with contextlib.suppress(ValueError):
                     self._packet_stream_listeners.remove(listener)
 
-    async def _listen_while_running(self) -> AsyncIterator[mesh_pb2.FromRadio]:
+    def _set_packet_loop_listening(self, *, listening: bool) -> None:
+        if listening:
+            self._packet_loop_listening.set()
+        else:
+            self._packet_loop_listening.clear()
+        self._stream_ownership_changed.set()
+
+    def _set_reconnect_active(self, *, active: bool) -> None:
+        if active:
+            self._reconnect_active.set()
+        else:
+            self._reconnect_active.clear()
+        self._stream_ownership_changed.set()
+
+    async def _note_packet_loop_listening(self) -> None:
+        # listen() awaits this after registering the loop's stream listener
+        self._set_packet_loop_listening(listening=True)
+
+    async def _wait_for_reconnect_to_finish(self) -> None:
+        while self._reconnect_active.is_set():
+            self._stream_ownership_changed.clear()
+            if not self._reconnect_active.is_set():
+                break
+            await self._stream_ownership_changed.wait()
+
+    async def _wait_for_packet_loop_handover(self) -> None:
+        """
+        Wait until the packet loop is no longer consuming the stream.
+
+        The reconnect exchange must not be sent while the loop's listener is
+        still registered: the connection broadcasts every packet to every
+        listener, so the loop would apply the exchange live next to the staging
+        callback, unfinished records and all. The loop drops its session when
+        it sees the reconnect take ownership; this waits for that drop. A loop
+        that is not listening (it started this reconnect itself, it is between
+        sessions, or there is no loop task) has nothing to hand over.
+        """
+        if asyncio.current_task() is self._packet_loop_task:
+            return
+        while self._packet_loop_listening.is_set():
+            if self._packet_loop_task is not None and self._packet_loop_task.done():
+                # the loop is gone; its listening flag is all that is left of it
+                self._set_packet_loop_listening(listening=False)
+                break
+            self._stream_ownership_changed.clear()
+            if not self._packet_loop_listening.is_set():
+                break
+            await self._stream_ownership_changed.wait()
+
+    async def _next_packet_or_handover(
+        self, stream: AsyncGenerator[mesh_pb2.FromRadio, None], *, may_drain: bool = True
+    ) -> tuple[mesh_pb2.FromRadio | None, str | None]:
+        """
+        Return the next stream packet, or why this session is ending instead.
+
+        A reconnect starting outside the packet loop takes ownership of the
+        stream: the session ends as handed over rather than applying the
+        exchange the reconnect is about to stage. A packet already queued in
+        this session when ownership changes is still drained and delivered:
+        the driver waits for this drop before sending its request, so a queued
+        packet arrived before the exchange and cannot be part of it, and
+        dropping it would lose live traffic (an MQTT proxy message among it)
+        that nothing replays. The caller caps how many packets drain after a
+        claim, so a busy stream cannot starve the waiting reconnect.
+        """
+
+        async def next_packet() -> mesh_pb2.FromRadio:
+            return await anext(stream)
+
+        packet_task = asyncio.create_task(next_packet())
+        reconnect_task = asyncio.create_task(self._reconnect_active.wait())
+        try:
+            done, _pending = await asyncio.wait({packet_task, reconnect_task}, return_when=asyncio.FIRST_COMPLETED)
+        except BaseException:
+            packet_task.cancel()
+            reconnect_task.cancel()
+            # a packet task that already failed must not mask the cancellation
+            # stop() is waiting on; its failure ends with the session either way
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await packet_task
+            with contextlib.suppress(asyncio.CancelledError):
+                await reconnect_task
+            raise
+        reconnect_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await reconnect_task
+        if packet_task not in done:
+            if may_drain:
+                # the claim won the race, but a packet queued before it takes a
+                # few scheduler hops to surface through the listener; give it
+                # those hops before deciding the session has nothing to drain
+                try:
+                    for _ in range(10):
+                        if packet_task.done():
+                            break
+                        await asyncio.sleep(0)
+                except BaseException:
+                    packet_task.cancel()
+                    with contextlib.suppress(Exception, asyncio.CancelledError):
+                        await packet_task
+                    raise
+            if not packet_task.done():
+                packet_task.cancel()
+                with contextlib.suppress(Exception, asyncio.CancelledError):
+                    await packet_task
+                return None, "handed_over"
+        try:
+            return packet_task.result(), None
+        except StopAsyncIteration:
+            return None, "ended"
+        except Exception:  # noqa: BLE001
+            return None, "failed"
+
+    async def _listen_while_running(self) -> AsyncGenerator[mesh_pb2.FromRadio, None]:
         # only allow one listener that performs reconnects
         async with self._listen_lock:
             if not self.is_running:
                 raise ClientApiNotConnectedError
 
             while self.is_running:
+                if self._reconnect_active.is_set():
+                    # a reconnect owns the stream and stages its exchange; the
+                    # loop must not register a listener that would also receive
+                    # (and live-apply) that exchange, so wait it out first
+                    await self._wait_for_reconnect_to_finish()
+                    continue
+
+                stream = self._connection.listen(on_start=self._note_packet_loop_listening())
+                outcome: str | None = "ended"
+                drained_after_claim = 0
                 try:
-                    async for packet in self._connection.listen():
+                    while self.is_running:
+                        packet, outcome = await self._next_packet_or_handover(
+                            stream, may_drain=drained_after_claim < _HANDOVER_DRAIN_MAX
+                        )
+                        if packet is None:
+                            break
+                        if self._reconnect_active.is_set():
+                            drained_after_claim += 1
                         yield packet
-                        if not self.is_running:
-                            return
-                except Exception:  # noqa: BLE001
+                finally:
+                    with contextlib.suppress(Exception):
+                        await stream.aclose()
+                    self._set_packet_loop_listening(listening=False)
+
+                # however the session ended, a startup exchange waiting on it
+                # lost the stream its completion would have arrived on
+                self._fail_pending_config_completions()
+                if outcome == "handed_over":
+                    await self._wait_for_reconnect_to_finish()
+                elif outcome == "failed":
                     await self._reconnect_while_running()
 
-    async def _reconnect_while_running(self, *, force: bool = False) -> None:  # noqa: PLR0912, PLR0915
+    async def _reconnect_while_running(self, *, force: bool = False) -> None:
+        # Keep ownership across retry delays. A probe reconnecting during backoff
+        # can report success while the packet loop is still asleep.
+        in_progress = self._reconnect_lock.locked()
+        async with self._reconnect_lock:
+            if in_progress:
+                return
+            # claim the stream before touching the transport, and do not send
+            # the config request until the packet loop has dropped its session:
+            # staging is only sound while this callback is the sole consumer,
+            # whoever started the reconnect
+            self._set_reconnect_active(active=True)
+            try:
+                await self._wait_for_packet_loop_handover()
+                await self._retry_connection(force=force)
+            finally:
+                self._set_reconnect_active(active=False)
+
+    async def _retry_connection(self, *, force: bool) -> None:
         force_reconnect = force
         reconnect_counter_max = 6
         reconnect_counter = -1
@@ -1122,67 +1490,56 @@ class MeshInterface:
                 self._set_connection_state(ConnectionState.FAILED)
             reconnect_delay = float(random.randint(2**reconnect_counter, 2 ** (reconnect_counter + 1)))  # noqa: S311
 
+            # staged per attempt and dropped with it: only a completed exchange
+            # is committed, so a failed attempt cannot leave records behind
+            staged: list[mesh_pb2.FromRadio] = []
             try:
-                if self._reconnect_lock.locked():
-                    # other reconnect in progress, wait and return here (we don't want to queue multiple reconnect at
-                    # the reconnect lock below)
-                    self._logger.debug("Other reconnect in progress")
-                    await self._reconnect_done.wait()
-                    return
+                self._logger.debug("Starting to reconnect")
+                await asyncio.wait_for(self._connection.reconnect(force=force_reconnect), timeout=30)
+                self._logger.debug("Reconnect connection succeeded, requesting config")
 
-                async with self._reconnect_lock:
-                    self._reconnect_done.clear()
-                    self._logger.debug("Starting to reconnect")
-                    try:
-                        await asyncio.wait_for(self._connection.reconnect(force=force_reconnect), timeout=30)
-                    except TimeoutError:
-                        self._logger.debug(
-                            "Reconnect connection did timeout, retrying in %.0f seconds", reconnect_delay
-                        )
-                        await asyncio.sleep(reconnect_delay)
-
-                        continue
-                    else:
-                        self._logger.debug("Reconnect connection succeeded, requesting config")
-
-                    try:
-                        # the packet loop is not listening while we reconnect, so apply the bootstrap here
-                        await asyncio.wait_for(
-                            self._connection.request_config(
-                                minimal=self.no_nodes, on_packet=self._process_connected_node_packets
-                            ),
-                            timeout=60,
-                        )
-                        if not self._connected_node_ready.is_set():
-                            self._logger.debug("Completed first request config as part of reconnect")
-                            self._connected_node_ready.set()
-                    except TimeoutError:
-                        self._logger.debug(
-                            "Reconnect requesting config did timeout, forcing next reconnect in %.0f seconds",
-                            reconnect_delay,
-                        )
-                        force_reconnect = True
-                        await asyncio.sleep(reconnect_delay)
-                        continue
-                    else:
-                        force_reconnect = False
-                        self._logger.debug("Reconnect finished")
-                        self._set_connection_state(ConnectionState.CONNECTED)
-                        self._reconnect_done.set()
-                        return
-
+                # A broken stream can still report connected. If configuration fails,
+                # the next attempt must reopen the transport.
+                force_reconnect = True
+                # The packet loop handed the stream over before this started, so
+                # the exchange is staged here and committed below once it completes.
+                configured = await asyncio.wait_for(
+                    self._connection.request_config(
+                        minimal=self.no_nodes,
+                        on_packet=functools.partial(self._stage_reconnect_packet, staged=staged),
+                    ),
+                    timeout=_CONFIG_EXCHANGE_TIMEOUT_S,
+                )
+                if configured:
+                    await self._commit_staged_reconnect_packets(staged)
             except asyncio.CancelledError:
+                # stop() cancels whoever drives the reconnect; swallowing it
+                # here would send a heartbeat driver back to its sleep/check
+                # loop with is_running cleared, and stop() would wait on it
+                # forever. The claim still clears in the caller's finally.
                 self._logger.debug("Reconnecting cancelled", exc_info=True)
-                break
+                raise
             except Exception:  # noqa: BLE001
                 self._logger.debug("Reconnecting failed, retrying in %.0f seconds", reconnect_delay)
-                await asyncio.sleep(reconnect_delay)
+            else:
+                if configured:
+                    self._connected_node_ready.set()
+                    self._logger.debug("Reconnect finished")
+                    self._set_connection_state(ConnectionState.CONNECTED)
+                    return
+                self._logger.debug("Configuration ended early, retrying in %.0f seconds", reconnect_delay)
+
+            await asyncio.sleep(reconnect_delay)
 
     async def _restart_after_reboot(self) -> None:
         """Bring the interface back after the radio reported a reboot, retrying until it answers or stop() is called."""
         self._set_connection_state(ConnectionState.RECONNECTING)
-        # subscribers of the packet streams outlive the restart, they do not resubscribe
-        await self._stop(close_packet_streams=False)
+        # subscribers of the packet streams outlive the restart, they do not resubscribe; a transport
+        # that vanished with the reboot can refuse the disconnect, which must not end the restart
+        try:
+            await self._stop(close_packet_streams=False)
+        except Exception:
+            self._logger.debug("Stopping the rebooted radio's transport failed", exc_info=True)
         delay = _REBOOT_RESTART_RETRY_S
         while not self._stop_requested:
             try:
@@ -1195,7 +1552,10 @@ class MeshInterface:
                 )
                 self._set_connection_state(ConnectionState.FAILED)
                 # drop a half-started attempt, the next start() opens the transport again
-                await self._stop(close_packet_streams=False)
+                try:
+                    await self._stop(close_packet_streams=False)
+                except Exception:
+                    self._logger.debug("Stopping a half-started restart failed", exc_info=True)
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, _REBOOT_RESTART_RETRY_MAX_S)
             else:
@@ -1204,6 +1564,17 @@ class MeshInterface:
 
     async def _start_config(self) -> None:
         async with self._connected_node_config_lock:
+            if self._connected_node_ready.is_set():
+                # reconnect recovery completed an exchange while this waited for
+                # the lock; checked here, with no await before the clear below,
+                # so the recovered database cannot be cleared out from under it
+                return
+            if self._reconnect_active.is_set():
+                # a reconnect claimed the stream after the caller checked; it owns
+                # the exchange, and clearing the database here would discard the
+                # last confirmed snapshot its staging is preserving. The caller
+                # waits for it to finish and retries only if it did not recover.
+                return
             self._connected_node_ready.clear()
             self._connected_node_info = None
             self._connected_node_metadata = None
@@ -1211,8 +1582,32 @@ class MeshInterface:
             self._connected_node_queue_status = None
             self._node_database = {}
 
-            await self._connection.request_config(minimal=self.no_nodes)
-            self._connected_node_ready.set()
+            # The packet loop is listening (start() waits for that) and applies
+            # the exchange in stream order, so this only sends the request and
+            # waits for the loop to reach the matching completion response.
+            # Opening a second consumer for the exchange would give two writers
+            # to the same database, unordered against each other.
+            want_config_id = self._connection.next_want_config_id(self.no_nodes)
+            completed: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+            self._pending_config_completions[want_config_id] = completed
+            try:
+                await self._connection.send_want_config(want_config_id)
+                # bounded like the reconnect exchange: a loop that died or a
+                # stream that stalls must not hold the config lock forever
+                configured = await asyncio.wait_for(completed, timeout=_CONFIG_EXCHANGE_TIMEOUT_S)
+            except TimeoutError:
+                configured = False
+                self._logger.debug("Config exchange timed out, node not ready")
+            finally:
+                self._pending_config_completions.pop(want_config_id, None)
+
+            if configured:
+                self._connected_node_ready.set()
+            else:
+                # the stream ended before the exchange completed, so the node database just cleared
+                # above is only partly rebuilt; signalling readiness would let the coordinator
+                # replace its snapshot with the partial rebuild and strand the omitted nodes.
+                self._logger.debug("Config exchange did not complete, node not ready")
 
     def _add_background_task(self, coro: Awaitable[None], name: str | None = None) -> asyncio.Task:
         task = asyncio.create_task(cast("Coroutine[Any, Any, None]", coro), name=name)
@@ -1549,6 +1944,7 @@ class MeshInterface:
             priority=priority or (MeshPacket.Priority.RELIABLE if want_ack else MeshPacket.Priority.DEFAULT),
             want_response=False,
             ack=want_ack,
+            hop_limit=min(self._connected_node_local_config.lora.hop_limit, self.MAX_HOP_LIMIT),
             packet_id=packet_id,
             reply_id=reply_id,
             emoji=is_reaction,
@@ -1561,7 +1957,7 @@ class MeshInterface:
     async def _notify_node_update(self, node_id: int) -> None:
         node = self.find_node(node_id) or MeshNode.stub_node(node_id)
         node_info_packet = DatabaseNodeInfoPacket(self._get_or_create_node(node.id))
-        for listener in self._app_listeners[portnums_pb2.PortNum.NODEINFO_APP]:
+        for listener in list(self._app_listeners[portnums_pb2.PortNum.NODEINFO_APP]):
             self._add_background_task(
                 listener(node, node_info_packet), name=f"app-listener-{portnums_pb2.PortNum.NODEINFO_APP}"
             )

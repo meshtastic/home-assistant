@@ -13,13 +13,14 @@ from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import slugify
 
 from .const import DOMAIN, STATE_ATTRIBUTE_CHANNEL_INDEX, STATE_ATTRIBUTE_CHANNEL_NODE
 from .coordinator import MeshtasticDataUpdateCoordinator
 
 if typing.TYPE_CHECKING:
     from homeassistant.helpers.entity import EntityDescription
-    from homeassistant.helpers.typing import UndefinedType
+    from homeassistant.helpers.typing import Undefined
 
 
 class MeshtasticDeviceClass(StrEnum):
@@ -207,12 +208,12 @@ class GatewayDirectMessageEntity(MeshtasticEntity):
         return f"{self._gateway_suggested_id} DM"
 
     @property
-    def name(self) -> str | UndefinedType | None:
+    def name(self) -> str | Undefined | None:
         return super().name
 
     def _name_internal(
         self, device_class_name: str | None, platform_translations: dict[str, str]
-    ) -> str | UndefinedType | None:
+    ) -> str | Undefined | None:
         return super()._name_internal(device_class_name, platform_translations)
 
 
@@ -220,13 +221,21 @@ class MeshtasticCoordinatorEntity(CoordinatorEntity[MeshtasticDataUpdateCoordina
     def __init__(self, coordinator: MeshtasticDataUpdateCoordinator) -> None:
         super().__init__(coordinator)
 
+    def _can_update_attrs(self) -> bool:
+        return True
+
     @callback
     def _handle_coordinator_update(self) -> None:
-        self._async_update_attrs()
+        # an entity whose node is missing from the coordinator data (a reboot
+        # rebuilt the node DB without it) stays unavailable until the node
+        # rejoins; reading its attributes would raise KeyError on every update
+        if self._can_update_attrs():
+            self._async_update_attrs()
         super()._handle_coordinator_update()
 
     def update(self) -> None:
-        self._async_update_attrs()
+        if self._can_update_attrs():
+            self._async_update_attrs()
         self.async_write_ha_state()
 
     @abstractmethod
@@ -234,12 +243,12 @@ class MeshtasticCoordinatorEntity(CoordinatorEntity[MeshtasticDataUpdateCoordina
         pass
 
     @property
-    def name(self) -> str | UndefinedType | None:
+    def name(self) -> str | Undefined | None:
         return super().name
 
     def _name_internal(
         self, device_class_name: str | None, platform_translations: dict[str, str]
-    ) -> str | UndefinedType | None:
+    ) -> str | Undefined | None:
         return super()._name_internal(device_class_name, platform_translations)
 
 
@@ -261,7 +270,8 @@ class MeshtasticNodeEntity(MeshtasticCoordinatorEntity, ABC):
         gateway_short_prefix = _gateway_short_prefix(gateway_short_name, gateway_long_name)
         gateway_prefix = f"{gateway_short_prefix}_"
 
-        self.entity_id = f"{platform}.{DOMAIN}_{gateway_prefix}{self.node_id}_{self.entity_description.key}"
+        object_id = slugify(f"{DOMAIN}_{gateway_prefix}{self.node_id}_{self.entity_description.key}")
+        self.entity_id = f"{platform}.{object_id}"
 
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, str(self.node_id))},
@@ -276,6 +286,9 @@ class MeshtasticNodeEntity(MeshtasticCoordinatorEntity, ABC):
     def node_id(self) -> int:
         return self._node_id
 
+    def _can_update_attrs(self) -> bool:
+        return bool(self.coordinator.data) and self.node_id in self.coordinator.data
+
     @property
     def available(self) -> bool:
-        return super().available and self.node_id in self.coordinator.data
+        return super().available and self._can_update_attrs()

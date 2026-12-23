@@ -1,0 +1,13 @@
+diff --git a/apps/web/src/core/sdkStorage.ts b/apps/web/src/core/sdkStorage.ts
+index d40e824..80e7adf 100644
+--- a/apps/web/src/core/sdkStorage.ts
++++ b/apps/web/src/core/sdkStorage.ts
+@@ -36,7 +36,7 @@ export function getStorageDb(): Promise<OpenedSqlocalDb> {
+         const ready = { ms: Date.now() - t0, storageType: opened.storageType };
+         if (opened.persistent) {
+           log.info("getStorageDb: sqlocal DB ready", ready);
+-          if (!relinquished) void removeLegacyDatabase();
++          // Keep the previous database for Home Assistant rollbacks.
+         } else log.warn("getStorageDb: sqlocal DB is not persisted", ready);
+         return opened;
+       })

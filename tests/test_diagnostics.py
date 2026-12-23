@@ -11,7 +11,14 @@ from typing import TYPE_CHECKING
 
 from homeassistant.components.diagnostics import REDACTED
 
-from custom_components.meshtastic.const import CONF_CONNECTION_TCP_HOST, CONF_OPTION_FILTER_NODES
+from custom_components.meshtastic.const import (
+    CONF_CONNECTION_TCP_HOST,
+    CONF_GATEWAY_PUBLIC_KEY,
+    CONF_OPTION_FILTER_NODES,
+    CONF_OPTION_TCP_PROXY,
+    CONF_OPTION_TCP_PROXY_ENABLE,
+    CONF_OPTION_TCP_PROXY_PORT,
+)
 from custom_components.meshtastic.diagnostics import async_get_config_entry_diagnostics
 
 from .conftest import GATEWAY_KEY, GATEWAY_NUM, HOST, PEER_KEY, PEER_NUM, FakeClient, make_entry
@@ -48,6 +55,7 @@ async def test_diagnostics_redact_secrets_and_keep_the_radio_section(
         assert secret not in rendered
 
     assert diagnostics["config_entry"]["data"][CONF_CONNECTION_TCP_HOST] == REDACTED
+    assert diagnostics["config_entry"]["data"][CONF_GATEWAY_PUBLIC_KEY] == REDACTED
     assert diagnostics["config_entry"]["title"] == REDACTED
     assert all(node["public_key"] == REDACTED for node in diagnostics["config_entry"]["options"]["nodes"])
 
@@ -76,3 +84,14 @@ async def test_diagnostics_without_a_loaded_entry_have_no_radio_section(hass: Ho
     assert "radio" not in diagnostics
     assert diagnostics["config_entry"]["data"][CONF_CONNECTION_TCP_HOST] == REDACTED
     assert HOST not in json.dumps(diagnostics)
+
+
+async def test_diagnostics_report_the_effective_proxy_port_for_a_stored_zero(hass: HomeAssistant) -> None:
+    """A stored 0 listens on 4403; the summary names that port, the raw options keep the 0."""
+    entry = make_entry({CONF_OPTION_TCP_PROXY: {CONF_OPTION_TCP_PROXY_ENABLE: True, CONF_OPTION_TCP_PROXY_PORT: 0}})
+    entry.add_to_hass(hass)
+
+    diagnostics = await async_get_config_entry_diagnostics(hass, entry)
+
+    assert diagnostics["tcp_proxy"]["port"] == 4403
+    assert diagnostics["config_entry"]["options"][CONF_OPTION_TCP_PROXY][CONF_OPTION_TCP_PROXY_PORT] == 0
