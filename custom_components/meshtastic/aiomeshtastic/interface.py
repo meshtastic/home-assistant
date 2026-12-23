@@ -1488,6 +1488,12 @@ class MeshInterface:
                     timeout=_CONFIG_EXCHANGE_TIMEOUT_S,
                 )
                 if configured:
+                    # Without readiness, the database holds only what a startup exchange the stream cut
+                    # short applied live. Nothing confirmed those records, so the commit starts from an
+                    # empty database. Readiness set means the database is a confirmed snapshot, which
+                    # the commit merges into so previously confirmed peers survive a normal reconnect.
+                    if not self._connected_node_ready.is_set():
+                        self._node_database = {}
                     await self._commit_staged_reconnect_packets(staged)
             except asyncio.CancelledError:
                 # stop() cancels whoever drives the reconnect; swallowing it
@@ -1584,11 +1590,6 @@ class MeshInterface:
                 # the stream ended before the exchange completed, so the node database just cleared
                 # above is only partly rebuilt; signalling readiness would let the coordinator
                 # replace its snapshot with the partial rebuild and strand the omitted nodes.
-                # The packet loop already applied the records this exchange streamed before it
-                # failed. Nothing confirmed them, so discard them; a reconnect that completed
-                # meanwhile has set readiness and owns the database, so it is left alone.
-                if not self._connected_node_ready.is_set():
-                    self._node_database = {}
                 self._logger.debug("Config exchange did not complete, node not ready")
 
     def _add_background_task(self, coro: Awaitable[None], name: str | None = None) -> asyncio.Task:
