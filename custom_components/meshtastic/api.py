@@ -12,6 +12,7 @@ import hashlib
 from copy import deepcopy
 from datetime import timedelta
 from enum import StrEnum
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Self, cast
 
 import google
@@ -293,6 +294,21 @@ class MeshtasticApiClient:
 
     def get_node_info(self, node_id: int) -> MeshNode | None:
         return self._interface.find_node(node_id=node_id)
+
+    def get_nodes_view(self) -> Mapping[int, Mapping[str, Any]]:
+        """
+        Read-only view of every node in the gateway's node DB, selected or not, without copying it.
+
+        For a caller that only reads a few fields on every update: unlike ``async_get_all_nodes``
+        there is no deepcopy of the whole DB and no position transform. The outer mapping snapshots
+        which nodes exist and each node is a read-only proxy over the live DB entry, so consume the
+        view immediately and do not mutate nested values. Call this from the event loop: the DB
+        only changes in async interface code there, so a synchronous scan cannot see it change
+        half-way through.
+        """
+        return MappingProxyType(
+            {node_id: MappingProxyType(node_info) for node_id, node_info in self._interface.nodes().items()}
+        )
 
     def _sender_names(self, node_id: int | None) -> tuple[str | None, str | None]:
         """

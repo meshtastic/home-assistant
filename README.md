@@ -113,6 +113,21 @@ USB auto-discovery matches nRF52 based radios. ESP32, RP2040 and CH340 boards sh
 ### Sensor / Binary Sensor
 For nodes selected as part of the configuration, metrics are exposed as corresponding sensors.
 
+The gateway's **Online Nodes** sensor carries the list behind its count as attributes:
+`online_node_names`, and `online_nodes` with each node's id, short and long name and last-heard time.
+Nodes that share a name carry their node id in `online_node_names`, e.g. `Base (!49b5b850)`, so they
+can be told apart. The list uses the firmware's own two-hour online window and covers every node in
+the gateway's node database, selected or not, capped at the 50 most recently heard so a busy public
+mesh does not push hundreds of entries to every frontend; the count itself is the firmware's and is
+not capped, so the list can be shorter than the count. Nodes drop off the list as their two hours run
+out, even if nothing new is heard. A last-heard time more than five minutes in the future is not
+listed yet, and expiry uses that reported time, so a gateway clock running ahead can keep a node
+listed longer than two hours after it was actually heard.
+Anyone who can read this sensor in Home Assistant can see those node ids, names and last-heard times,
+including for nodes you did not select. There is no count-only mode: disabling the sensor removes
+the count as well as the list. The list itself is not recorded: Recorder stores the count only, so
+peer names do not accumulate in history.
+
 The gateway entity carries the radio's config as attributes, and each channel entity its settings. Fields
 the Meshtastic protobufs mark sensitive (passwords, PINs, private and channel keys) are left out, since
 attributes reach the recorder, backups and every API client.
