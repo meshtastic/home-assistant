@@ -28,6 +28,7 @@ from custom_components.meshtastic.const import (
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
     CONF_CONNECTION_TYPE,
+    CONF_GATEWAY_NODE_NUM,
     CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_FILTER_NODES,
     CONF_OPTION_NODE,
@@ -123,6 +124,7 @@ async def test_hassio_updates_existing_tcp_gateway_after_confirmation(
     assert entry.data[CONF_CONNECTION_TCP_HOST] == "local-mesh-gateway"
     assert entry.data[CONF_CONNECTION_TCP_PORT] == 4404
     assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == GATEWAY_NUM
     assert hass.config_entries.async_entries(DOMAIN) == [entry]
     assert (await _discover_app(hass, port=4404))["reason"] == "already_configured"
     validate_input.assert_awaited_once()
@@ -246,9 +248,15 @@ async def test_manual_tcp_flow_creates_entry_with_nodes_and_options(
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["title"] == "Gateway"
-    # the confirmed gateway's key is carried into the entry, so a renumber
-    # before the first setup is proven by the key instead of going stale
-    assert result["data"] == {CONF_CONNECTION_TYPE: "tcp", **connection, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY}
+    # the confirmed gateway's key and number are carried into the entry,
+    # so a renumber before the first setup is proven by the key instead
+    # of going stale
+    assert result["data"] == {
+        CONF_CONNECTION_TYPE: "tcp",
+        **connection,
+        CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY,
+        CONF_GATEWAY_NODE_NUM: GATEWAY_NUM,
+    }
     # chat is off unless asked for; the other chat options keep their defaults
     assert result["options"].pop("chat")["enable"] is False
     assert result["options"] == {
@@ -428,6 +436,7 @@ async def test_reconfigure_keeps_a_gateway_that_was_renumbered_with_the_same_key
     # rediscover: a keyless gateway at the new number is judged against it
     assert entry.unique_id == str(canonical(GATEWAY_KEY))
     assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == canonical(GATEWAY_KEY)
 
 
 async def test_reconfigure_to_another_device_aborts_without_changes(

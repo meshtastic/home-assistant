@@ -33,6 +33,7 @@ from .const import (
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
     CONF_CONNECTION_TYPE,
+    CONF_GATEWAY_NODE_NUM,
     CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_ADD_ANOTHER_NODE,
     CONF_OPTION_CHAT,
@@ -376,10 +377,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         else:
             # Checks that the device is actually unique, otherwise abort
             entry = await self.async_set_unique_id(str(gateway_node["num"]))
-            # carry the confirmed gateway's key into the entry alongside its
-            # number, as reconfigure and the Supervisor move already do: a
-            # renumber between this validation and the first setup is then
-            # proven by the key, instead of leaving the unique id stale
+            # carry the confirmed gateway's key and number into the entry,
+            # as reconfigure and the Supervisor move already do: a renumber
+            # between this validation and the first setup is then proven
+            # by the key, instead of leaving the unique id stale, and the
+            # stored number survives a later renumber onto a number
+            # another entry owns as its unique id
+            self.data[CONF_GATEWAY_NODE_NUM] = gateway_node["num"]
             if key := node_public_key(gateway_node):
                 self.data[CONF_GATEWAY_PUBLIC_KEY] = key
             else:
@@ -389,7 +393,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             elif entry is not None and key and entry.data.get(CONF_GATEWAY_PUBLIC_KEY) in (None, key):
                 # re-adding the same gateway repairs a missing saved key; a
                 # different key at the same number never overwrites the saved one
-                updates = {**user_input, CONF_GATEWAY_PUBLIC_KEY: key}
+                updates = {**user_input, CONF_GATEWAY_PUBLIC_KEY: key, CONF_GATEWAY_NODE_NUM: gateway_node["num"]}
             else:
                 updates = user_input
             self._abort_if_unique_id_configured(updates=updates)
@@ -512,10 +516,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def is_matching(self, other_flow: Self) -> bool:
         """Keep matching the app endpoint after the unique ID becomes the node number."""
-        # a flow that already validated carries the gateway's key in its
-        # data; the endpoint is what makes two discovery flows the same
-        endpoint = {k: v for k, v in self.data.items() if k != CONF_GATEWAY_PUBLIC_KEY}
-        other_endpoint = {k: v for k, v in other_flow.data.items() if k != CONF_GATEWAY_PUBLIC_KEY}
+        # a flow that already validated carries the gateway's key and
+        # number in its data; the endpoint is what makes two discovery
+        # flows the same
+        identity_keys = {CONF_GATEWAY_PUBLIC_KEY, CONF_GATEWAY_NODE_NUM}
+        endpoint = {k: v for k, v in self.data.items() if k not in identity_keys}
+        other_endpoint = {k: v for k, v in other_flow.data.items() if k not in identity_keys}
         return self.source == other_flow.source == config_entries.SOURCE_HASSIO and endpoint == other_endpoint
 
     def _supervisor_connection_updates(
@@ -850,10 +856,16 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 if not is_same_gateway(known_num, known_key, gateway_node):
                     return self.async_abort(reason="different_device")
                 # carry the confirmed identity into setup, as the Supervisor
-                # move does: the key, and the number as the unique id, so a
-                # legacy or stale unique id is repaired by the confirmation
-                # itself instead of leaving the reload setup to judge a
-                # keyless gateway against no number, or the wrong one
+                # move does: the key, the number stored with the entry, and
+                # the number as the unique id, so a legacy or stale unique
+                # id is repaired by the confirmation itself instead of
+                # leaving the reload setup to judge a keyless gateway
+                # against no number, or the wrong one. The stored number
+                # is written even when another entry owns the number as
+                # its unique id and this entry's unique id cannot move:
+                # the explicit confirmation still wins over historical
+                # gateway entities on the next load
+                new_data[CONF_GATEWAY_NODE_NUM] = gateway_node["num"]
                 if key := node_public_key(gateway_node):
                     new_data[CONF_GATEWAY_PUBLIC_KEY] = key
                 unique_id = str(gateway_node["num"])

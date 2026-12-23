@@ -17,6 +17,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.storage import Store
 
 from .const import (
+    CONF_GATEWAY_NODE_NUM,
     CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_FILTER_NODES,
     DOMAIN,
@@ -77,11 +78,29 @@ def gateway_entity_nums(entry_id: str, unique_ids: Iterable[str]) -> set[int]:
     return nums
 
 
+def stored_gateway_node_num(entry: ConfigEntry) -> int | None:
+    """Return the confirmed gateway number stored with the entry, if it has one."""
+    stored_num = entry.data.get(CONF_GATEWAY_NODE_NUM)
+    return stored_num if isinstance(stored_num, int) else None
+
+
 def known_gateway_node_num(hass: HomeAssistant, entry: ConfigEntry) -> int | None:
     """
     Return the gateway node number an entry was set up for, from persisted evidence.
 
-    Created entries carry the number as their unique id, but a legacy entry's
+    The confirmed number stored with the entry wins over every other
+    trace: it is written only for a gateway identity that was proven or
+    explicitly confirmed (creation, reconfigure, Supervisor move, a
+    proven setup or reconnect pin), or to preserve the number that was
+    known before a heuristic renumber moved the gateway entities without
+    proving the new one. Keeping it independently of the unique id is
+    what survives a proven renumber onto a number another entry owns as
+    its unique id, where the unique id deliberately stays at the old
+    number while the entities move, and a heuristic move on a legacy
+    entry with no numeric unique id, where the moved entities would
+    otherwise become the only evidence and prove the arrival on the next
+    load. Entries predating the stored number fall back to the traces
+    below. Created entries carry the number as their unique id, but a legacy entry's
     unique id may be an endpoint or nothing, and a renumber can leave a numeric
     unique id stale. The gateway's own entities are the next evidence: they are
     created at the number the gateway actually reported at setup. When the two
@@ -103,6 +122,8 @@ def known_gateway_node_num(hass: HomeAssistant, entry: ConfigEntry) -> int | Non
     fact. Conflicted entities with nothing else resolving them know no
     number (see gateway_evidence_conflicted).
     """
+    if (stored_num := stored_gateway_node_num(entry)) is not None:
+        return stored_num
     unique_num = int(entry.unique_id) if entry.unique_id and entry.unique_id.isdigit() else None
     saved_key = entry.data.get(CONF_GATEWAY_PUBLIC_KEY)
     entity_registry = er.async_get(hass)

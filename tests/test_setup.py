@@ -24,12 +24,17 @@ from custom_components.meshtastic.api import (
     MeshtasticApiClientError,
 )
 from custom_components.meshtastic.chat import DATA_CHAT
-from custom_components.meshtastic.const import CONF_GATEWAY_PUBLIC_KEY, CONF_OPTION_FILTER_NODES, DOMAIN
+from custom_components.meshtastic.const import (
+    CONF_GATEWAY_NODE_NUM,
+    CONF_GATEWAY_PUBLIC_KEY,
+    CONF_OPTION_FILTER_NODES,
+    DOMAIN,
+)
 from custom_components.meshtastic.frontend import CHAT_PANEL_URL_PATH
 from custom_components.meshtastic.renumber import gateway_entity_nums, known_gateway_node_num
 from custom_components.meshtastic.services import SUPPORTED_SERVICES
 
-from .conftest import GATEWAY_KEY, GATEWAY_NUM, PEER_KEY, PEER_NUM, FakeClient, canonical, make_node
+from .conftest import GATEWAY_KEY, GATEWAY_NUM, PEER_KEY, PEER_NUM, FakeClient, canonical, make_entry, make_node
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -1188,6 +1193,10 @@ async def test_setup_canonical_renumber_without_an_old_key_does_not_persist_the_
     assert entry.state is ConfigEntryState.LOADED
     assert entry.unique_id == str(GATEWAY_NUM)
     assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+    # the number known before the heuristic move is preserved in storage,
+    # so the moved entities cannot prove the arrival on a later load
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == GATEWAY_NUM
+    assert known_gateway_node_num(hass, entry) == GATEWAY_NUM
     assert fake_client.confirmed_identity is None
 
     # a second load of the replacement does not persist it either, even
@@ -1198,8 +1207,12 @@ async def test_setup_canonical_renumber_without_an_old_key_does_not_persist_the_
     assert entry.state is ConfigEntryState.LOADED
     assert entry.unique_id == str(GATEWAY_NUM)
     assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == GATEWAY_NUM
+    assert known_gateway_node_num(hass, entry) == GATEWAY_NUM
 
-    # the original gateway returning is not refused by a saved replacement key
+    # the original gateway returning is not refused by a saved
+    # replacement key; at the preserved known number it is proven by
+    # that number, so its own key is saved
     assert await hass.config_entries.async_unload(entry.entry_id)
     fake_client.nodes = {
         GATEWAY_NUM: make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY),
@@ -1210,7 +1223,8 @@ async def test_setup_canonical_renumber_without_an_old_key_does_not_persist_the_
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.LOADED
     assert entry.unique_id == str(GATEWAY_NUM)
-    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == GATEWAY_NUM
 
 
 async def test_setup_does_not_persist_a_stale_snapshot_over_a_newer_reconnect_pin(
@@ -1290,3 +1304,144 @@ async def test_pinned_renumber_is_persisted_without_reloading_and_judges_the_rel
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.LOADED
     assert entry.unique_id == str(OTHER_NUM)
+
+
+async def test_setup_legacy_unproven_canonical_renumber_does_not_become_identity_on_the_next_load(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    # a legacy entry with no saved key and no numeric unique id: a keyed
+    # radio at the number its own key derives is followed by the registry
+    # heuristic and the gateway entities move to it, but that is not
+    # proof. The number known before the move is preserved in storage,
+    # or the moved entities are the only evidence left and the next load
+    # reads them as proof of the arrival, saves its key, and refuses the
+    # original gateway when it returns
+    hass.config_entries.async_update_entry(entry, unique_id=None)
+    er.async_get(hass).async_get_or_create(
+        DOMAIN, DOMAIN, f"{entry.entry_id}_gateway_{GATEWAY_NUM}", config_entry=entry
+    )
+    replacement_num = canonical(PEER_KEY)
+    fake_client.nodes = {
+        replacement_num: make_node(replacement_num, "Replacement", PEER_KEY),
+        PEER_NUM: make_node(PEER_NUM, "Peer"),
+    }
+    fake_client.gateway_num = replacement_num
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id is None
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == GATEWAY_NUM
+    assert known_gateway_node_num(hass, entry) == GATEWAY_NUM
+
+    # a second load of the replacement still proves nothing, even though
+    # the followed gateway entities now sit at its number
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id is None
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == GATEWAY_NUM
+    assert known_gateway_node_num(hass, entry) == GATEWAY_NUM
+
+    # the original gateway returning at the preserved number is proven
+    # by that number and its key is saved, instead of being refused by a
+    # saved replacement key
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    fake_client.nodes = {
+        GATEWAY_NUM: make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY),
+        PEER_NUM: make_node(PEER_NUM, "Peer"),
+    }
+    fake_client.gateway_num = GATEWAY_NUM
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(GATEWAY_NUM)
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == GATEWAY_NUM
+
+
+async def test_setup_proven_renumber_is_preserved_when_another_entry_owns_the_new_number(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
+) -> None:
+    # a proven same-key renumber onto a number another entry owns as its
+    # unique id: this entry's unique id deliberately stays at the old
+    # number while the gateway entities move, so the confirmed number is
+    # stored independently -- without it the next load selects the stale
+    # unique id and a keyless reload refuses the confirmed gateway
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY})
+    er.async_get(hass).async_get_or_create(
+        DOMAIN, DOMAIN, f"{entry.entry_id}_gateway_{GATEWAY_NUM}", config_entry=entry
+    )
+    make_entry(unique_id=str(OTHER_NUM)).add_to_hass(hass)
+    fake_client.nodes = {
+        OTHER_NUM: make_node(OTHER_NUM, "Gateway", GATEWAY_KEY),
+        PEER_NUM: make_node(PEER_NUM, "Peer"),
+    }
+    fake_client.gateway_num = OTHER_NUM
+
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(GATEWAY_NUM)
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == OTHER_NUM
+    assert known_gateway_node_num(hass, entry) == OTHER_NUM
+
+    # the confirmed gateway reporting no key at its new number loads
+    # instead of being refused against the stale unique id
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    fake_client.nodes[OTHER_NUM] = make_node(OTHER_NUM, "Gateway")
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(GATEWAY_NUM)
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == OTHER_NUM
+
+
+@pytest.mark.parametrize("patch_target", ["_setup_meshtastic_devices", "_async_keep_notify_node_keys"])
+async def test_setup_same_key_renumber_pinned_before_the_entity_platform_creates_gateway_entities(
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient, patch_target: str
+) -> None:
+    # setup proves the gateway at its old number, then a same-key
+    # reconnect renumbers it before the gateway entity platform reads
+    # the current radio: the proven pin moves the runtime proven number
+    # with it, or the platform compares the radio at its new number
+    # against setup's stale proof, finds no gateway entity standing
+    # there, and the verified gateway finishes setup with no gateway,
+    # channel or direct-message entities at all. The pin lands either
+    # after the renumber follow's verdict, before the runtime data
+    # exists, or during device setup, before the platform runs
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY})
+
+    async def pin_renumber_before_platform(*_args: object, **_kwargs: object) -> dict:
+        fake_client.nodes = {
+            OTHER_NUM: make_node(OTHER_NUM, "Gateway", GATEWAY_KEY),
+            PEER_NUM: make_node(PEER_NUM, "Peer"),
+        }
+        fake_client.gateway_num = OTHER_NUM
+        fake_client.expected_gateway_identity = (OTHER_NUM, GATEWAY_KEY)
+        fake_client.gateway_identity_version += 1
+        pinned = meshtastic_module.MeshtasticApiClient.call_args.kwargs["on_gateway_identity_pinned"]
+        pinned(OTHER_NUM, GATEWAY_KEY)
+        return {}
+
+    with patch.object(meshtastic_module, patch_target, new=pin_renumber_before_platform):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(OTHER_NUM)
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == OTHER_NUM
+    entity_registry = er.async_get(hass)
+    for unique_id in (
+        f"{entry.entry_id}_gateway_{OTHER_NUM}",
+        f"{entry.entry_id}_channel_{OTHER_NUM}_0",
+        f"{entry.entry_id}_messages_{OTHER_NUM}_dm",
+    ):
+        entity_id = entity_registry.async_get_entity_id(DOMAIN, DOMAIN, unique_id)
+        assert entity_id is not None, unique_id
+        assert hass.states.get(entity_id) is not None, unique_id

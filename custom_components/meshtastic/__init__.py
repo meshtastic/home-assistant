@@ -53,6 +53,7 @@ from .const import (
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
     CONF_CONNECTION_TYPE,
+    CONF_GATEWAY_NODE_NUM,
     CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_FILTER_NODES,
     CONF_OPTION_NOTIFY_PLATFORM,
@@ -93,6 +94,7 @@ from .renumber import (
     notify_node_num,
     rewrite_unique_id,
     stale_renumbered_nums,
+    stored_gateway_node_num,
 )
 
 if TYPE_CHECKING:
@@ -191,9 +193,15 @@ class _PersistedGatewayIdentity:
     what makes a reload judge by the same identity the live client
     enforced, instead of forgetting it and attaching a replacement, or
     refusing the renumbered gateway when it later reports no key. The
-    update must not reload the entry it was learned under, so the reload
-    listener below skips exactly the updates this class makes; any other
-    update still reloads as before.
+    number is stored with the entry independently of its unique id,
+    which another entry may own, and a pin landing while setup is still
+    running moves the runtime proven number with it, so the entity
+    platform creates the gateway entities at the number the gateway
+    actually renumbered to instead of comparing the current radio
+    against setup's stale proof and adding none. The update must not
+    reload the entry it was learned under, so the reload listener below
+    skips exactly the updates this class makes; any other update still
+    reloads as before.
     """
 
     def __init__(self, hass: HomeAssistant, entry: MeshtasticConfigEntry) -> None:
@@ -202,29 +210,50 @@ class _PersistedGatewayIdentity:
         self._reload_suppressions = 0
 
     def persist(self, node_num: int, public_key: str | None) -> None:
+        # the number the persisted identity names, where it names one: the
+        # stored confirmed number, or a numeric unique id from before it
+        # was stored. A legacy entry with neither has no contrary number
+        # here; its known number is preserved in storage when a heuristic
+        # renumber moves its gateway entities, before they can prove an
+        # arrival on a later load
+        identity_num = stored_gateway_node_num(self._entry)
+        if identity_num is None and self._entry.unique_id is not None and self._entry.unique_id.isdigit():
+            identity_num = int(self._entry.unique_id)
         if (
             public_key
             and not self._entry.data.get(CONF_GATEWAY_PUBLIC_KEY)
-            and self._entry.unique_id is not None
-            and self._entry.unique_id.isdigit()
-            and int(self._entry.unique_id) != node_num
+            and identity_num is not None
+            and identity_num != node_num
             and canonical_node_num(public_key) == node_num
         ):
             # the client proved this pin by number alone, but the number is
-            # only the one the arriving key derives and the entry's unique
-            # id still names another: a canonical renumber followed on the
-            # heuristic must not become durable identity on a later load
-            # either, or the original gateway is refused when it returns
+            # only the one the arriving key derives and the persisted
+            # identity still names another: a canonical renumber followed
+            # on the heuristic must not become durable identity on a later
+            # load either, or the original gateway is refused when it returns
             return
-        updates: dict[str, Any] = {}
         saved_key = self._entry.data.get(CONF_GATEWAY_PUBLIC_KEY)
+        if public_key and saved_key and saved_key != public_key:
+            # a different key is already saved; a learned identity never
+            # overwrites the entry's persisted key
+            LOGGER.warning("Gateway key learned after setup does not match the saved key; not persisting it")
+            return
+        # the pin is proven, so setup steps still to run (device setup,
+        # the gateway entity platform) judge the current radio against
+        # it, not against the number setup proved before the renumber
+        runtime_data = getattr(self._entry, "runtime_data", None)
+        if runtime_data is not None:
+            runtime_data.proven_gateway_num = node_num
+        updates: dict[str, Any] = {}
+        data_updates: dict[str, Any] = {}
         if public_key and saved_key != public_key:
-            if saved_key:
-                # a different key is already saved; a learned identity never
-                # overwrites the entry's persisted key
-                LOGGER.warning("Gateway key learned after setup does not match the saved key; not persisting it")
-                return
-            updates["data"] = {**self._entry.data, CONF_GATEWAY_PUBLIC_KEY: public_key}
+            data_updates[CONF_GATEWAY_PUBLIC_KEY] = public_key
+        if stored_gateway_node_num(self._entry) != node_num:
+            # stored even when the unique id cannot move to it, so a
+            # keyless reload is judged against the confirmed number
+            data_updates[CONF_GATEWAY_NODE_NUM] = node_num
+        if data_updates:
+            updates["data"] = {**self._entry.data, **data_updates}
         if self._entry.unique_id != str(node_num):
             if any(
                 other.entry_id != self._entry.entry_id and other.unique_id == str(node_num)
@@ -370,6 +399,19 @@ async def _async_setup_connected_entry(  # noqa: PLR0913
         hass, entry, client, gateway_node
     )
     _raise_if_gateway_identity_refused(client)
+    if proven_gateway_num is not None:
+        # a proven reconnect pin landing after the follow's verdict but
+        # before the runtime data exists moved the client's expected
+        # number past the captured proof, and the pin callback had no
+        # runtime proven number to move yet: adopt the client's pin, or
+        # device and entity setup judge the renumbered radio against
+        # the stale number and create nothing for it. The follow
+        # confirmed a proven identity with the client, so its expected
+        # number is that proof or a newer proven pin, never an unproven
+        # arrival
+        pinned_num, _pinned_key = client.expected_gateway_identity
+        if pinned_num is not None:
+            proven_gateway_num = pinned_num
     entry.runtime_data = MeshtasticData(
         client=client,
         integration=async_get_loaded_integration(hass, entry.domain),
@@ -396,7 +438,9 @@ async def _async_setup_connected_entry(  # noqa: PLR0913
         client,
         keep_device_nums,
         keep_evidence_device_nums=keep_evidence_device_nums,
-        proven_gateway_num=proven_gateway_num,
+        # a proven reconnect pin since the renumber follow moved the
+        # runtime proven number; the captured one is stale by then
+        proven_gateway_num=entry.runtime_data.proven_gateway_num,
     )
     # the devices exist first, so the platform's entities attach to them
     await hass.data[DATA_COMPONENT].async_setup_entry(entry)
@@ -564,10 +608,12 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
     else:
         old_gateway_num = None
     gateway_renumber_proven = False
+    gateway_renumber_heuristic = False
     if old_gateway_num is not None:
         is_renumber, gateway_renumber_proven = _is_gateway_renumber(
             old_gateway_num, gateway_node, filter_nodes, nodes, entry.data.get(CONF_GATEWAY_PUBLIC_KEY)
         )
+        gateway_renumber_heuristic = is_renumber and not gateway_renumber_proven
         if is_renumber:
             renumbered[old_gateway_num] = gateway_node["num"]
 
@@ -650,17 +696,30 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
     # canonical-number heuristic, with no old key to match, proves
     # nothing here either: its key and number are not persisted and the
     # client is not confirmed to it, so the original gateway is not
-    # refused when it returns
+    # refused when it returns. The move itself still rewrites the
+    # gateway entities to the arrival's number, though, so the number
+    # that was known before the move is preserved in storage: on a
+    # legacy entry with no numeric unique id the moved entities would
+    # otherwise be the only evidence left, and the next load would read
+    # them as proof of the arrival and persist its key. Preserving the
+    # pre-move number adds no new proof -- it is the number the evidence
+    # already pointed at -- it only stops the heuristic move erasing it
     gateway_key = node_public_key(gateway_node)
     saved_key = entry.data.get(CONF_GATEWAY_PUBLIC_KEY)
     evidence_conflicted = gateway_evidence_conflicted(entity_nums, known_num)
-    unique_num = int(entry.unique_id) if entry.unique_id and entry.unique_id.isdigit() else None
-    # a keyed gateway at the known/entity number while a numeric unique id
-    # names another number is not proof either: that is exactly the state
-    # a canonical renumber followed on the heuristic leaves behind, and
-    # persisting on the next load would undo not persisting on the first.
-    # A keyless gateway there still repairs the stale unique id by number
-    number_evidence_proves = unique_num is None or gateway_num == unique_num or not gateway_key
+    # the number the persisted identity names, where it names one: the
+    # stored confirmed number, or a numeric unique id from before it was
+    # stored
+    identity_num = stored_gateway_node_num(entry)
+    if identity_num is None and entry.unique_id and entry.unique_id.isdigit():
+        identity_num = int(entry.unique_id)
+    # a keyed gateway at the known/entity number while the persisted
+    # identity names another number is not proof either: that is exactly
+    # the state a canonical renumber followed on the heuristic leaves
+    # behind, and persisting on the next load would undo not persisting
+    # on the first. A keyless gateway there still repairs the stale
+    # unique id by number
+    number_evidence_proves = identity_num is None or gateway_num == identity_num or not gateway_key
     identity_proven = gateway_num is not None and (
         (gateway_num == known_num and number_evidence_proves)
         or (len(entity_nums) == 1 and gateway_num in entity_nums and number_evidence_proves)
@@ -693,9 +752,29 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
     # Only a proven gateway has its key saved, so a replacement never
     # overwrites the saved key; a proven gateway's key is saved even when
     # its number could not become the unique id, so a reload still verifies
-    # the key instead of attaching a replacement.
+    # the key instead of attaching a replacement. Its number is stored
+    # alongside the key for the same reason: when another entry owns the
+    # new number, the unique id stays at the old one while the entities
+    # move, and without the stored number a keyless reload would judge
+    # the confirmed gateway against the stale unique id and refuse it.
+    # An unproven heuristic renumber stores only the pre-move known
+    # number, and only while no confirmed number is stored yet, so a
+    # chain of heuristic moves never overwrites the original with an
+    # arrival's number
+    data_updates: dict[str, Any] = {}
+    if identity_proven and gateway_num is not None and stored_gateway_node_num(entry) != gateway_num:
+        data_updates[CONF_GATEWAY_NODE_NUM] = gateway_num
+    elif (
+        gateway_renumber_heuristic
+        and old_gateway_num is not None
+        and old_gateway_num == known_num
+        and stored_gateway_node_num(entry) is None
+    ):
+        data_updates[CONF_GATEWAY_NODE_NUM] = old_gateway_num
     if gateway_key and identity_proven and entry.data.get(CONF_GATEWAY_PUBLIC_KEY) != gateway_key:
-        updates["data"] = {**entry.data, CONF_GATEWAY_PUBLIC_KEY: gateway_key}
+        data_updates[CONF_GATEWAY_PUBLIC_KEY] = gateway_key
+    if data_updates:
+        updates["data"] = {**entry.data, **data_updates}
     if updates:
         hass.config_entries.async_update_entry(entry, **updates)
     if identity_proven and gateway_num is not None:

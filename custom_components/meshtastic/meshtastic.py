@@ -47,7 +47,11 @@ async def async_setup_entry(
     # locked out. Entities already standing at this number are only
     # re-added, leaving no new evidence, so they still load live; when
     # their device is gone they re-add without one, because recreating it
-    # would leave a new via-device-less device behind as evidence
+    # would leave a new via-device-less device behind as evidence. A
+    # same-key renumber pinned on a reconnect after setup captured its
+    # proof but before this platform reads the radio moves the runtime
+    # proven number with the pin, so the verified gateway still gets its
+    # entities at the new number instead of finishing setup with none
     gateway_num = gateway_node.get("num")
     if gateway_num is None:
         return
