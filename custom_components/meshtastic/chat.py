@@ -58,6 +58,7 @@ from .const import (
     CHAT_REPLY_PREVIEW_CHARS,
     CHAT_STORAGE_SAVE_DELAY,
     CHAT_STORAGE_VERSION,
+    CHAT_TARGETS_TIMEOUT,
     CONF_OPTION_CHAT,
     CONF_OPTION_CHAT_CHANNEL_MANAGEMENT,
     CONF_OPTION_CHAT_CHANNEL_MANAGEMENT_ADMIN,
@@ -277,6 +278,8 @@ class MeshtasticChat:
             chat_options(entry).get(CONF_OPTION_CHAT_HISTORY_SIZE, CONF_OPTION_CHAT_HISTORY_SIZE_DEFAULT)
         )
         self._unsubscribe: CALLBACK_TYPE | None = None
+        self._unsubscribe_coordinator: CALLBACK_TYPE | None = None
+        self._gateway_available = True
         self._pending: set[asyncio.Task] = set()
 
     @property
@@ -307,6 +310,10 @@ class MeshtasticChat:
     def gateway_id(self) -> int | None:
         return self.gateway_node.get("num")
 
+    @property
+    def gateway_available(self) -> bool:
+        return self.entry.runtime_data.coordinator.gateway_available
+
     async def async_setup(self) -> None:
         data = await self._store.async_load()
         if data:
@@ -317,11 +324,18 @@ class MeshtasticChat:
                     if message.get("status") == MessageStatus.SENDING:
                         message["status"] = MessageStatus.NO_ACK
         self._unsubscribe = self.hass.bus.async_listen(EVENT_MESHTASTIC_API_TEXT_MESSAGE, self._on_text_message)
+        self._gateway_available = self.gateway_available
+        self._unsubscribe_coordinator = self.entry.runtime_data.coordinator.async_add_listener(
+            self._on_coordinator_update
+        )
 
     async def async_unload(self) -> None:
         if self._unsubscribe:
             self._unsubscribe()
             self._unsubscribe = None
+        if self._unsubscribe_coordinator:
+            self._unsubscribe_coordinator()
+            self._unsubscribe_coordinator = None
         for task in list(self._pending):
             task.cancel()
         if self._pending:
@@ -356,6 +370,22 @@ class MeshtasticChat:
         if len(messages) > self._history_size:
             del messages[: len(messages) - self._history_size]
         self._publish("message", conversation, message)
+
+    @callback
+    def _on_coordinator_update(self) -> None:
+        """Tell open panels when the gateway goes or returns; most coordinator updates are node data."""
+        if self.gateway_available == self._gateway_available:
+            return
+        self._gateway_available = self.gateway_available
+        self.publish_gateway()
+
+    @callback
+    def publish_gateway(self) -> None:
+        async_dispatcher_send(
+            self.hass,
+            SIGNAL_CHAT_UPDATE,
+            {"entry_id": self.entry.entry_id, "kind": "gateway", "available": self._gateway_available},
+        )
 
     @callback
     def _on_text_message(self, event: Event) -> None:
@@ -1075,6 +1105,7 @@ async def async_setup_chat(hass: HomeAssistant, entry: MeshtasticConfigEntry) ->
     await chat.async_setup()
     chats[entry.entry_id] = chat
     _async_register_websocket_commands(hass)
+    chat.publish_gateway()
     return chat
 
 
@@ -1134,20 +1165,22 @@ async def websocket_chat_gateways(
 ) -> None:
     result = []
     for entry_id, chat in _chats_for_user(hass, connection.user).items():
-        gateway = chat.gateway_node
-        user = gateway.get("user", {})
         try:
-            targets = await chat.async_targets()
-            available = True
+            async with asyncio.timeout(CHAT_TARGETS_TIMEOUT):
+                targets = await chat.async_targets()
+            targets_loaded = True
         except Exception:
             _LOGGER.debug("Failed to load chat targets", exc_info=True)
             targets = {"channels": [], "nodes": []}
-            available = False
+            targets_loaded = False
+        if entry_id not in hass.data[DATA_CHAT]:
+            continue
+        user = chat.gateway_node.get("user", {})
         result.append(
             {
                 "entry_id": entry_id,
                 "title": chat.entry.title,
-                "available": available,
+                "targets_loaded": targets_loaded,
                 "gateway": {
                     "num": chat.gateway_id,
                     "user_id": user.get("id"),
@@ -1164,6 +1197,19 @@ async def websocket_chat_gateways(
                 **targets,
             }
         )
+    # Whether the targets loaded says nothing about the link: they come from a cache that outlives it, and loading
+    # them can fail while the radio starts. Read the link last: loading can take a while, and the answer must not
+    # undo a newer update.
+    loaded = _chats_for_user(hass, connection.user)
+    result = [
+        {
+            **item,
+            "connected": (connected := loaded[item["entry_id"]].gateway_available),
+            "available": connected and item["targets_loaded"],
+        }
+        for item in result
+        if item["entry_id"] in loaded
+    ]
     connection.send_result(msg["id"], result)
 
 

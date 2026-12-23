@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from ipaddress import ip_address
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -16,6 +17,8 @@ from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
+from homeassistant.helpers.service_info.usb import UsbServiceInfo
+from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
 from custom_components.meshtastic.api import MeshtasticApiClientCommunicationError
 from custom_components.meshtastic.config_flow import CannotConnectError, validate_input_for_connection
@@ -230,7 +233,9 @@ async def test_manual_tcp_flow_creates_entry_with_nodes_and_options(
     assert result["step_id"] == "web_client"
     result = await hass.config_entries.flow.async_configure(flow_id, {"enable": False})
     assert result["step_id"] == "tcp_proxy"
-    result = await hass.config_entries.flow.async_configure(flow_id, {"enable": False, "port": 4403})
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {"enable": False, "advertise_zeroconf": False, "port": 4403}
+    )
     assert result["step_id"] == "chat"
 
     with _setup_entry_patch() as setup_entry:
@@ -246,7 +251,7 @@ async def test_manual_tcp_flow_creates_entry_with_nodes_and_options(
         CONF_OPTION_FILTER_NODES: [{"id": PEER_NUM, "name": "Peer"}, {"id": GATEWAY_NUM, "name": "Gateway"}],
         CONF_OPTION_NOTIFY_PLATFORM: {"channels": False, "nodes": "selected"},
         CONF_OPTION_WEB_CLIENT: {"enable": False},
-        CONF_OPTION_TCP_PROXY: {"enable": False, "port": 4403},
+        CONF_OPTION_TCP_PROXY: {"enable": False, "advertise_zeroconf": False, "port": 4403},
     }
     (entry,) = hass.config_entries.async_entries(DOMAIN)
     assert entry.unique_id == str(GATEWAY_NUM)
@@ -286,6 +291,73 @@ async def test_cannot_connect_shows_the_form_again(hass: HomeAssistant, validate
         flow_id, {CONF_CONNECTION_TCP_HOST: HOST, CONF_CONNECTION_TCP_PORT: 4403}
     )
     assert result["step_id"] == "node"
+
+
+def _suggested_input(result: config_entries.ConfigFlowResult) -> dict[str, Any]:
+    return {str(key): key.default() for key in result["data_schema"].schema}
+
+
+@pytest.mark.parametrize(
+    ("step_id", "user_input"),
+    [
+        ("manual_tcp", {CONF_CONNECTION_TCP_HOST: NEW_HOST, CONF_CONNECTION_TCP_PORT: 4404}),
+        ("manual_bluetooth", {CONF_CONNECTION_BLUETOOTH_ADDRESS: "00:11:22:33:FF:EE"}),
+        ("manual_serial", {CONF_CONNECTION_SERIAL_PORT: "socket://192.0.2.99:18888"}),
+    ],
+)
+async def test_failed_connection_keeps_the_input(
+    hass: HomeAssistant, validate_input: AsyncMock, step_id: str, user_input: dict[str, Any]
+) -> None:
+    validate_input.side_effect = CannotConnectError
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": step_id})
+
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], user_input)
+
+    assert (result["step_id"], result["errors"]) == (step_id, {"base": "cannot_connect"})
+    assert _suggested_input(result) == user_input
+
+
+@pytest.mark.parametrize(
+    ("source", "discovery", "user_input"),
+    [
+        (
+            config_entries.SOURCE_USB,
+            UsbServiceInfo(
+                device="/dev/ttyACM0",
+                vid="239A",
+                pid="8029",
+                serial_number="1",
+                manufacturer="RAK",
+                description="RAK4631",
+            ),
+            {CONF_CONNECTION_SERIAL_PORT: "/dev/ttyACM1"},
+        ),
+        (
+            config_entries.SOURCE_ZEROCONF,
+            ZeroconfServiceInfo(
+                ip_address=ip_address(HOST),
+                ip_addresses=[ip_address(HOST)],
+                port=4403,
+                hostname="meshtastic.local.",
+                type="_meshtastic._tcp.local.",
+                name="Meshtastic._meshtastic._tcp.local.",
+                properties={},
+            ),
+            {CONF_CONNECTION_TCP_HOST: NEW_HOST, CONF_CONNECTION_TCP_PORT: 4404},
+        ),
+    ],
+)
+async def test_failed_connection_to_a_discovered_radio_shows_the_error(
+    hass: HomeAssistant, validate_input: AsyncMock, source: str, discovery: Any, user_input: dict[str, Any]
+) -> None:
+    validate_input.side_effect = CannotConnectError
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": source}, data=discovery)
+
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], user_input)
+
+    assert result["errors"] == {"base": "cannot_connect"}
+    assert _suggested_input(result) == user_input
 
 
 async def test_unexpected_error_is_reported_as_unknown(hass: HomeAssistant, validate_input: AsyncMock) -> None:
@@ -409,7 +481,9 @@ async def test_partial_metadata_survives_setup_and_options_reload(
     assert result["step_id"] == "notify_platform"
     await hass.config_entries.flow.async_configure(flow_id, {"channels": False, "nodes": "selected"})
     await hass.config_entries.flow.async_configure(flow_id, {"enable": False})
-    result = await hass.config_entries.flow.async_configure(flow_id, {"enable": False, "port": 4403})
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {"enable": False, "advertise_zeroconf": False, "port": 4403}
+    )
     assert result["step_id"] == "chat"
     result = await hass.config_entries.flow.async_configure(flow_id, {"enable": False})
     await hass.async_block_till_done()

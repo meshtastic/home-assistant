@@ -56,6 +56,7 @@ from .protobuf import (
     mesh_pb2,
     module_config_pb2,
     portnums_pb2,
+    storeforward_pb2,
     telemetry_pb2,
 )
 from .protobuf.mesh_pb2 import MeshPacket
@@ -214,6 +215,7 @@ _RESTART_TIMERS = {"reboot_seconds": "reboot", "reboot_ota_seconds": "reboot", "
 
 class MeshInterface:
     PKC_CHANNEL_INDEX = 8
+    MAX_HOP_LIMIT = 7
 
     BROADCAST_NUM: int = 0xFFFFFFFF
     BROADCAST_ADDR = "^all"
@@ -1214,10 +1216,31 @@ class MeshInterface:
         parsed: Packet[Any] = Packet(packet)
         # rx_time is 0 on packets the radio could not timestamp; writing it would
         # clobber a good lastHeard with the epoch.
-        if not parsed.from_id or not parsed.rx_time or parsed.from_id not in self._node_database:
+        # Receipt of a replayed text is not contact with the original
+        # sender: its header time describes the replay reaching this
+        # gateway, so it must not refresh the sender's lastHeard (the
+        # tracker judges location freshness from it). Every other packet,
+        # Store & Forward heartbeat/history/stats included, is live
+        # contact and updates as before.
+        if (
+            not parsed.from_id
+            or not parsed.rx_time
+            or parsed.from_id not in self._node_database
+            or self._is_store_forward_text_replay(parsed)
+        ):
             return None
         self._node_database[parsed.from_id].update(lastHeard=parsed.rx_time, snr=parsed.rx_snr)
         return parsed.from_id
+
+    @staticmethod
+    def _is_store_forward_text_replay(p: Packet[Any]) -> bool:
+        if p.port_num != portnums_pb2.PortNum.STORE_FORWARD_APP:
+            return False
+        payload = p.app_payload
+        return isinstance(payload, storeforward_pb2.StoreAndForward) and payload.rr in (
+            storeforward_pb2.StoreAndForward.ROUTER_TEXT_DIRECT,
+            storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST,
+        )
 
     def _get_or_create_node(self, node_num: int) -> MutableMapping[str, Any]:
         if node_num == self.BROADCAST_NUM:
@@ -1927,6 +1950,7 @@ class MeshInterface:
             priority=priority or (MeshPacket.Priority.RELIABLE if want_ack else MeshPacket.Priority.DEFAULT),
             want_response=False,
             ack=want_ack,
+            hop_limit=min(self._connected_node_local_config.lora.hop_limit, self.MAX_HOP_LIMIT),
             packet_id=packet_id,
             reply_id=reply_id,
             emoji=is_reaction,

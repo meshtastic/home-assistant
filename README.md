@@ -29,6 +29,7 @@ Supported Features:
  * Various other service actions (e.g. request metrics, trace route)
  * Bundled meshtastic web client for manual interaction with gateway, opened by Home Assistant admins
  * MQTT client proxy support (forwards messages from radio to MQTT broker, and broker messages for channels with downlink enabled back to the radio; refreshes broker settings and subscriptions when radio configuration changes)
+ * TCP proxy zeroconf advertising, off by default
  * [Mesh Chat](#mesh-chat): a sidebar chat to read and send messages, with replies, emoji, node and channel details,
    a map of the mesh and optional channel management
  * Nodes with incomplete user metadata remain selectable using their node number as a fallback name.
@@ -77,7 +78,7 @@ A gateway is any Meshtastic radio the integration can reach with the phone API, 
 | --- | --- |
 | TCP | Radios with Wi-Fi or Ethernet (ESP32 and similar), and `meshtasticd` |
 | Bluetooth LE | Any radio with Bluetooth, directly or through a [Bluetooth Proxy](https://esphome.io/components/bluetooth_proxy.html) |
-| Serial (USB) | Radios on a USB port of the Home Assistant host, including nRF52 boards that have no TCP |
+| Serial (USB) | Radios on a USB port of the Home Assistant host, including nRF52 boards that have no TCP. A port shared over the network, e.g. by ser2net, works as `socket://host:port` |
 
 On Home Assistant OS, an app running `meshtasticd` can announce its TCP gateway through Supervisor. Install the Meshtastic integration, then open **Settings > Devices & services** and confirm the discovered gateway. The integration waits for confirmation before connecting, since a second client can disconnect the first. Confirming a moved TCP gateway updates its host and port when the node number matches and any known public key is present and unchanged. If its number also changed, a matching key directs you to **Reconfigure** on the existing entry. Existing Bluetooth and serial connections are kept. If the app does not announce itself, use manual TCP setup.
 
@@ -112,6 +113,21 @@ USB auto-discovery matches nRF52 based radios. ESP32, RP2040 and CH340 boards sh
 ### Sensor / Binary Sensor
 For nodes selected as part of the configuration, metrics are exposed as corresponding sensors.
 
+The gateway's **Online Nodes** sensor carries the list behind its count as attributes:
+`online_node_names`, and `online_nodes` with each node's id, short and long name and last-heard time.
+Nodes that share a name carry their node id in `online_node_names`, e.g. `Base (!49b5b850)`, so they
+can be told apart. The list uses the firmware's own two-hour online window and covers every node in
+the gateway's node database, selected or not, capped at the 50 most recently heard so a busy public
+mesh does not push hundreds of entries to every frontend; the count itself is the firmware's and is
+not capped, so the list can be shorter than the count. Nodes drop off the list as their two hours run
+out, even if nothing new is heard. A last-heard time more than five minutes in the future is not
+listed yet, and expiry uses that reported time, so a gateway clock running ahead can keep a node
+listed longer than two hours after it was actually heard.
+Anyone who can read this sensor in Home Assistant can see those node ids, names and last-heard times,
+including for nodes you did not select. There is no count-only mode: disabling the sensor removes
+the count as well as the list. The list itself is not recorded: Recorder stores the count only, so
+peer names do not accumulate in history.
+
 The gateway entity carries the radio's config as attributes, and each channel entity its settings. Fields
 the Meshtastic protobufs mark sensitive (passwords, PINs, private and channel keys) are left out, since
 attributes reach the recorder, backups and every API client.
@@ -122,6 +138,8 @@ Polling is only a fallback should the push mechanism stop working.
 ### [Notification](https://www.home-assistant.io/integrations/notify/)
 Using notification platform and the generated `notify.mesh_*` entities is the recommended way to send messages to the mesh when you don't need control over all the details 
 (which gateway to use, acknowledgements, etc.)
+
+Messages travel as many hops as the gateway radio's own hop limit allows (in its LoRa settings, 3 by default).
 
 Depending on your needs, all nodes from the gateway's node database as well as the channels can be made available as notification targets.
 
@@ -175,7 +193,7 @@ channel broadcast; the channel index is the gateway's own.
 
 | Event | Fired when | `data` |
 | --- | --- | --- |
-| `meshtastic_api_text_message` | a text message is received | `from`, `from_id` (`!xxxxxxxx`), `from_short_name`, `from_long_name` (both null when the node database does not know the sender), `to`, `gateway`, `message`, `hops_away` (null when unknown), `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi`, `via_mqtt`, `xeddsa_signed`, `reply_id`, `is_reaction` |
+| `meshtastic_api_text_message` | a text message is received | `from`, `from_id` (`!xxxxxxxx`), `from_short_name`, `from_long_name` (both null when the node database does not know the sender), `to`, `gateway`, `message`, `hops_away` (null when unknown), `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi`, `via_mqtt`, `xeddsa_signed`, `reply_id`, `is_reaction`, `store_forward` |
 | `meshtastic_api_text_message_out` | the gateway sends a text message | `from` (the gateway), `from_id`, `from_short_name`, `from_long_name`, `to`, `gateway`, `message`, `reply_id`, `is_reaction` |
 | `meshtastic_api_detection_sensor` | a detection sensor packet is received | `from`, `to`, `gateway`, `message` (the sensor text) |
 | `meshtastic_api_mesh_beacon` | a Mesh Beacon is received | `from`, `to`, `gateway`, `beacon`, `hop_start`, `hop_limit`, `rx_snr`, `rx_rssi` |
@@ -194,7 +212,7 @@ On text messages, `hop_start` minus `hop_limit` is the number of hops the messag
 set `hop_start` (it is 0 otherwise). `rx_snr` and `rx_rssi` are as measured by the gateway, `via_mqtt` is true
 when the message came in over MQTT, and `xeddsa_signed` is true only when firmware verified the sender's
 signature. `reply_id` is the `message_id` the message replies to, or empty, and `is_reaction` is true when
-the message is an emoji reaction to that message. `beacon` holds `message` and, when offered, `offerChannel`, `offerRegion`, `offerPreset` and
+the message is an emoji reaction to that message. `store_forward` is true when the message is a Store & Forward replay of a message the gateway missed; its `message_id` is the original packet id. A replay still fires this flagged event (so Mesh Chat, the logbook and listeners that opt in see it), but it does not fire the device triggers, so an old message cannot run an automation. Deduplication is in memory only: a message already received since the gateway entry started is not fired again when it is replayed, but after a restart or entry reload the same replay can fire again, still flagged. `beacon` holds `message` and, when offered, `offerChannel`, `offerRegion`, `offerPreset` and
 `offerFrequencySlot`.
 
 #### Examples
@@ -528,7 +546,7 @@ checks which devices a release supports using `meshtastic.github.io` or `release
 - A radio serves one phone-API client at a time. The Meshtastic phone apps and other tools can only connect while this integration is not using the radio, unless you enable the [web client](#meshtastic-web-client) or the TCP proxy and connect through it.
 - Messages are sent and received through the gateway radio only. Nodes the gateway does not hear are not reachable.
 - Waypoint geofence enter and exit are evaluated by the device and are not reported as events.
-- The TCP proxy has no authentication: anyone who can reach its port controls the gateway.
+- The TCP proxy has no authentication and listens on every network interface: anyone who can reach its port controls the gateway. Advertising it over zeroconf is a separate opt-in, off by default; the advertisement goes out on every address Home Assistant announces on, and older versions of this integration do not check the proxy marker, so they may offer an advertised proxy as a new gateway. The advertisement marks the proxy in the short name it advertises ("HA Proxy" before the gateway's short name) so the phone apps can tell it from the radio itself.
 - A TCP gateway sends nothing when it restarts. When Home Assistant, the web client or a TCP proxy client changes the gateway's settings or asks it to restart, Home Assistant checks the connection a few seconds after the restart is due instead of waiting for its five-minute heartbeat. While the gateway reconnects, Home Assistant skips these checks and heartbeats, including between retries. If reading the settings fails, the next attempt opens a fresh connection.
 
 ## Troubleshooting

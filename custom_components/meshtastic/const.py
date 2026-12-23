@@ -57,8 +57,18 @@ CONF_OPTION_TCP_PROXY = "tcp_proxy"
 CONF_OPTION_TCP_PROXY_ENABLE = "enable"
 CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT = False
 
+CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF = "advertise_zeroconf"
+CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT = False
+
 CONF_OPTION_TCP_PROXY_PORT = "port"
 CONF_OPTION_TCP_PROXY_PORT_DEFAULT = 4403
+
+# The service type Meshtastic firmware advertises for its TCP API and the
+# official apps browse for, so a proxy is discoverable exactly like a radio.
+ZEROCONF_SERVICE_TYPE = "_meshtastic._tcp.local."
+# TXT marker telling this integration's own discovery that the advertised
+# service is one of its proxies, not a radio to set up as a new gateway.
+ZEROCONF_PROXY_PROPERTY = "ha_proxy"
 
 
 CONF_OPTION_CHAT = "chat"
@@ -80,6 +90,7 @@ CONF_OPTION_CHAT_HISTORY_SIZE_MAX = 2000
 
 CHAT_STORAGE_VERSION = 1
 CHAT_STORAGE_SAVE_DELAY = 10  # seconds the history is held back before it is written to disk
+CHAT_TARGETS_TIMEOUT = 5
 CHAT_MAX_TEXT_BYTES = 200  # a Meshtastic text message, sender prefix included
 CHAT_ACK_TIMEOUT = 60  # seconds to wait for the mesh to acknowledge a message
 CHAT_DEDUPLICATE_WINDOW = 25  # the gateway can report the same packet more than once

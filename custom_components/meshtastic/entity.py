@@ -13,6 +13,7 @@ from homeassistant.core import callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import slugify
 
 from .const import DOMAIN, STATE_ATTRIBUTE_CHANNEL_INDEX, STATE_ATTRIBUTE_CHANNEL_NODE
 from .coordinator import MeshtasticDataUpdateCoordinator
@@ -269,7 +270,8 @@ class MeshtasticNodeEntity(MeshtasticCoordinatorEntity, ABC):
         gateway_short_prefix = _gateway_short_prefix(gateway_short_name, gateway_long_name)
         gateway_prefix = f"{gateway_short_prefix}_"
 
-        self.entity_id = f"{platform}.{DOMAIN}_{gateway_prefix}{self.node_id}_{self.entity_description.key}"
+        object_id = slugify(f"{DOMAIN}_{gateway_prefix}{self.node_id}_{self.entity_description.key}")
+        self.entity_id = f"{platform}.{object_id}"
 
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, str(self.node_id))},
