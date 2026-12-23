@@ -8,7 +8,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from datetime import timedelta
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, call, patch
 
@@ -23,6 +23,7 @@ from custom_components.meshtastic.aiomeshtastic.interface import ConnectionState
 from custom_components.meshtastic.const import CONF_OPTION_FILTER_NODES
 from custom_components.meshtastic.coordinator import GATEWAY_LINK_GRACE_PERIOD, MeshtasticDataUpdateCoordinator
 from custom_components.meshtastic.entity import MeshtasticNodeEntity
+from custom_components.meshtastic.sensor import MeshtasticSensor, MeshtasticSensorEntityDescription
 
 NODE = 1234
 
@@ -197,6 +198,28 @@ async def test_short_drop_within_grace_keeps_entities_available(
     assert not [r for r in caplog.records if r.levelno >= logging.INFO and "gateway" in r.getMessage().lower()]
 
 
+async def test_short_drop_still_refreshes_the_rebuilt_node_database(
+    hass: HomeAssistant,
+    coordinator: tuple[MeshtasticDataUpdateCoordinator, FakeClient],
+) -> None:
+    # a serial radio that reboots and answers again inside the grace period: the restart clears and
+    # rebuilds the node DB, so keeping the pre-reboot coordinator data would strand renamed or
+    # removed nodes (and drop events for new ones) until the hourly poll
+    coordinator, client = coordinator
+    coordinator.async_connection_state_changed(ConnectionState.RECONNECTING)
+    await advance(hass, GATEWAY_LINK_GRACE_PERIOD / 2)
+    client.nodes = {NODE: {"num": NODE, "user": {"longName": "renamed"}}}
+    calls = client.calls
+
+    coordinator.async_connection_state_changed(ConnectionState.CONNECTED)
+    await hass.async_block_till_done()
+    await asyncio.sleep(0)
+
+    assert coordinator.last_update_success
+    assert client.calls > calls
+    assert coordinator.data[NODE]["user"]["longName"] == "renamed"
+
+
 async def test_long_drop_marks_unavailable_and_logs_once(
     hass: HomeAssistant,
     coordinator: tuple[MeshtasticDataUpdateCoordinator, FakeClient],
@@ -291,3 +314,142 @@ async def test_reconnect_refreshes_data_and_logs_recovery_once(
     coordinator.async_connection_state_changed(ConnectionState.CONNECTED)
     await hass.async_block_till_done()
     assert len([r for r in caplog.records if "restored" in r.getMessage()]) == 1
+
+
+async def test_selected_node_missing_after_reboot_rejoins_when_it_announces_again(
+    hass: HomeAssistant,
+    coordinator: tuple[MeshtasticDataUpdateCoordinator, FakeClient],
+) -> None:
+    coordinator, client = coordinator
+    entity = MeshtasticSensor(
+        coordinator,
+        MeshtasticSensorEntityDescription(
+            key="node_long_name",
+            value_fn=lambda device: device.coordinator.data[device.node_id].get("user", {}).get("longName", None),
+        ),
+        {},
+        NODE,
+    )
+    entity.hass = hass
+    entity._async_update_attrs()
+    remove_listener = coordinator.async_add_listener(entity._handle_coordinator_update)
+    try:
+        assert entity.available
+        assert entity.native_value == "n"
+
+        # quick reboot inside the grace period, and the selected peer is missing
+        # from the rebuilt node database the refresh reads
+        coordinator.async_connection_state_changed(ConnectionState.RECONNECTING)
+        client.nodes = {}
+        coordinator.async_connection_state_changed(ConnectionState.CONNECTED)
+        await hass.async_block_till_done()
+        await asyncio.sleep(0)
+
+        # the entity tolerates its node being gone instead of raising KeyError
+        assert coordinator.data == {}
+        assert not entity.available
+
+        # an unselected node announcing itself still does not join the coordinator
+        hass.bus.async_fire(
+            "meshtastic_api_node_updated",
+            {
+                "config_entry_id": coordinator.config_entry.entry_id,
+                "node": 9999,
+                "data": {"num": 9999, "user": {"longName": "stranger"}},
+                "is_new": True,
+            },
+        )
+        await hass.async_block_till_done()
+        assert 9999 not in coordinator.data
+
+        # the selected peer announces itself again under a new name and rejoins
+        hass.bus.async_fire(
+            "meshtastic_api_node_updated",
+            {
+                "config_entry_id": coordinator.config_entry.entry_id,
+                "node": NODE,
+                "data": {"num": NODE, "user": {"longName": "renamed peer"}},
+                "is_new": False,
+            },
+        )
+        await hass.async_block_till_done()
+
+        assert coordinator.data[NODE]["user"]["longName"] == "renamed peer"
+        assert entity.available
+        assert entity.native_value == "renamed peer"
+    finally:
+        remove_listener()
+
+
+async def test_selected_node_missing_from_coordinator_rejoins_on_telemetry(
+    hass: HomeAssistant,
+    coordinator: tuple[MeshtasticDataUpdateCoordinator, FakeClient],
+) -> None:
+    coordinator, client = coordinator
+    coordinator.async_connection_state_changed(ConnectionState.RECONNECTING)
+    client.nodes = {}
+    coordinator.async_connection_state_changed(ConnectionState.CONNECTED)
+    await hass.async_block_till_done()
+    await asyncio.sleep(0)
+    assert coordinator.data == {}
+
+    hass.bus.async_fire(
+        "meshtastic_api_telemetry",
+        {
+            "config_entry_id": coordinator.config_entry.entry_id,
+            "node": NODE,
+            "data": {"batteryLevel": 87},
+            "telemetry_type": "device_metrics",
+        },
+    )
+    await hass.async_block_till_done()
+
+    assert coordinator.data[NODE]["deviceMetrics"] == {"batteryLevel": 87}
+
+
+async def test_packet_from_selected_node_missing_from_coordinator_creates_no_entry(
+    hass: HomeAssistant,
+    coordinator: tuple[MeshtasticDataUpdateCoordinator, FakeClient],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A bare packet must not recreate a missing selected node holding only lastHeard."""
+    coordinator, client = coordinator
+    coordinator.async_connection_state_changed(ConnectionState.RECONNECTING)
+    client.nodes = {}
+    coordinator.async_connection_state_changed(ConnectionState.CONNECTED)
+    await hass.async_block_till_done()
+    await asyncio.sleep(0)
+    assert coordinator.data == {}
+
+    caplog.clear()
+    hass.bus.async_fire(
+        "meshtastic_api_packet",
+        {
+            "config_entry_id": coordinator.config_entry.entry_id,
+            "node": NODE,
+            "data": {"from": NODE, "decoded": {"portnum": "TEXT_MESSAGE_APP"}},
+        },
+    )
+    await hass.async_block_till_done()
+
+    assert coordinator.data == {}
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+async def test_selected_node_numbers_follow_replaced_options(
+    coordinator: tuple[MeshtasticDataUpdateCoordinator, FakeClient],
+) -> None:
+    """Memoised selected numbers must not go stale when options are replaced."""
+    coordinator, _client = coordinator
+    assert set(coordinator._selected_node_nums()) == {NODE}
+    assert set(coordinator._selected_node_nums()) == {NODE}
+
+    # async_update_entry replaces the options mapping wholesale; the mock entry
+    # is not registered with hass, so replace it the same way directly
+    object.__setattr__(
+        coordinator.config_entry,
+        "options",
+        MappingProxyType({CONF_OPTION_FILTER_NODES: [{"id": 5678}, {"name": "no id"}]}),
+    )
+
+    assert set(coordinator._selected_node_nums()) == {5678}

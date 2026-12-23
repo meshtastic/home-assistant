@@ -1,12 +1,12 @@
 diff --git a/apps/web/index.html b/apps/web/index.html
-index c77c6a0..6fabdd8 100644
+index c77c6a0..11c7b5e 100644
 --- a/apps/web/index.html
 +++ b/apps/web/index.html
 @@ -15,6 +15,7 @@
        content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
      />
      <meta name="description" content="Meshtastic Web Client" />
-+    <meta name="referrer" content="no-referrer" />
++    <meta name="referrer" content="strict-origin-when-cross-origin" />
      <title>Meshtastic Web Client</title>
    </head>
    <body>
