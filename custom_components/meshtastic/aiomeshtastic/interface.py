@@ -1222,10 +1222,10 @@ class MeshInterface:
         # Store & Forward heartbeat/history/stats included, is live
         # contact and updates as before.
         if (
-              not parsed.from_id
-                or not parsed.rx_time
-                or parsed.from_id not in self._node_database
-                or self._is_store_forward_text_replay(parsed)
+            not parsed.from_id
+            or not parsed.rx_time
+            or parsed.from_id not in self._node_database
+            or self._is_store_forward_text_replay(parsed)
         ):
             return None
         self._node_database[parsed.from_id].update(lastHeard=parsed.rx_time, snr=parsed.rx_snr)
