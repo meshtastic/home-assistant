@@ -747,14 +747,14 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         "name": (self.nodes[node_id].get("user", {}).get("longName") or str(node_id)),
                     }
                 )
-                if user_input.get(CONF_OPTION_ADD_ANOTHER_NODE, False):
-                    return await self.async_step_node()
-
-                return await self.async_step_notify_platform()
+                if not user_input.get(CONF_OPTION_ADD_ANOTHER_NODE, False):
+                    return await self.async_step_notify_platform()
         elif load_nodes:
             _, self.nodes = await validate_input_for_connection(self.hass, self.data, no_nodes=False)
 
         schema = _build_add_node_schema(self.options, self.nodes)
+        if not schema.schema:
+            return await self.async_step_notify_platform()
         return self.async_show_form(step_id="node", data_schema=schema, errors=errors)
 
     async def async_step_notify_platform(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
