@@ -1060,7 +1060,7 @@ class MeshInterface:
             return None
 
         if packet.app_payload is None:
-            self._logger.debug("Packet has no payload: %s", repr(packet.data).replace("\n", ""))
+            self._logger.debug("Packet has no payload on port %s", packet.port_num)
             return None
 
         return packet
