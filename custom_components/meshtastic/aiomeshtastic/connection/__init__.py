@@ -84,6 +84,7 @@ class ClientApiConnection:
             raise
         except Exception as e:
             raise ClientApiConnectFailedError from e
+        self._reset_queue_status()
 
     async def disconnect(self) -> None:
         for listener in self._packet_stream_listeners:
@@ -195,6 +196,15 @@ class ClientApiConnection:
             self._queue_status_update.set()
             self._queue_status_update.clear()
             self._logger.debug("New Queue Status: %s", repr(self._queue_status).replace("\n", ""))
+
+    def _reset_queue_status(self) -> None:
+        """Forget packets counted on the previous link, whose queue reports may have been lost with it."""
+        if self._queue_status is None:
+            return
+        maxlen = self._queue_status.maxlen
+        self._queue_status = mesh_pb2.QueueStatus(free=maxlen, maxlen=maxlen)
+        self._queue_status_update.set()
+        self._queue_status_update.clear()
 
     async def _notify_packet_stream_listeners(self, packet: mesh_pb2.FromRadio, *, sequential: bool = False) -> None:
         async def notify(listener: ClientApiConnectionPacketStreamListener, new_packet: mesh_pb2.FromRadio) -> None:
@@ -566,6 +576,7 @@ class ClientApiConnection:
                         await self._disconnect()
                     self._logger.debug("Reconnect: disconnecting complete")
                 await self._connect()
+                self._reset_queue_status()
 
                 async with self._reconnect_status_lock:
                     self._reconnect_completed.set()
