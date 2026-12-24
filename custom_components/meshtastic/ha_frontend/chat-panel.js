@@ -1422,6 +1422,7 @@ class MeshtasticChatPanel extends HTMLElement {
       const element = this._formField(form, name);
       if (!element) continue;
       if (element.type === "checkbox") element.checked = value;
+      else if (element.options && ![...element.options].some((option) => option.value === value)) continue;
       else element.value = value;
     }
     const custom = this._formField(form, "custom_key");
@@ -2109,7 +2110,10 @@ class MeshtasticChatPanel extends HTMLElement {
         custom.hidden = ev.target.value !== "custom";
         if (!custom.hidden) custom.focus();
       }
-      if (ev.target.matches("select[name=index]") && this._details) this._details.id = Number(ev.target.value);
+      if (ev.target.matches("select[name=index]") && this._details) {
+        this._details.id = Number(ev.target.value);
+        ev.target.form.dataset.index = ev.target.value;
+      }
     });
 
     this._messagesEl.addEventListener("click", (ev) => {
