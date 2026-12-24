@@ -159,8 +159,7 @@ For nodes selected as part of the configuration, device triggers and device acti
 Prefer using device actions and triggers in your automation over using (service) actions.
 
 #### Triggers
-There are triggers when messages have been sent or have been received.
-Gateway nodes offer more triggers than other nodes. You can further refine the triggers to only fire when a message was 
+A gateway has triggers for the messages it receives, any other node for the messages it sends. You can further refine the triggers to only fire when a message was 
 sent/received on a particular channel or as direct message.
 
 In the automation, `trigger.event.data` holds the message's `message`, `message_id`, `reply_id` (empty unless it

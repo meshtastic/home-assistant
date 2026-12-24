@@ -93,9 +93,7 @@ async def async_get_triggers(hass: HomeAssistant, device_id: str) -> list:
         triggers.append(trigger)
 
     # Generic Trigger
-    add_trigger(TRIGGER_MESSAGE_SENT)
-    if is_gateway:
-        add_trigger(TRIGGER_MESSAGE_RECEIVED)
+    add_trigger(TRIGGER_MESSAGE_RECEIVED if is_gateway else TRIGGER_MESSAGE_SENT)
 
     # Channel & Direct Message specific triggers
     if is_gateway:
@@ -103,10 +101,8 @@ async def async_get_triggers(hass: HomeAssistant, device_id: str) -> list:
             if entry.domain != DOMAIN:
                 continue
             if entry.original_device_class == MeshtasticDeviceClass.CHANNEL:
-                add_trigger(TRIGGER_CHANNEL_MESSAGE_SENT, entry.entity_id)
                 add_trigger(TRIGGER_CHANNEL_MESSAGE_RECEIVED, entry.entity_id)
             elif entry.original_device_class == MeshtasticDeviceClass.MESSAGES:
-                add_trigger(TRIGGER_DIRECT_MESSAGE_SENT, entry.entity_id)
                 add_trigger(TRIGGER_DIRECT_MESSAGE_RECEIVED, entry.entity_id)
 
     else:
