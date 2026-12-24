@@ -166,6 +166,13 @@ class BluetoothConnection(ClientApiConnection):
             )
             await self._bleak_client.connect()
 
+        try:
+            self._find_characteristics()
+        except BaseException:
+            await self._disconnect()
+            raise
+
+    def _find_characteristics(self) -> None:
         self._ble_meshtastic_service = cast(
             "BleakGATTService | None", self._bleak_client.services[BluetoothConnection.BTM_SERVICE_UUID]
         )
