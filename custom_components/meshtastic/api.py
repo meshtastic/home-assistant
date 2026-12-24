@@ -311,6 +311,16 @@ class MeshtasticApiClient:
         assert channels is not None  # noqa: S101  (iterated immediately; None raised TypeError already)
         return {channel.index: self._interface.channel_id(channel) for channel in channels}
 
+    def get_channels(self) -> tuple[list[Mapping[str, Any]], dict[int, str]] | None:
+        """Return the channels and the id firmware gives each, or None while the gateway is not ready."""
+        channels = self._interface.connected_node_channels()
+        if channels is None:
+            return None
+        return (
+            [self._message_to_dict(channel) for channel in channels],
+            {channel.index: self._interface.channel_id(channel) for channel in channels},
+        )
+
     async def async_get_node_local_config(self) -> dict:
         await self._async_wait_node_ready()
         local_config = self._interface.connected_node_local_config()

@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
@@ -15,6 +17,8 @@ from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_component import DATA_INSTANCES
 
+from custom_components.meshtastic.aiomeshtastic.protobuf import channel_pb2
+from custom_components.meshtastic.api import MeshtasticApiClient
 from custom_components.meshtastic.const import (
     CONF_OPTION_FILTER_NODES,
     CONF_OPTION_NOTIFY_PLATFORM,
@@ -116,6 +120,59 @@ async def test_shared_entities_survive_the_removal_of_a_gateway(
     await hass.async_block_till_done()
 
     assert _entity_ids(hass) == entity_ids
+    assert _available(hass)
+    assert _routes(hass) == {B_NUM: 1}
+
+
+async def test_a_gateway_takes_over_with_the_channels_it_has_now(
+    hass: HomeAssistant, gateways: list[MockConfigEntry]
+) -> None:
+    first, second, _ = gateways
+    await _setup(hass, [first, second])
+    serve_channels(second.runtime_data.client, [channel(1, "Other", DEFAULT_KEY), channel(3, "Alpha", DEFAULT_KEY)])
+
+    assert await hass.config_entries.async_unload(first.entry_id)
+    await hass.async_block_till_done()
+
+    assert _routes(hass) == {B_NUM: 3}
+
+
+def test_the_channels_are_read_without_waiting_for_the_gateway() -> None:
+    channels = [channel_pb2.Channel(index=0, role=channel_pb2.Channel.Role.PRIMARY)]
+    client = object.__new__(MeshtasticApiClient)
+    client._interface = SimpleNamespace(connected_node_channels=lambda: channels, channel_id=lambda _: "LongFast")
+    current, ids = client.get_channels()
+    assert (current[0]["role"], ids) == ("PRIMARY", {0: "LongFast"})
+
+    client._interface.connected_node_channels = lambda: None
+    assert client.get_channels() is None
+
+
+async def test_a_gateway_does_not_bring_back_a_channel_it_no_longer_has(
+    hass: HomeAssistant, gateways: list[MockConfigEntry]
+) -> None:
+    first, second, _ = gateways
+    await _setup(hass, [first, second])
+    serve_channels(second.runtime_data.client, [channel(1, "Other", DEFAULT_KEY)])
+
+    assert await hass.config_entries.async_unload(first.entry_id)
+    await hass.async_block_till_done()
+
+    assert hass.states.get(_entity_ids(hass)[0]).state == STATE_UNAVAILABLE
+
+
+async def test_a_gateway_that_is_not_connected_takes_over_with_the_channels_it_had(
+    hass: HomeAssistant, gateways: list[MockConfigEntry]
+) -> None:
+    first, second, _ = gateways
+    await _setup(hass, [first, second])
+    client = second.runtime_data.client
+    client.get_channels = lambda: None
+    client.async_get_channels.side_effect = asyncio.Event().wait
+
+    await hass.config_entries.async_set_disabled_by(first.entry_id, ConfigEntryDisabler.USER)
+    await hass.async_block_till_done()
+
     assert _available(hass)
     assert _routes(hass) == {B_NUM: 1}
 
