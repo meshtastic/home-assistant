@@ -10,10 +10,13 @@ import asyncio
 import base64
 from typing import TYPE_CHECKING
 
+import pytest
+
 from custom_components.meshtastic.aiomeshtastic import MeshInterface
 from custom_components.meshtastic.aiomeshtastic import interface as interface_module
+from custom_components.meshtastic.aiomeshtastic.errors import MeshGatewayIdentityError
 from custom_components.meshtastic.aiomeshtastic.interface import ConnectionState
-from custom_components.meshtastic.aiomeshtastic.protobuf import channel_pb2, mesh_pb2, portnums_pb2
+from custom_components.meshtastic.aiomeshtastic.protobuf import admin_pb2, channel_pb2, mesh_pb2, portnums_pb2
 
 from .test_interface_reboot import (
     FakeRadio,
@@ -27,7 +30,6 @@ from .test_interface_reboot import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    import pytest
 
 GATEWAY_NUM = 0x11111111
 OTHER_NUM = 0x33333333
@@ -1068,4 +1070,59 @@ async def test_same_key_renumber_pin_is_reported_for_persistence(monkeypatch: py
         assert pinned == [(OTHER_NUM, GATEWAY_KEY)]
         assert interface.expected_gateway_identity == (OTHER_NUM, GATEWAY_KEY)
     finally:
+        await interface.stop()
+
+
+async def test_a_send_during_reconnect_is_held_until_the_identity_is_confirmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the replacement radio's final configuration packet is delayed: a text
+    # sent in that interval must not go out through the unconfirmed radio,
+    # and must fail once it is refused instead of returning success
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = await start_gateway(radio)
+    written: list[mesh_pb2.ToRadio] = []
+    original_send_packet = radio._send_packet
+
+    async def recording_send_packet(packet: bytes) -> bool:
+        written.append(mesh_pb2.ToRadio.FromString(packet))
+        return await original_send_packet(packet)
+
+    radio._send_packet = recording_send_packet  # type: ignore[method-assign]
+    exchange_started = asyncio.Event()
+    release_exchange = asyncio.Event()
+
+    async def delayed_request_config(
+        minimal: bool = False,  # noqa: FBT001, FBT002, ARG001
+        on_packet: object = None,
+    ) -> bool:
+        exchange_started.set()
+        await release_exchange.wait()
+        for packet in gateway_exchange(OTHER_NUM, OTHER_KEY_BYTES):
+            await on_packet(packet)  # type: ignore[operator]
+        return True
+
+    radio.request_config = delayed_request_config  # type: ignore[method-assign]
+    try:
+        reconnect = asyncio.create_task(interface._reconnect_while_running(force=True))
+        await asyncio.wait_for(exchange_started.wait(), timeout=5)
+
+        send = asyncio.create_task(interface.send_text_message("secret"))
+        admin = asyncio.create_task(interface.send_admin_message(GATEWAY_NUM, admin_pb2.AdminMessage(set_time_only=1)))
+        await settle()
+        assert not send.done()
+        assert not admin.done()
+        assert [w for w in written if w.HasField("packet")] == []
+
+        release_exchange.set()
+        await asyncio.wait_for(reconnect, timeout=5)
+        assert interface.identity_refused
+        with pytest.raises(MeshGatewayIdentityError):
+            await asyncio.wait_for(send, timeout=5)
+        with pytest.raises(MeshGatewayIdentityError):
+            await asyncio.wait_for(admin, timeout=5)
+        assert [w for w in written if w.HasField("packet")] == []
+    finally:
+        release_exchange.set()
         await interface.stop()

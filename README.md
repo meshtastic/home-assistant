@@ -212,7 +212,7 @@ On text messages, `hop_start` minus `hop_limit` is the number of hops the messag
 set `hop_start` (it is 0 otherwise). `rx_snr` and `rx_rssi` are as measured by the gateway, `via_mqtt` is true
 when the message came in over MQTT, and `xeddsa_signed` is true only when firmware verified the sender's
 signature. `reply_id` is the `message_id` the message replies to, or empty, and `is_reaction` is true when
-the message is an emoji reaction to that message. `store_forward` is true when the message is a Store & Forward replay of a message the gateway missed; its `message_id` is the original packet id. A replay still fires this flagged event (so Mesh Chat, the logbook and listeners that opt in see it), but it does not fire the device triggers, so an old message cannot run an automation. Deduplication is in memory only: a message already received since the gateway entry started is not fired again when it is replayed, but after a restart or entry reload the same replay can fire again, still flagged. `beacon` holds `message` and, when offered, `offerChannel`, `offerRegion`, `offerPreset` and
+the message is an emoji reaction to that message. `store_forward` is true when the message is a Store & Forward replay of a message the gateway missed; its `message_id` is the original packet id. A replay still fires this flagged event (so Mesh Chat and the logbook see it), but it does not fire the device triggers, so an old message cannot run an automation through a device trigger. That replay guard applies to device triggers only: an automation listening directly to `meshtastic_api_text_message` still receives replays, so filter on `store_forward: false` in the trigger's `event_data.data` (as in the echo examples below) if it should only react to live messages. Deduplication is in memory only: a message already received since the gateway entry started is not fired again when it is replayed, but after a restart or entry reload the same replay can fire again, still flagged. `beacon` holds `message` and, when offered, `offerChannel`, `offerRegion`, `offerPreset` and
 `offerFrequencySlot`.
 
 #### Examples
@@ -311,6 +311,7 @@ the message is an emoji reaction to that message. `store_forward` is true when t
           node:
           channel: 0
         gateway: 3771721320
+        store_forward: false
   conditions: []
   actions:
   - delay:
@@ -334,6 +335,7 @@ the message is an emoji reaction to that message. `store_forward` is true when t
           node: 3771721320
           channel:
         gateway: 3771721320
+        store_forward: false
   conditions: []
   actions:
   - delay:
@@ -373,6 +375,7 @@ trigger:
         xeddsa_signed: true
         reply_id: null
         is_reaction: false
+        store_forward: false
       message_id: 2834221771
 ```
 
