@@ -14,7 +14,7 @@ import probatio as vol
 import pytest
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import callback
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.setup import async_setup_component
@@ -283,6 +283,25 @@ async def test_send_text_action_raises_when_the_chat_cannot_send(hass: HomeAssis
     assert message["text"] == "lost"
     assert message["status"] == "failed"
     assert message["error"] == "radio unreachable"
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    await hass.async_block_till_done()
+
+
+@pytest.mark.usefixtures("fake_api")
+async def test_send_text_action_fails_when_the_radio_took_no_chat_message(hass: HomeAssistant) -> None:
+    entry = _entry({"chat": {"enable": True}})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    entry.runtime_data.client.send_text = AsyncMock(return_value=False)
+
+    with pytest.raises(HomeAssistantError) as error:
+        await hass.services.async_call(DOMAIN, "send_text", {"text": "lost", "ack": False}, blocking=True)
+    await hass.async_block_till_done()
+
+    assert error.value.translation_key == "message_not_sent"
+    assert hass.data[DATA_CHAT][entry.entry_id].history("channel:0")[-1]["status"] == "failed"
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()

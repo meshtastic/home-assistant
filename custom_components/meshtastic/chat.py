@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 import probatio as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
@@ -1026,7 +1027,10 @@ class MeshtasticChat:
             if handed_over is not None and not handed_over.done():
                 handed_over.set_exception(e)
             return
-        _handed_over()
+        if want_ack or sent:
+            _handed_over()
+        elif handed_over is not None and not handed_over.done():
+            handed_over.set_exception(HomeAssistantError(translation_domain=DOMAIN, translation_key="message_not_sent"))
 
         if not want_ack:
             # no delivery tracking: the message counts as sent once the mesh has taken it
