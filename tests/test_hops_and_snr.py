@@ -1,0 +1,121 @@
+# SPDX-FileCopyrightText: 2026 Meshtastic Home Assistant contributors
+#
+# SPDX-License-Identifier: MIT
+
+"""Hops, SNR and the MQTT mark of a node follow its packets, by the rules of NodeDB::updateFrom in the firmware."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from custom_components.meshtastic.aiomeshtastic import MeshInterface
+from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2
+
+from .conftest import GATEWAY_NUM, PEER_NUM
+from .test_interface_reboot import FakeRadio, collect_node_updates, node_packet, settle
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+NOW = int(time.time())
+MY_INFO = mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM))
+
+
+def text(from_id: int = PEER_NUM, *, bitfield: int | None = None, **fields: Any) -> mesh_pb2.FromRadio:
+    from_radio = mesh_pb2.FromRadio(packet=mesh_pb2.MeshPacket(**{"rx_time": NOW, **fields}))
+    setattr(from_radio.packet, "from", from_id)
+    if not from_radio.packet.encrypted:
+        from_radio.packet.decoded.portnum = portnums_pb2.PortNum.TEXT_MESSAGE_APP
+        from_radio.packet.decoded.payload = b"hi"
+        if bitfield is not None:
+            from_radio.packet.decoded.bitfield = bitfield
+    return from_radio
+
+
+@pytest.fixture
+async def radio() -> FakeRadio:
+    peer = node_packet(PEER_NUM, "Peer")
+    peer.node_info.hops_away = 1
+    peer.node_info.snr = 5.5
+    radio = FakeRadio()
+    radio.config_stream_packets = [[MY_INFO, node_packet(GATEWAY_NUM, "Gateway"), peer]]
+    return radio
+
+
+@pytest.fixture
+async def interface(radio: FakeRadio) -> AsyncIterator[MeshInterface]:
+    interface = MeshInterface(connection=radio, enable_mqtt_proxy=False)
+    await interface.start()
+    await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+    yield interface
+    await interface.stop()
+
+
+@pytest.mark.parametrize(
+    ("packet", "hops"),
+    [
+        (text(hop_start=5, hop_limit=2), 3),
+        (text(hop_start=3, hop_limit=3), 0),
+        (text(hop_start=0, hop_limit=0, bitfield=0), 0),
+        (text(hop_start=0, hop_limit=0), 1),
+        (text(hop_start=0, hop_limit=3), 1),
+        (text(hop_start=2, hop_limit=3), 1),
+        (text(hop_start=5, hop_limit=2, encrypted=b"x"), 1),
+    ],
+    ids=["relayed", "direct", "direct-zero-hop", "old-firmware", "old-firmware-limit", "invalid", "encrypted"],
+)
+async def test_hops_follow_a_packet_that_tells_them(
+    radio: FakeRadio, interface: MeshInterface, packet: mesh_pb2.FromRadio, hops: int
+) -> None:
+    updates = collect_node_updates(interface)
+
+    radio.receive(packet)
+    await settle()
+
+    assert interface.nodes()[PEER_NUM]["hopsAway"] == hops
+    assert updates[-1][1]["hopsAway"] == hops
+
+
+async def test_snr_is_kept_when_a_packet_has_none(radio: FakeRadio, interface: MeshInterface) -> None:
+    radio.receive(text(via_mqtt=True))
+    await settle()
+    assert interface.nodes()[PEER_NUM]["snr"] == 5.5
+    assert interface.nodes()[PEER_NUM]["viaMqtt"] is True
+
+    radio.receive(text(rx_snr=-2.25))
+    await settle()
+    assert interface.nodes()[PEER_NUM]["snr"] == -2.25
+    assert interface.nodes()[PEER_NUM]["viaMqtt"] is False
+
+
+async def test_hops_follow_a_packet_the_gateway_could_not_timestamp(radio: FakeRadio, interface: MeshInterface) -> None:
+    updates = collect_node_updates(interface)
+
+    radio.receive(text(rx_time=0, hop_start=5, hop_limit=2))
+    radio.receive(text(rx_time=0, hop_start=5, hop_limit=2))
+    await settle()
+
+    assert interface.nodes()[PEER_NUM]["hopsAway"] == 3
+    assert "lastHeard" not in interface.nodes()[PEER_NUM]
+    assert len(updates) == 1
+
+
+async def test_the_gateway_has_no_hops_to_itself(radio: FakeRadio, interface: MeshInterface) -> None:
+    radio.receive(text(GATEWAY_NUM, hop_start=3, hop_limit=3, rx_snr=1))
+    await settle()
+
+    node = interface.nodes()[GATEWAY_NUM]
+    assert node["lastHeard"] == NOW
+    assert not {"hopsAway", "snr", "viaMqtt"} & node.keys()
+
+
+async def test_hops_of_a_packet_during_a_reconnect_are_kept(radio: FakeRadio, interface: MeshInterface) -> None:
+    radio.config_stream_packets = [[MY_INFO, text(hop_start=5, hop_limit=2)]]
+
+    await interface._reconnect_while_running(force=True)
+
+    assert interface.nodes()[PEER_NUM]["hopsAway"] == 3
