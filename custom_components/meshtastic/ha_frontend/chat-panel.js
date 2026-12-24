@@ -611,6 +611,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (this._hass && this._initialized && !this._unsubscribe) {
       this._subscribe();
       this._loadGateways();
+      this._reloadConversations();
     }
     this._addReadyListener();
     this._startRefresh();
@@ -631,7 +632,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (this._onReady || !this._hass || !this._initialized) return;
     this._onReady = () => {
       this._loadGateways();
-      this._reloadOpenConversation();
+      this._reloadConversations();
     };
     this._hass.connection.addEventListener("ready", this._onReady);
   }
@@ -795,7 +796,10 @@ class MeshtasticChatPanel extends HTMLElement {
     }
   }
 
-  async _reloadOpenConversation() {
+  // reload the open conversation; the others are loaded again when they are opened
+  async _reloadConversations() {
+    const open = `${this._entryId}|${this._conversation}`;
+    for (const key of [...this._messages.keys()]) if (key !== open) this._messages.delete(key);
     if (!this._entryId || !this._conversation) return;
     await this._loadHistory(this._entryId, this._conversation);
     this._renderMessages({ stickToBottom: true });
