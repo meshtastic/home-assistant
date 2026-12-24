@@ -34,6 +34,11 @@ if TYPE_CHECKING:
 PARALLEL_UPDATES = 0
 
 
+def _is_powered(battery_level: int | None) -> bool | None:
+    """Return whether a node runs on external power, which it reports as a battery level above 100 %."""
+    return None if battery_level is None else battery_level > 100  # noqa: PLR2004
+
+
 def _build_binary_sensors(
     nodes: Mapping[int, Mapping[str, Any]], runtime_data: MeshtasticData
 ) -> Iterable[MeshtasticBinarySensor]:
@@ -50,8 +55,8 @@ def _build_binary_sensors(
                     device.coordinator.data[device.node_id].get("deviceMetrics", {}).get("batteryLevel", None)
                     is not None
                 ),
-                value_fn=lambda device: (
-                    device.coordinator.data[device.node_id].get("deviceMetrics", {}).get("batteryLevel", 0) > 100  # noqa: PLR2004
+                value_fn=lambda device: _is_powered(
+                    device.coordinator.data[device.node_id].get("deviceMetrics", {}).get("batteryLevel")
                 ),
             ),
             gateway=gateway,
@@ -96,7 +101,7 @@ async def async_setup_entry(
 
 @dataclass(frozen=True, kw_only=True)
 class MeshtasticBinarySensorEntityDescription(BinarySensorEntityDescription):
-    value_fn: Callable[[MeshtasticBinarySensor], bool]
+    value_fn: Callable[[MeshtasticBinarySensor], bool | None]
     exists_fn: Callable[[MeshtasticBinarySensor], bool]
 
 
