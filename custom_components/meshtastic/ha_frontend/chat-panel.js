@@ -788,10 +788,11 @@ class MeshtasticChatPanel extends HTMLElement {
     if (before) request.before = before;
     try {
       const messages = await this._hass.callWS(request);
+      if (before && !this._messages.has(key)) return;
       const existing = before ? this._messages.get(key) || [] : [];
       this._messages.set(key, [...messages, ...existing]);
     } catch (err) {
-      this._messages.set(key, this._messages.get(key) || []);
+      if (!before || this._messages.has(key)) this._messages.set(key, this._messages.get(key) || []);
       this._showError(errorText(err));
     }
   }
