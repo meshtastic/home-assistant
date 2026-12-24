@@ -66,18 +66,27 @@ class Packet[T]:
     def hop_limit(self) -> int | None:
         return self.mesh_packet.hop_limit if self.mesh_packet is not None else None
 
-    @cached_property
+    @property
     def app_payload(self) -> Any:
         """Return the decoded payload, or None when its port is not handled or the payload is malformed."""
+        return self._decoded_payload[0]
+
+    @property
+    def is_malformed(self) -> bool:
+        """Return whether the port is handled but the payload does not decode."""
+        return self._decoded_payload[1]
+
+    @cached_property
+    def _decoded_payload(self) -> tuple[Any, bool]:
         data = self.data
         if data is None or data.portnum is None:
-            return None
+            return None, False
 
         try:
-            return self._decode_app_payload(data)
+            return self._decode_app_payload(data), False
         except (DecodeError, UnicodeDecodeError):
             self._logger.debug("Malformed payload from %s on port %s", self.from_id, data.portnum)
-            return None
+            return None, True
 
     def _decode_app_payload(self, data: mesh_pb2.Data) -> Any:  # noqa: PLR0911
         port_num = data.portnum

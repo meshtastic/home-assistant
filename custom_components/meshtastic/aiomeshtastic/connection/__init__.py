@@ -375,8 +375,8 @@ class ClientApiConnection:
             if packet.data is None or packet.data.request_id != to_radio.packet.id:
                 continue
 
-            if packet.app_payload is None:
-                self._logger.debug("Ignoring a reply without a usable payload")
+            if packet.is_malformed:
+                self._logger.debug("Ignoring a malformed reply")
                 continue
 
             if packet.data.portnum == portnums_pb2.PortNum.ROUTING_APP:

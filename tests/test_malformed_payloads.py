@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import TYPE_CHECKING
 
 import pytest
@@ -165,3 +166,29 @@ async def test_a_malformed_response_is_skipped_for_the_real_one(
     ]
 
     assert await interface.request_telemetry(PEER_NUM, TelemetryType.DEVICE_METRICS, timeout=2) == telemetry
+
+
+async def test_a_response_on_a_port_that_is_not_decoded_is_still_returned(
+    interface: MeshInterface, radio: AnsweringRadio
+) -> None:
+    radio.replies = [(portnums_pb2.PortNum.PRIVATE_APP, b"\xff")]
+
+    response = await asyncio.wait_for(
+        interface._connection.send_mesh_packet(PEER_NUM, b"question", want_response=True), 2
+    )
+
+    assert response.data.payload == b"\xff"
+
+
+async def test_a_malformed_admin_payload_is_not_logged(
+    interface: MeshInterface, radio: AnsweringRadio, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    texts = collect_texts(interface)
+
+    radio.receive(payload_packet(portnums_pb2.PortNum.ADMIN_APP, b"\x0a\xffhunter2"))
+    radio.receive(payload_packet(TEXT_PORT, b"next"))
+
+    assert await asyncio.wait_for(texts.get(), 2) == "next"
+    assert "Packet has no payload" in caplog.text
+    assert "hunter2" not in caplog.text
