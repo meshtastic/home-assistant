@@ -577,6 +577,8 @@ class MeshtasticChatPanel extends HTMLElement {
     this._mapStates = null;
     this._mapView = null; // { data, focus, filter, element } while the full map is shown
     this._tooltipTimer = null;
+    this._drafts = new Map(); // `${entryId}|${conversation}` -> text that is not sent yet
+    this._draftKey = null; // the conversation that the text box belongs to
     this._reply = null; // { entryId, conversation, id, name, text } while a message is being answered
   }
 
@@ -994,9 +996,14 @@ class MeshtasticChatPanel extends HTMLElement {
         cached.push(message);
         if (stillOpen) this._renderMessages({ stickToBottom: true });
       }
-      if (stillOpen && this._textarea.value === draft) {
-        this._textarea.value = "";
-        this._autoGrow();
+      const draftKey = `${gateway.entry_id}|${conversation}`;
+      if (draftKey === this._draftKey) {
+        if (this._textarea.value === draft) {
+          this._textarea.value = "";
+          this._autoGrow();
+        }
+      } else if (this._drafts.get(draftKey) === draft) {
+        this._drafts.delete(draftKey);
       }
       if (this._reply === reply) this._cancelReply();
     } catch (err) {
@@ -1591,6 +1598,16 @@ class MeshtasticChatPanel extends HTMLElement {
     this._errorTimer = window.setTimeout(() => {
       target.hidden = true;
     }, 8000);
+  }
+
+  // keep the text box of each conversation apart, so a message can't end up in another one
+  _showDraft() {
+    const key = `${this._entryId}|${this._conversation}`;
+    if (key === this._draftKey) return;
+    if (this._draftKey) this._drafts.set(this._draftKey, this._textarea.value);
+    this._draftKey = key;
+    this._textarea.value = this._drafts.get(key) || "";
+    this._autoGrow();
   }
 
   _autoGrow() {
@@ -2314,6 +2331,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _renderThread({ keepScroll = false } = {}) {
     if (!this._headerEl) return;
+    this._showDraft();
     const gateway = this._gateway();
     const info = this._conversationInfo(gateway, this._conversation);
 
