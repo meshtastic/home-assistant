@@ -1875,7 +1875,7 @@ class MeshInterface:
     def _channel_identity(self, index: int) -> tuple[str, bytes] | None:
         for channel in self._connected_node_channels or []:
             if channel.index == index:
-                return channel.settings.name, channel.settings.psk
+                return self.channel_id(channel), channel.settings.psk
         return None
 
     async def _wait_for_current_channels(self, index: int) -> None:
