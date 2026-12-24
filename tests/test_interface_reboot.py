@@ -859,6 +859,75 @@ async def test_live_fields_follow_the_announced_key_across_the_reconnect(
         await interface.stop()
 
 
+@pytest.mark.parametrize("announces_first", [True, False])
+async def test_saved_live_fields_keep_their_original_owner_across_a_dump_overwrite(*, announces_first: bool) -> None:
+    """A later dump record for another peer must not re-own fields live traffic already saved."""
+    first_exchange = [
+        mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+        node_packet(0x1111, "Gateway"),
+    ]
+    if not announces_first:
+        first_exchange.append(node_packet(0x8888, "Peer B", public_key=b"\x02" * 32))
+    radio = FakeRadio()
+    radio.incomplete_config_requests = 1
+    radio.config_stream_packets = [
+        first_exchange,
+        # the completed retry identifies Peer B at the number, with no position
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            node_packet(0x8888, "Peer B", public_key=b"\x02" * 32),
+        ],
+    ]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    await interface.start()
+    try:
+        for _ in range(500):
+            if 0x1111 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        assert not interface._connected_node_ready.is_set()
+
+        # Peer B is heard live while the exchange is still unfinished, then a
+        # later record from that exchange reports Peer A at the same number
+        # and overwrites the database key
+        if announces_first:
+            radio.receive(announcement_packet(0x8888, "Peer B", rx_time=123456, public_key=b"\x02" * 32))
+            for _ in range(500):
+                if 0x8888 in interface._node_database:
+                    break
+                await asyncio.sleep(0.01)
+            await settle()
+        radio.receive(position_packet(0x8888, 123457))
+        for _ in range(500):
+            if "position" in interface._node_database.get(0x8888, {}):
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        assert interface._node_database[0x8888]["position"]["latitudeI"] == 481_370_000
+        radio.receive(node_packet(0x8888, "Peer A", public_key=b"\x01" * 32))
+        for _ in range(500):
+            if interface._node_database.get(0x8888, {}).get("user", {}).get("longName") == "Peer A":
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        assert interface._node_database[0x8888]["user"]["longName"] == "Peer A"
+
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        # the retry confirms Peer B, so the position and receipt fields it
+        # sent live are still its own, not discarded as Peer A's
+        record = interface._node_database[0x8888]
+        assert record["user"]["longName"] == "Peer B"
+        assert record["position"]["latitudeI"] == 481_370_000
+        assert record["lastHeard"] == 123457
+    finally:
+        await interface.stop()
+
+
 async def test_reconnect_retries_an_incomplete_config_exchange_before_reporting_connected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
