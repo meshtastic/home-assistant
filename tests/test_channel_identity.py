@@ -228,6 +228,48 @@ async def test_an_entity_from_an_earlier_version_keeps_its_slot(
     assert hass.states.get(family).attributes["index"] == 2
 
 
+def _forget_channel(hass: HomeAssistant, name: str, **changes: Any) -> str:
+    """Make the entity of a channel one from an earlier version, which did not keep the channel."""
+    registry = er.async_get(hass)
+    entity_id = channel_entity(hass, name)
+    registry.async_update_entity_options(entity_id, DOMAIN, None)
+    if changes:
+        registry.async_update_entity(entity_id, **changes)
+    return entity_id
+
+
+async def test_a_disabled_entity_from_an_earlier_version_moves_with_its_channel_too(
+    hass: HomeAssistant, fake_client: FakeClient, gateway: MockConfigEntry
+) -> None:
+    registry = er.async_get(hass)
+    family = registry.async_get(channel_entity(hass, "family"))
+    public = registry.async_get(_forget_channel(hass, "public", disabled_by=er.RegistryEntryDisabler.USER))
+    await reload(hass, gateway)
+
+    set_channels(fake_client, MAIN, PUBLIC, FAMILY)
+    await reload(hass, gateway)
+
+    assert registry.async_get(family.entity_id).unique_id == public.unique_id
+    assert registry.async_get(public.entity_id).unique_id == family.unique_id
+
+
+async def test_a_channel_keeps_its_entity_when_it_moves_to_the_slot_of_a_forgotten_one(
+    hass: HomeAssistant, fake_client: FakeClient, gateway: MockConfigEntry
+) -> None:
+    registry = er.async_get(hass)
+    family = channel_entity(hass, "family")
+    public = registry.async_get(_forget_channel(hass, "public"))
+    set_channels(fake_client, MAIN, FAMILY)
+    await reload(hass, gateway)
+
+    set_channels(fake_client, MAIN, None, FAMILY)
+    await reload(hass, gateway)
+
+    assert registry.async_get(family).unique_id == public.unique_id
+    assert registry.async_get(public.entity_id) is None
+    assert hass.states.get(family).attributes["index"] == 2
+
+
 @pytest.mark.usefixtures("gateway")
 async def test_the_channel_key_is_not_stored(hass: HomeAssistant) -> None:
     entry = er.async_get(hass).async_get(channel_entity(hass, "family"))

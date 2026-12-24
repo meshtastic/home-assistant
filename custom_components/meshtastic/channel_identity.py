@@ -92,6 +92,9 @@ def async_follow_moved_channels(
 
     An entity whose slot was taken over by another channel is removed, so that channel gets an entity of its own. It
     is given another unique id first, because Home Assistant restores a removed entity when its unique id returns.
+
+    An entity without a stored channel, from an earlier version, stands for the channel in its slot unless another
+    entity is known to. Channels are stored for disabled entities as well, which are never added.
     """
     registry = er.async_get(hass)
     prefix = GatewayChannelEntity.build_unique_id(entry_id, gateway_num, 0).removesuffix("0")
@@ -101,14 +104,17 @@ def async_follow_moved_channels(
         if entry.domain != DOMAIN or not entry.unique_id.startswith(prefix):
             continue
         index = int(entry.unique_id.removeprefix(prefix))
+        entity_ids[index] = entry.entity_id
         options: Mapping[str, Any] = entry.options.get(DOMAIN, {})
-        stored = options.get(ENTITY_OPTION_CHANNEL)
-        if (identity := ChannelIdentity(**stored) if stored else current.get(index)) is not None:
-            entity_ids[index] = entry.entity_id
-            known[index] = identity
+        if stored := options.get(ENTITY_OPTION_CHANNEL):
+            known[index] = ChannelIdentity(**stored)
+
+    slots = follow_channels(known, current)
+    taken = set(slots.values())
+    slots.update({index: None if index in taken else index for index in entity_ids if index not in known})
 
     moved = {}
-    for index, slot in follow_channels(known, current).items():
+    for index, slot in slots.items():
         if slot is None:
             if index in current:
                 unique_id = GatewayChannelEntity.build_unique_id(entry_id, gateway_num, index)
@@ -120,3 +126,7 @@ def async_follow_moved_channels(
         registry.async_update_entity(entity_id, new_unique_id=f"{unique_id}_moving")
     for entity_id, unique_id in moved.items():
         registry.async_update_entity(entity_id, new_unique_id=unique_id)
+    for index, slot in slots.items():
+        if slot is not None and slot in current:
+            channel = {ENTITY_OPTION_CHANNEL: current[slot]._asdict()}
+            registry.async_update_entity_options(entity_ids[index], DOMAIN, channel)
