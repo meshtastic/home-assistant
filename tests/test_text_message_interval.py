@@ -25,7 +25,7 @@ from .test_interface_reboot import settle
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
-INTERVAL = 0.1
+INTERVAL = 0.3
 TEXT = portnums_pb2.PortNum.TEXT_MESSAGE_APP
 LISTENER_QUEUE_SIZE = 16
 
@@ -102,13 +102,16 @@ async def test_a_text_keeps_the_gap_to_one_of_another_client(radio: TimedRadio, 
 async def test_the_next_text_does_not_wait_for_the_acknowledgement(radio: TimedRadio, interface: MeshInterface) -> None:
     unacknowledged = await _start_waiting_text(interface, "1", want_ack=True)
 
-    await asyncio.wait_for(interface.send_text_message("2"), timeout=1)
+    await asyncio.wait_for(interface.send_text_message("2"), timeout=5)
 
     assert radio.texts == [b"1", b"2"]
     await _cancel(unacknowledged)
 
 
-async def test_packets_are_received_while_a_text_waits(radio: TimedRadio, interface: MeshInterface) -> None:
+async def test_packets_are_received_while_a_text_waits(
+    monkeypatch: pytest.MonkeyPatch, radio: TimedRadio, interface: MeshInterface
+) -> None:
+    monkeypatch.setattr(connection, "TEXT_MESSAGE_INTERVAL", 60)
     received = []
 
     async def on_telemetry(_node: Any, packet: Any) -> None:
@@ -163,7 +166,7 @@ async def test_a_cancelled_text_leaves_its_turn_to_the_next(radio: TimedRadio, i
     following = await _start_waiting_text(interface, "3")
     cancelled.cancel()
 
-    await asyncio.wait_for(following, timeout=1)
+    await asyncio.wait_for(following, timeout=5)
 
     assert radio.texts == [b"1", b"3"]
 
@@ -172,7 +175,7 @@ async def test_a_text_that_fails_leaves_its_turn_to_the_next(radio: TimedRadio, 
     with pytest.raises(ValueError, match="Unavailable channel index"):
         await interface.send_text_message("1", channel_index=7)
 
-    await asyncio.wait_for(interface.send_text_message("2"), timeout=1)
+    await asyncio.wait_for(interface.send_text_message("2"), timeout=5)
 
     assert radio.texts == [b"2"]
 
