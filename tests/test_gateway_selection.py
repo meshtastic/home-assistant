@@ -27,7 +27,7 @@ from custom_components.meshtastic.const import (
 )
 from custom_components.meshtastic.entity import GatewayChannelEntity
 
-from .conftest import GATEWAY_NUM, FakeClient, make_entry, make_node
+from .conftest import GATEWAY_NUM, PEER_NUM, FakeClient, make_entry, make_node
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -203,7 +203,7 @@ async def test_a_channel_entity_of_another_gateway_than_from_is_refused(
     gateway_b.client.send_text.assert_not_awaited()
 
 
-@pytest.mark.parametrize("from_id", ["sensor.gateway_b", "Gateway B", ""])
+@pytest.mark.parametrize("from_id", ["sensor.gateway_b", "Gateway B"])
 async def test_an_unknown_from_is_refused(hass: HomeAssistant, gateways: tuple[Gateway, Gateway], from_id: str) -> None:
     gateway_a, gateway_b = gateways
 
@@ -211,6 +211,67 @@ async def test_an_unknown_from_is_refused(hass: HomeAssistant, gateways: tuple[G
         await send_text(hass, **{"from": from_id})
 
     assert error.value.translation_key == "device_not_found"
+    gateway_a.client.send_text.assert_not_awaited()
+    gateway_b.client.send_text.assert_not_awaited()
+
+
+@pytest.mark.parametrize("is_entity", [True, False])
+async def test_an_unknown_from_is_ignored_with_a_single_gateway(
+    hass: HomeAssistant,
+    fake_client: FakeClient,
+    entry: MockConfigEntry,
+    caplog: pytest.LogCaptureFixture,
+    *,
+    is_entity: bool,
+) -> None:
+    fake_client.send_text = AsyncMock(return_value=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    peer = dr.async_get(hass).async_get_device_by_identifier((DOMAIN, str(PEER_NUM)), entry.entry_id)
+    from_id = er.async_entries_for_device(er.async_get(hass), peer.id)[0].entity_id if is_entity else "Gateway B"
+
+    await send_text(hass, **{"from": from_id})
+
+    fake_client.send_text.assert_awaited_once()
+    assert f"Ignoring '{from_id}' as the sender" in caplog.text
+
+
+@pytest.mark.parametrize("from_id", ["", " "])
+async def test_an_empty_from_is_like_none(hass: HomeAssistant, gateways: tuple[Gateway, Gateway], from_id: str) -> None:
+    gateway_a, gateway_b = gateways
+
+    await send_text(hass, **{"from": from_id})
+    gateway_a.client.send_text.assert_awaited_once()
+    gateway_b.client.send_text.assert_not_awaited()
+
+    await send_text(hass, to=gateway_b.device_id(hass, PEER_B_NUM), **{"from": from_id})
+    gateway_a.client.send_text.assert_awaited_once()
+    gateway_b.client.send_text.assert_awaited_once()
+
+
+async def test_an_entity_of_a_gateway_in_from_selects_it(
+    hass: HomeAssistant, gateways: tuple[Gateway, Gateway]
+) -> None:
+    gateway_a, gateway_b = gateways
+
+    await send_text(hass, **{"from": gateway_b.channel_entity_id(hass)})
+
+    gateway_a.client.send_text.assert_not_awaited()
+    gateway_b.client.send_text.assert_awaited_once()
+
+
+async def test_an_entity_of_another_node_in_from_is_refused(
+    hass: HomeAssistant, gateways: tuple[Gateway, Gateway]
+) -> None:
+    gateway_a, gateway_b = gateways
+    peer_id = gateway_b.device_id(hass, PEER_B_NUM)
+    entity = er.async_entries_for_device(er.async_get(hass), peer_id)[0]
+
+    with pytest.raises(ServiceValidationError) as error:
+        await send_text(hass, **{"from": entity.entity_id})
+
+    assert error.value.translation_key == "no_gateway_for_request"
     gateway_a.client.send_text.assert_not_awaited()
     gateway_b.client.send_text.assert_not_awaited()
 
