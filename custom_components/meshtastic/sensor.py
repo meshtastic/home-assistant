@@ -831,7 +831,7 @@ def _build_environment_metrics_sensors(
 
             # deprecated in favor of power metrics
             add_sensor("voltage", SensorDeviceClass.VOLTAGE, UnitOfElectricPotential.VOLT)
-            add_sensor("current", SensorDeviceClass.CURRENT, UnitOfElectricCurrent.AMPERE)
+            add_sensor("current", SensorDeviceClass.CURRENT, UnitOfElectricCurrent.MILLIAMPERE)
 
             add_sensor(
                 "rainfall1h", SensorDeviceClass.PRECIPITATION_INTENSITY, UnitOfVolumetricFlux.MILLIMETERS_PER_HOUR
