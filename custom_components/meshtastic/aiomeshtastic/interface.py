@@ -1390,6 +1390,22 @@ class MeshInterface:
 
         return packet
 
+    @staticmethod
+    def _has_reading(payload: object) -> bool:
+        """
+        Return False for a position without coordinates or telemetry without values, as in a request for them.
+
+        Environment telemetry without values counts as a reading: its sensors are gone.
+        """
+        if isinstance(payload, mesh_pb2.Position):
+            return payload.HasField("latitude_i") and payload.HasField("longitude_i")
+        if isinstance(payload, telemetry_pb2.Telemetry):
+            variant = payload.WhichOneof("variant")
+            return variant == "environment_metrics" or (
+                variant is not None and bool(getattr(payload, variant).ListFields())
+            )
+        return True
+
     async def _apply_mesh_packet_state(self, packet: Packet[Any], *, notify: bool) -> None:
         """
         Fold a mesh packet's node state (telemetry, position, announcement) into the database.
@@ -1398,6 +1414,9 @@ class MeshInterface:
         whole staged exchange and then notifies once per changed node, so
         notifying here too would report the same node twice.
         """
+        if not self._has_reading(packet.app_payload):
+            return
+
         node_id = int(cast("int", packet.from_id))
         if packet.port_num == portnums_pb2.PortNum.TELEMETRY_APP:
             updates: dict[str, Any] = json_format.MessageToDict(packet.app_payload)
