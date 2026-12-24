@@ -263,6 +263,8 @@ async def test_only_replayed_text_packets_do_not_refresh_sender_last_heard() -> 
     old = 1_700_000_000
     interface._node_database = {PEER_NUM: {"num": PEER_NUM, "lastHeard": old, "user": {"id": f"!{PEER_NUM:08x}"}}}
     interface._app_listeners = defaultdict(list)
+    interface._config_snapshot_unconfirmed = False
+    interface._unconfirmed_live_nodes = {}
 
     async def send(portnum: int, payload: bytes, rx_time: int, packet_id: int) -> None:
         mesh_packet = mesh_pb2.MeshPacket(

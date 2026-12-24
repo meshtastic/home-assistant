@@ -141,6 +141,16 @@ def telemetry_packet(from_id: int, rx_time: int, battery_level: int = 87) -> mes
     return packet
 
 
+def announcement_packet(from_id: int, long_name: str, rx_time: int = 123456) -> mesh_pb2.FromRadio:
+    packet = mesh_pb2.FromRadio()
+    mesh_packet = packet.packet
+    mesh_packet.__setattr__("from", from_id)
+    mesh_packet.rx_time = rx_time
+    mesh_packet.decoded.portnum = portnums_pb2.PortNum.NODEINFO_APP
+    mesh_packet.decoded.payload = mesh_pb2.User(id=f"!{from_id:08x}", long_name=long_name).SerializeToString()
+    return packet
+
+
 def position_packet(from_id: int, rx_time: int) -> mesh_pb2.FromRadio:
     packet = mesh_pb2.FromRadio()
     mesh_packet = packet.packet
@@ -429,6 +439,234 @@ async def test_an_incomplete_config_exchange_after_a_reboot_is_retried_not_publi
         assert ConnectionState.FAILED in states
         assert states.count(ConnectionState.CONNECTED) == 1
         assert states[-1] == ConnectionState.CONNECTED
+    finally:
+        await interface.stop()
+
+
+async def test_a_peer_from_an_interrupted_startup_exchange_does_not_survive_the_retry() -> None:
+    """Peer A is only in the dropped startup exchange, so the completed retry must not publish it. Simulated."""
+    radio = FakeRadio()
+    radio.incomplete_config_requests = 1
+    radio.config_stream_packets = [
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            node_packet(0x3333, "Peer A"),
+        ],
+        # the completed retry carries only Peer B and the gateway
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            node_packet(0x4444, "Peer B"),
+        ],
+    ]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    events = collect_node_updates(interface)
+    await interface.start()
+    try:
+        for _ in range(500):
+            if 0x3333 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        assert 0x3333 in interface._node_database
+        assert not interface._connected_node_ready.is_set()
+        events.clear()
+
+        # the stream drops before config_complete_id; the reconnect that
+        # follows completes its own exchange with Peer B only
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        assert set(interface._node_database) == {0x1111, 0x4444}
+        assert interface._node_database[0x4444]["user"]["longName"] == "Peer B"
+        assert [node_id for node_id, _ in events] == [0x1111, 0x4444]
+        assert radio.config_requests == 2
+    finally:
+        await interface.stop()
+
+
+async def test_a_peer_from_an_interrupted_exchange_after_a_reboot_does_not_survive_the_retry() -> None:
+    """The first exchange after a reboot drops with Peer A in it; the completed retry must not publish it."""
+    radio = FakeRadio()
+    radio.config_stream_packets = [
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+        ]
+    ]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    events = collect_node_updates(interface)
+    await interface.start()
+    try:
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+        events.clear()
+
+        radio.incomplete_config_requests = 1
+        radio.config_stream_packets = [
+            [
+                mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+                node_packet(0x1111, "Gateway"),
+                node_packet(0x3333, "Peer A"),
+            ],
+            # the completed retry carries only Peer B and the gateway
+            [
+                mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+                node_packet(0x1111, "Gateway"),
+                node_packet(0x4444, "Peer B"),
+            ],
+        ]
+        radio.receive(mesh_pb2.FromRadio(rebooted=True))
+
+        for _ in range(500):
+            if 0x3333 in interface._node_database and not interface._connected_node_ready.is_set():
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        assert 0x3333 in interface._node_database
+        assert not interface._connected_node_ready.is_set()
+        events.clear()
+
+        # the stream drops before config_complete_id; the reconnect that
+        # follows completes its own exchange with Peer B only
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        for _ in range(500):
+            if interface.connection_state == ConnectionState.CONNECTED:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+
+        assert set(interface._node_database) == {0x1111, 0x4444}
+        assert interface._node_database[0x4444]["user"]["longName"] == "Peer B"
+        assert [node_id for node_id, _ in events] == [0x1111, 0x4444]
+        assert radio.config_requests == 3
+        assert interface.connection_state == ConnectionState.CONNECTED
+    finally:
+        await interface.stop()
+
+
+async def test_a_completed_exchange_with_a_delayed_write_survives_the_reconnect() -> None:
+    """The completion is processed before the config write returns, so its peers are confirmed, not discarded."""
+    radio = FakeRadio()
+    radio.config_stream_packets = [
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            node_packet(0x3333, "Peer A"),
+        ],
+        # the reconnect exchange carries only Peer B and the gateway
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            node_packet(0x4444, "Peer B"),
+        ],
+    ]
+    # the radio answers the first config request in full, completion included,
+    # but the write itself does not return until the test releases it
+    write_gate = asyncio.Event()
+    send_packet = radio._send_packet
+    delayed_writes = 1
+
+    async def delayed_send_packet(packet: bytes) -> bool:
+        nonlocal delayed_writes
+        sent = await send_packet(packet)
+        if delayed_writes and mesh_pb2.ToRadio.FromString(packet).HasField("want_config_id"):
+            delayed_writes -= 1
+            await write_gate.wait()
+        return sent
+
+    radio._send_packet = delayed_send_packet  # type: ignore[method-assign]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    await interface.start()
+    try:
+        for _ in range(500):
+            if 0x3333 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        assert 0x3333 in interface._node_database
+        # the startup coroutine is still stuck in the write, so readiness has
+        # not been signalled even though the exchange completed
+        assert not interface._connected_node_ready.is_set()
+
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        # Peer A came from a completed exchange, so the reconnect commit
+        # merges Peer B into that snapshot instead of discarding it
+        assert set(interface._node_database) == {0x1111, 0x3333, 0x4444}
+        assert radio.config_requests == 2
+    finally:
+        write_gate.set()
+        await settle()
+        await interface.stop()
+
+
+async def test_live_peers_from_an_interrupted_exchange_survive_the_reconnect() -> None:
+    """Live traffic is not exchange state: only the peer the dropped exchange alone reported is discarded."""
+    radio = FakeRadio()
+    radio.incomplete_config_requests = 1
+    radio.config_stream_packets = [
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            node_packet(0x3333, "Peer A"),
+            node_packet(0x6666, "Peer D"),
+            node_packet(0x7777, "Peer E"),
+        ],
+        # the completed retry carries only Peer B and the gateway
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            node_packet(0x4444, "Peer B"),
+        ],
+    ]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    events = collect_node_updates(interface)
+    await interface.start()
+    try:
+        for _ in range(500):
+            if 0x3333 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        assert not interface._connected_node_ready.is_set()
+
+        # live mesh traffic while the exchange is still unfinished: an
+        # announcement creates its peer, telemetry and a text update peers
+        # the exchange reported
+        radio.receive(announcement_packet(0x5555, "Live Peer"))
+        radio.receive(telemetry_packet(0x6666, 123456))
+        radio.receive(timestamp_packet(0x7777, 123456))
+        for _ in range(500):
+            if 0x5555 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        assert interface._node_database[0x5555]["user"]["longName"] == "Live Peer"
+        assert interface._node_database[0x6666]["deviceMetrics"]["batteryLevel"] == 87
+        assert interface._node_database[0x7777]["lastHeard"] == 123456
+        events.clear()
+
+        # the stream drops before config_complete_id; the reconnect that
+        # follows completes its own exchange without any of these peers
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        # Peer A was only in the interrupted exchange, so it is discarded;
+        # the live peers were heard on the mesh, so they stay, with no
+        # second notification for records the commit did not change
+        assert set(interface._node_database) == {0x1111, 0x4444, 0x5555, 0x6666, 0x7777}
+        assert interface._node_database[0x5555]["user"]["longName"] == "Live Peer"
+        assert interface._node_database[0x6666]["deviceMetrics"]["batteryLevel"] == 87
+        assert interface._node_database[0x7777]["lastHeard"] == 123456
+        assert [node_id for node_id, _ in events] == [0x1111, 0x4444]
+        assert radio.config_requests == 2
     finally:
         await interface.stop()
 
