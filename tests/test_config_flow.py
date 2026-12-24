@@ -813,3 +813,33 @@ async def test_manual_readd_does_not_bind_a_legacy_entry_against_its_gateway_ent
     assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
     assert CONF_GATEWAY_NODE_NUM not in entry.data
     assert len(hass.config_entries.async_entries(DOMAIN)) == 1
+
+
+@pytest.mark.parametrize(
+    ("manufacturer", "description", "name"),
+    [
+        ("Espressif", "CP2102", "Espressif CP2102"),
+        ("Espressif", None, "Espressif"),
+        (None, "CP2102", "CP2102"),
+        (None, None, "USB"),
+    ],
+)
+async def test_usb_discovery_names_the_device_from_what_it_tells(
+    hass: HomeAssistant, manufacturer: str | None, description: str | None, name: str
+) -> None:
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_USB},
+        data=UsbServiceInfo(
+            device="/dev/ttyUSB0",
+            vid="10C4",
+            pid="EA60",
+            serial_number=None,
+            manufacturer=manufacturer,
+            description=description,
+        ),
+    )
+
+    assert result["type"] is FlowResultType.FORM
+    flow = hass.config_entries.flow.async_progress()[0]
+    assert flow["context"]["title_placeholders"] == {"name": f"{name} (/dev/ttyUSB0)"}
