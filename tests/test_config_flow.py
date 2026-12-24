@@ -19,6 +19,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from homeassistant.helpers.service_info.usb import UsbServiceInfo
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components import meshtastic as meshtastic_module
 from custom_components.meshtastic.api import MeshtasticApiClientCommunicationError
@@ -37,13 +38,13 @@ from custom_components.meshtastic.const import (
     CONF_OPTION_TCP_PROXY,
     CONF_OPTION_WEB_CLIENT,
     DOMAIN,
+    ConnectionType,
 )
 
 from .conftest import GATEWAY_KEY, GATEWAY_NUM, HOST, PEER_KEY, PEER_NUM, canonical, make_entry, make_node
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
-    from pytest_homeassistant.common import MockConfigEntry
 
 NEW_HOST = "192.0.2.99"
 OTHER_NUM = 0x33333333
@@ -813,3 +814,22 @@ async def test_manual_readd_does_not_bind_a_legacy_entry_against_its_gateway_ent
     assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
     assert CONF_GATEWAY_NODE_NUM not in entry.data
     assert len(hass.config_entries.async_entries(DOMAIN)) == 1
+
+
+async def test_adding_a_known_gateway_over_another_connection_keeps_its_connection(
+    hass: HomeAssistant, validate_input: AsyncMock
+) -> None:
+    data = {CONF_CONNECTION_TYPE: ConnectionType.SERIAL.value, CONF_CONNECTION_SERIAL_PORT: "/dev/ttyUSB0"}
+    entry = MockConfigEntry(
+        domain=DOMAIN, version=1, minor_version=2, unique_id=str(GATEWAY_NUM), data=data, options={"nodes": []}
+    )
+    entry.add_to_hass(hass)
+    flow_id = await _start_manual_tcp(hass)
+
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {CONF_CONNECTION_TCP_HOST: NEW_HOST, CONF_CONNECTION_TCP_PORT: 4403}
+    )
+
+    validate_input.assert_awaited_once()
+    assert result["reason"] == "already_configured"
+    assert entry.data == {**data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY, CONF_GATEWAY_NODE_NUM: GATEWAY_NUM}
