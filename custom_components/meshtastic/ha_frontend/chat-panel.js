@@ -1482,8 +1482,8 @@ class MeshtasticChatPanel extends HTMLElement {
       this._showError(errorText(err));
       return;
     }
-    details.busy = null;
     await this._loadGateways();
+    details.busy = null;
     if (this._details !== details) return;
     if (result.role === "DISABLED") {
       this._closeDetails({ render: false });
@@ -1493,6 +1493,7 @@ class MeshtasticChatPanel extends HTMLElement {
     }
     // show the stored channel; a new channel also becomes the open conversation
     this._details = { ...details, kind: "channel", id: result.index, data: result, error: null, loading: false };
+    this._detailsEl.querySelector("form.channel-form")?.remove();
     if (this._conversation !== result.conversation) {
       this._conversation = result.conversation;
       this._showThread = !this._narrow;
