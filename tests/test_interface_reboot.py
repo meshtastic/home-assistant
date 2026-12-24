@@ -928,6 +928,116 @@ async def test_saved_live_fields_keep_their_original_owner_across_a_dump_overwri
         await interface.stop()
 
 
+async def test_a_stored_position_in_the_retry_does_not_overwrite_the_newer_live_fix() -> None:
+    """A stored position staged before the peer's record is dropped, as on the base, not restored over."""
+    radio = FakeRadio()
+    radio.incomplete_config_requests = 1
+    radio.config_stream_packets = [
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            node_packet(0x8888, "Peer P", public_key=b"\x01" * 32),
+        ],
+        # the completed retry replays a stored position with no receipt
+        # timestamp before the peer's record, which carries neither a
+        # position nor a receipt time of its own
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            position_packet(0x8888, 0, latitude_i=491_370_000),
+            node_packet(0x8888, "Peer P", public_key=b"\x01" * 32),
+        ],
+    ]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    await interface.start()
+    try:
+        for _ in range(500):
+            if 0x8888 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+
+        # a live position from Peer P while the exchange is still unfinished
+        radio.receive(position_packet(0x8888, 123456))
+        await settle()
+        assert interface._node_database[0x8888]["position"]["latitudeI"] == 481_370_000
+        assert interface._node_database[0x8888]["lastHeard"] == 123456
+
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        # the stored fix must not pair with the live receipt time and look
+        # current: the newer live fix is the one that survives
+        record = interface._node_database[0x8888]
+        assert record["position"]["latitudeI"] == 481_370_000
+        assert record["lastHeard"] == 123456
+    finally:
+        await interface.stop()
+
+
+async def test_a_keyless_packet_does_not_reown_saved_live_fields() -> None:
+    """A text supplies no identity, so a dump-overwritten key must not delete the captured owner's fields."""
+    radio = FakeRadio()
+    radio.incomplete_config_requests = 1
+    radio.config_stream_packets = [
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+        ],
+        # the completed retry omits the number entirely
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            node_packet(0x4444, "Peer B"),
+        ],
+    ]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    await interface.start()
+    try:
+        for _ in range(500):
+            if 0x1111 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        assert not interface._connected_node_ready.is_set()
+
+        # Peer B announces and sends a position live, a later record from
+        # the interrupted exchange overwrites the number with Peer A, and
+        # then a keyless text arrives
+        radio.receive(announcement_packet(0x8888, "Peer B", rx_time=123456, public_key=b"\x02" * 32))
+        for _ in range(500):
+            if 0x8888 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        radio.receive(position_packet(0x8888, 123457))
+        await settle()
+        assert interface._node_database[0x8888]["position"]["latitudeI"] == 481_370_000
+        radio.receive(node_packet(0x8888, "Peer A", public_key=b"\x01" * 32))
+        for _ in range(500):
+            if interface._node_database.get(0x8888, {}).get("user", {}).get("longName") == "Peer A":
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        radio.receive(timestamp_packet(0x8888, 123458))
+        await settle()
+        assert interface._node_database[0x8888]["lastHeard"] == 123458
+
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        # the text carried no identity evidence, so Peer B's saved
+        # announcement and position survive alongside its receipt fields
+        record = interface._node_database[0x8888]
+        assert record["user"]["longName"] == "Peer B"
+        assert record["position"]["latitudeI"] == 481_370_000
+        assert record["lastHeard"] == 123458
+    finally:
+        await interface.stop()
+
+
 async def test_reconnect_retries_an_incomplete_config_exchange_before_reporting_connected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
