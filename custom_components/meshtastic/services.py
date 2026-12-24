@@ -32,6 +32,7 @@ from homeassistant.helpers.selector import (
 from .aiomeshtastic import MeshInterface
 from .aiomeshtastic.interface import TelemetryType
 from .api import MeshtasticApiClient
+from .channel_identity import async_current_channel_index
 from .chat import DATA_CHAT, channel_conversation, node_conversation
 from .const import (
     ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_CHANNEL,
@@ -197,7 +198,7 @@ async def _build_default_handler(  # noqa: PLR0915
 
         return next((int(i[1]) for i in device.identifiers if i[0] == DOMAIN), None)
 
-    def _convert_entity_to_channel_index(entity_id: str) -> int:
+    async def _convert_entity_to_channel_index(entity_id: str) -> int:
         entity = entity_registry.async_get(entity_id)
         if entity is None:
             raise ServiceValidationError(
@@ -216,7 +217,9 @@ async def _build_default_handler(  # noqa: PLR0915
 
         attributes = channel_entity.extra_state_attributes
         assert attributes is not None  # noqa: S101 - subscripted on the next line
-        return attributes[STATE_ATTRIBUTE_CHANNEL_INDEX]
+        index = attributes[STATE_ATTRIBUTE_CHANNEL_INDEX]
+        entry = hass.config_entries.async_get_entry(entity.config_entry_id) if entity.config_entry_id else None
+        return index if entry is None else await async_current_channel_index(entry, index)
 
     async def handle_service_call(call: ServiceCall) -> ServiceResponse | object:  # noqa: PLR0912
         if ATTR_SERVICE_DATA_FROM in call.data:
@@ -250,7 +253,7 @@ async def _build_default_handler(  # noqa: PLR0915
                 elif channel.isnumeric():
                     channel_index = int(channel)
                 else:
-                    channel_index = _convert_entity_to_channel_index(channel)
+                    channel_index = await _convert_entity_to_channel_index(channel)
             else:
                 channel_index = None
 
@@ -346,7 +349,7 @@ async def _setup_service_broadcast_channel_message_handler(
             return _SERVICE_CANT_HANDLE_RESPONSE
 
         text = call.data[ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_MESSAGE]
-        channel_index = attributes[STATE_ATTRIBUTE_CHANNEL_INDEX]
+        channel_index = await async_current_channel_index(entry, attributes[STATE_ATTRIBUTE_CHANNEL_INDEX])
 
         await client.send_text(
             text=text,

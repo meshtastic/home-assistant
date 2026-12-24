@@ -24,6 +24,7 @@ from .api import (
     ATTR_EVENT_MESHTASTIC_API_NODE,
     EVENT_MESHTASTIC_API_NODE_UPDATED,
 )
+from .channel_identity import async_current_channel_index
 from .const import (
     ATTR_SERVICE_DATA_ACK,
     ATTR_SERVICE_DATA_CHANNEL,
@@ -554,13 +555,13 @@ class MeshtasticChannelNotify(NotifyEntity):
         for gateway_node_id in list(self.gateways):
             if (gateway_node_channel_index := self.gateways.get(gateway_node_id)) is None:
                 continue
-            service_data = {
-                ATTR_SERVICE_SEND_TEXT_DATA_TEXT: message,
-                ATTR_SERVICE_DATA_FROM: gateway_node_id,
-                ATTR_SERVICE_DATA_CHANNEL: gateway_node_channel_index,
-                ATTR_SERVICE_DATA_ACK: True,
-            }
             try:
+                service_data = {
+                    ATTR_SERVICE_SEND_TEXT_DATA_TEXT: message,
+                    ATTR_SERVICE_DATA_FROM: gateway_node_id,
+                    ATTR_SERVICE_DATA_CHANNEL: await self._current_index(gateway_node_id, gateway_node_channel_index),
+                    ATTR_SERVICE_DATA_ACK: True,
+                }
                 await self.hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, service_data, blocking=True)
             except HomeAssistantError:
                 LOGGER.info("Failed to send to channel, trying next gateway", exc_info=True)
@@ -568,6 +569,12 @@ class MeshtasticChannelNotify(NotifyEntity):
                 return
 
         raise ServiceValidationError(translation_domain=DOMAIN, translation_key="channel_send_failed")
+
+    async def _current_index(self, gateway_node_id: int, channel_index: int) -> int:
+        for entry in self.hass.config_entries.async_loaded_entries(DOMAIN):
+            if entry.runtime_data.channels_gateway_num == gateway_node_id:
+                return await async_current_channel_index(entry, channel_index)
+        return channel_index
 
     @property
     def suggested_object_id(self) -> str | None:

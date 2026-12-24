@@ -18,6 +18,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import slugify
 
+from .channel_identity import async_follow_moved_channels, channel_identities
 from .const import DOMAIN
 from .entity import GatewayChannelEntity, GatewayDirectMessageEntity, GatewayEntity
 from .field_metadata import without_sensitive_channel, without_sensitive_local_config, without_sensitive_module_config
@@ -77,6 +78,12 @@ async def async_setup_entry(
         if config_entry.runtime_data.proven_gateway_num == proven_gateway_num:
             break
 
+    identities = channel_identities(channels)
+    config_entry.runtime_data.channels = identities
+    config_entry.runtime_data.channels_gateway_num = gateway_num
+    if not unproven:
+        async_follow_moved_channels(hass, config_entry.entry_id, gateway_num, identities)
+
     gateway_node_entity = GatewayEntity(
         config_entry_id=config_entry.entry_id,
         node=gateway_node["num"],
@@ -104,6 +111,7 @@ async def async_setup_entry(
             secondary=channel["role"] == "SECONDARY",
             settings=channel["settings"],
             has_logbook=has_logbook,
+            identity=None if unproven else identities[channel["index"]],
         )
         for channel in map(without_sensitive_channel, channels)
         if channel["role"] != "DISABLED"

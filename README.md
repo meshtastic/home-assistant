@@ -132,6 +132,12 @@ The gateway entity carries the radio's config as attributes, and each channel en
 the Meshtastic protobufs mark sensitive (passwords, PINs, private and channel keys) are left out, since
 attributes reach the recorder, backups and every API client.
 
+A channel entity stands for one channel, identified by its name and key. Messages sent through it follow the channel when
+it moves to another slot on the radio, and fail when the channel is gone. A renamed channel or one with a new key keeps
+its entity as long as it stays in its slot and only one of the two changes. The entity's attributes and the messages it
+receives follow after a reload or restart of the integration. When another channel has taken the slot by then, the old
+entity is removed and the other channel gets its own; automations using the old one need to point at a new one.
+
 The integration is classified as `local_push`: Home Assistant is notified as soon as new state is available.
 Polling is only a fallback should the push mechanism stop working.
 
