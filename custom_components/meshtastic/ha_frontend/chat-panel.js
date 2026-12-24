@@ -776,9 +776,9 @@ class MeshtasticChatPanel extends HTMLElement {
     }
 
     const isOpen = update.entry_id === this._entryId && update.conversation === this._conversation;
-    if (isOpen && this._isThreadVisible()) this._markRead();
+    const sending = this._sending && update.kind === "message" && message.direction === "out";
     this._renderList();
-    if (isOpen) this._renderMessages({ stickToBottom: true });
+    if (isOpen) this._renderMessages({ stickToBottom: sending });
   }
 
   async _loadHistory(entryId, conversation, before) {
@@ -841,6 +841,13 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!summary || summary.direction !== "in") return false;
     const lastRead = (this._persisted.lastRead[gateway.entry_id] || {})[conversation] || 0;
     return summary.ts > lastRead;
+  }
+
+  _markReadAtEnd() {
+    const gateway = this._gateway();
+    if (!gateway || !this._isThreadVisible() || !this._isAtEnd() || !this._isUnread(gateway, this._conversation)) return;
+    this._markRead();
+    this._renderList();
   }
 
   _markRead() {
@@ -2049,6 +2056,8 @@ class MeshtasticChatPanel extends HTMLElement {
       if (quote) this._flashMessage(quote.dataset.id);
     });
 
+    this._messagesEl.addEventListener("scroll", () => this._markReadAtEnd());
+
     this._messagesEl.addEventListener("keydown", (ev) => {
       const quote = ev.target.closest("[data-action=goto]");
       if (quote && (ev.key === "Enter" || ev.key === " ")) {
@@ -2282,7 +2291,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _listItem(gateway, conversation, { avatar, title, badge = "", trailing = "", meta = "", node = null }) {
     const summary = gateway.conversations[conversation];
-    const unread = this._isUnread(gateway, conversation) && conversation !== this._conversation;
+    const unread = this._isUnread(gateway, conversation);
     const preview = summary
       ? `${summary.direction === "out" ? "You: " : ""}${summary.text}`
       : meta;
@@ -2458,6 +2467,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
     this._setMessagesHtml(html);
     if (stickToBottom || atBottom) scroller.scrollTop = scroller.scrollHeight;
+    this._markReadAtEnd();
   }
 
   // the quoted message of a reply: who said what, kept with the reply; clicking it jumps to the original
