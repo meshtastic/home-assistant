@@ -396,7 +396,7 @@ class MeshInterface:
 
         async def wrapper(node: MeshNode, source: Packet) -> None:
             if as_dict:
-                await callback(node, json_format.MessageToDict(source.app_payload))
+                await callback(node, source.as_dict())
             elif as_packet:
                 await callback(node, source)
             else:
