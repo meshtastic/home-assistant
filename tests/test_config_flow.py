@@ -833,3 +833,22 @@ async def test_adding_a_known_gateway_over_another_connection_keeps_its_connecti
     validate_input.assert_awaited_once()
     assert result["reason"] == "already_configured"
     assert entry.data == {**data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY, CONF_GATEWAY_NODE_NUM: GATEWAY_NUM}
+
+
+@pytest.mark.parametrize("known", [{GATEWAY_NUM}, set()], ids=["one-node", "no-nodes"])
+async def test_setup_continues_when_no_node_is_left_to_add(
+    hass: HomeAssistant, validate_input: AsyncMock, nodes: dict[int, dict[str, Any]], known: set[int]
+) -> None:
+    validate_input.return_value = (nodes[GATEWAY_NUM], {num: node for num, node in nodes.items() if num in known})
+    flow_id = await _start_manual_tcp(hass)
+
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {CONF_CONNECTION_TCP_HOST: HOST, CONF_CONNECTION_TCP_PORT: 4403}
+    )
+    if known:
+        assert result["step_id"] == "node"
+        result = await hass.config_entries.flow.async_configure(
+            flow_id, {CONF_OPTION_NODE: str(GATEWAY_NUM), "add_another_node": True}
+        )
+
+    assert result["step_id"] == "notify_platform"
