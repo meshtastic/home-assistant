@@ -144,29 +144,50 @@ async def test_a_request_goes_through_the_gateway_of_the_device(
     getattr(gateway_b.client, method).assert_awaited_once()
 
 
-async def test_a_device_id_from_before_the_split_per_entry_finds_a_gateway(
-    hass: HomeAssistant, gateways: tuple[Gateway, Gateway]
-) -> None:
-    """Home Assistant merges the split devices for an old id and reports only the former primary entry."""
-    gateway_a, gateway_b = gateways
+def merge_as_before_the_split(hass: HomeAssistant, *device_ids: str, other_has_parent: bool) -> str:
+    """Give the devices and one of another integration, the former primary, a common id from before the split."""
     other = MockConfigEntry(domain="other")
     other.add_to_hass(hass)
     registry = dr.async_get(hass)
     router = registry.async_get_or_create(config_entry_id=other.entry_id, identifiers={("other", "router")})
-    registry.async_get_or_create(
-        config_entry_id=other.entry_id, identifiers={("other", "node")}, via_device_id=router.id
+    node = registry.async_get_or_create(
+        config_entry_id=other.entry_id,
+        identifiers={("other", "node")},
+        **({"via_device_id": router.id} if other_has_parent else {}),
     )
-    node = registry.async_get_device_by_identifier(("other", "node"), other.entry_id)
-    peer = registry.async_get(gateway_b.device_id(hass, PEER_B_NUM))
-    for device in (node, peer):
-        registry._devices[device.id] = attr.evolve(
-            device, composite_device_id="0ldc0mp0s1te", composite_primary_config_entry=other.entry_id
+    for device_id in (node.id, *device_ids):
+        registry._devices[device_id] = attr.evolve(
+            registry._devices[device_id],
+            composite_device_id="0ldc0mp0s1te",
+            composite_primary_config_entry=other.entry_id,
         )
+    return "0ldc0mp0s1te"
 
-    await send_text(hass, to="0ldc0mp0s1te")
+
+@pytest.mark.parametrize("other_has_parent", [True, False])
+async def test_a_device_id_from_before_the_split_finds_the_gateway_of_the_node(
+    hass: HomeAssistant, gateways: tuple[Gateway, Gateway], *, other_has_parent: bool
+) -> None:
+    gateway_a, gateway_b = gateways
+    peer_id = gateway_b.device_id(hass, PEER_B_NUM)
+
+    await send_text(hass, to=merge_as_before_the_split(hass, peer_id, other_has_parent=other_has_parent))
 
     gateway_a.client.send_text.assert_not_awaited()
     gateway_b.client.send_text.assert_awaited_once()
+
+
+@pytest.mark.parametrize("other_has_parent", [True, False])
+async def test_a_gateway_id_from_before_the_split_does_not_select_that_gateway(
+    hass: HomeAssistant, gateways: tuple[Gateway, Gateway], *, other_has_parent: bool
+) -> None:
+    gateway_a, gateway_b = gateways
+    gateway_id = gateway_b.device_id(hass, GATEWAY_B_NUM)
+
+    await send_text(hass, to=merge_as_before_the_split(hass, gateway_id, other_has_parent=other_has_parent))
+
+    gateway_a.client.send_text.assert_awaited_once()
+    gateway_b.client.send_text.assert_not_awaited()
 
 
 async def test_a_channel_entity_of_another_gateway_than_from_is_refused(
