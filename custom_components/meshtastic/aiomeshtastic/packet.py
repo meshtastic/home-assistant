@@ -67,11 +67,19 @@ class Packet[T]:
         return self.mesh_packet.hop_limit if self.mesh_packet is not None else None
 
     @cached_property
-    def app_payload(self) -> Any:  # noqa: PLR0911, PLR0912
+    def app_payload(self) -> Any:
+        """Return the decoded payload, or None when its port is not handled or the payload is malformed."""
         data = self.data
         if data is None or data.portnum is None:
             return None
 
+        try:
+            return self._decode_app_payload(data)
+        except (DecodeError, UnicodeDecodeError):
+            self._logger.debug("Malformed payload from %s on port %s", self.from_id, data.portnum)
+            return None
+
+    def _decode_app_payload(self, data: mesh_pb2.Data) -> Any:  # noqa: PLR0911
         port_num = data.portnum
         payload = data.payload
 
@@ -110,11 +118,7 @@ class Packet[T]:
             return node_info
         if port_num == portnums_pb2.PortNum.STORE_FORWARD_APP:
             store_forward = storeforward_pb2.StoreAndForward()
-            try:
-                store_forward.ParseFromString(payload)
-            except DecodeError:
-                self._logger.debug("Malformed Store & Forward payload")
-                return None
+            store_forward.ParseFromString(payload)
             return store_forward
         if port_num == portnums_pb2.PortNum.TRACEROUTE_APP:
             route_discovery = mesh_pb2.RouteDiscovery()

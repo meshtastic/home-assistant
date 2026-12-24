@@ -372,10 +372,11 @@ class ClientApiConnection:
 
         async for from_radio in self.listen(on_start=on_start()):
             packet: Packet[Any] = Packet(from_radio)
-            if packet.data is None:
+            if packet.data is None or packet.data.request_id != to_radio.packet.id:
                 continue
 
-            if packet.data.request_id != to_radio.packet.id:
+            if packet.app_payload is None:
+                self._logger.debug("Ignoring a reply without a usable payload")
                 continue
 
             if packet.data.portnum == portnums_pb2.PortNum.ROUTING_APP:
