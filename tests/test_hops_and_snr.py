@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -20,6 +21,11 @@ from .test_interface_reboot import FakeRadio, collect_node_updates, node_packet,
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+    from homeassistant.core import HomeAssistant
+    from pytest_homeassistant.common import MockConfigEntry
+
+    from custom_components.meshtastic.coordinator import MeshtasticDataUpdateCoordinator
 
 NOW = int(time.time())
 MY_INFO = mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM))
@@ -53,6 +59,20 @@ async def interface(radio: FakeRadio) -> AsyncIterator[MeshInterface]:
     await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
     yield interface
     await interface.stop()
+
+
+@pytest.fixture
+async def coordinator(
+    hass: HomeAssistant, entry: MockConfigEntry, radio: FakeRadio
+) -> AsyncIterator[MeshtasticDataUpdateCoordinator]:
+    with (
+        patch("custom_components.meshtastic.api.AioTcpConnection", return_value=radio),
+        patch("custom_components.meshtastic.fetch_meshtastic_hardware_names", AsyncMock(return_value={})),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        yield entry.runtime_data.coordinator
+        assert await hass.config_entries.async_unload(entry.entry_id)
 
 
 @pytest.mark.parametrize(
@@ -119,3 +139,22 @@ async def test_hops_of_a_packet_during_a_reconnect_are_kept(radio: FakeRadio, in
     await interface._reconnect_while_running(force=True)
 
     assert interface.nodes()[PEER_NUM]["hopsAway"] == 3
+
+
+async def test_the_mqtt_mark_reaches_home_assistant_and_is_cleared_there(
+    hass: HomeAssistant, radio: FakeRadio, coordinator: MeshtasticDataUpdateCoordinator
+) -> None:
+    announcement = text(via_mqtt=True)
+    announcement.packet.decoded.portnum = portnums_pb2.PortNum.NODEINFO_APP
+    announcement.packet.decoded.payload = mesh_pb2.User(long_name="Peer").SerializeToString()
+    radio.receive(announcement)
+    await settle()
+    await hass.async_block_till_done()
+    assert coordinator.data[PEER_NUM]["viaMqtt"] is True
+
+    radio.receive(text(hop_start=3, hop_limit=3))
+    await settle()
+    await hass.async_block_till_done()
+    assert coordinator.data[PEER_NUM]["viaMqtt"] is False
+    assert coordinator.data[PEER_NUM]["hopsAway"] == 0
+    assert coordinator.data[PEER_NUM]["snr"] == 5.5
