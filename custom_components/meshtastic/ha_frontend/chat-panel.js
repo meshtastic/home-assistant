@@ -1397,6 +1397,10 @@ class MeshtasticChatPanel extends HTMLElement {
       this._showError(`Channel names are limited to ${gateway.channel_name_max_bytes} bytes`);
       return;
     }
+    if (!values.key) {
+      this._showError("Enter a key, or choose “No encryption”");
+      return;
+    }
     const creating = details.kind === "new-channel";
     const current = creating ? null : details.data;
     const message = { type: "meshtastic/chat/channel/set", entry_id: gateway.entry_id, index: values.index };
