@@ -469,6 +469,7 @@ async def _add_channel_entities(
         return
 
     gateway = await config_entry.runtime_data.client.async_get_own_node()
+
     channels = [
         channel
         for channel in await config_entry.runtime_data.client.async_get_channels()
@@ -476,10 +477,13 @@ async def _add_channel_entities(
     ]
     channel_ids = await config_entry.runtime_data.client.async_get_channel_ids()
 
-    def _create_entities() -> list[MeshtasticChannelNotify]:
+    def _create_entities(
+        channels: list[Mapping[str, Any]], channel_ids: Mapping[int, str]
+    ) -> list[MeshtasticChannelNotify]:
         return [
             MeshtasticChannelNotify(channel, channel_ids[channel["index"]], gateway_node_id=gateway["num"])
             for channel in channels
+            if channel["role"] != "DISABLED"
         ]
 
     platform = entity_platform.async_get_current_platform()
@@ -494,12 +498,12 @@ async def _add_channel_entities(
     # A gateway that unloads or reloads may come back with other channels, so it takes its routes off entities of
     # other gateways and the channels it has then add theirs back.
     config_entry.async_on_unload(_remove_gateway_routes)
-    _migrate_legacy_channel_unique_ids(entity_registry, channels, _create_entities())
+    _migrate_legacy_channel_unique_ids(entity_registry, channels, _create_entities(channels, channel_ids))
 
     @callback
-    def _add_or_update_entities() -> None:
+    def _add_or_update_entities(entities: list[MeshtasticChannelNotify]) -> None:
         new_entities = []
-        for e in _create_entities():
+        for e in entities:
             registered_entity_id = entity_registry.async_get_entity_id(
                 platform.domain, platform.platform_name, cast("str", e.unique_id)
             )
@@ -512,8 +516,19 @@ async def _add_channel_entities(
         if new_entities:
             async_add_entities(new_entities)
 
-    _add_or_update_entities()
-    _on_other_gateway_unloaded(hass, config_entry, _add_or_update_entities)
+    _add_or_update_entities(_create_entities(channels, channel_ids))
+
+    @callback
+    def _add_missing_entities() -> None:
+        """
+        Add the channels the gateway has now, or had at setup when it is not connected.
+
+        Without waiting for it: entities that still belong to a disabled gateway get disabled right after its unload.
+        """
+        current = config_entry.runtime_data.client.get_channels()
+        _add_or_update_entities(_create_entities(*(current or (channels, channel_ids))))
+
+    _on_other_gateway_unloaded(hass, config_entry, _add_missing_entities)
 
 
 class MeshtasticNodeNotify(NotifyEntity):
