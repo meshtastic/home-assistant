@@ -2278,10 +2278,10 @@ class MeshInterface:
             done, _ = await asyncio.wait(
                 [abort_on_error_task, send_packet_task], timeout=actual_timeout, return_when=asyncio.FIRST_COMPLETED
             )
-            if done == {abort_on_error_task}:
-                raise cast("MeshRoutingError", next(iter(done)).result())
-            if done == {send_packet_task}:
-                return cast("Packet", next(iter(done)).result())
+            if abort_on_error_task in done:
+                raise abort_on_error_task.result()
+            if send_packet_task in done:
+                return cast("Packet", send_packet_task.result())
             if not ack_received.is_set():
                 msg = f"No acknowledgement received within {actual_timeout} seconds"
                 raise MeshInterfaceRequestError(msg)
