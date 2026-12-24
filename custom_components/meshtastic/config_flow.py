@@ -412,6 +412,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     updates = user_input
             else:
                 updates = user_input
+            if (
+                entry is not None
+                and self.source != config_entries.SOURCE_HASSIO
+                and entry.data.get(CONF_CONNECTION_TYPE) != self.data[CONF_CONNECTION_TYPE]
+            ):
+                updates = {key: value for key, value in (updates or {}).items() if key not in CONNECTION_DATA_KEYS}
             self._abort_if_unique_id_configured(updates=updates)
 
             self.gateway_node = gateway_node
