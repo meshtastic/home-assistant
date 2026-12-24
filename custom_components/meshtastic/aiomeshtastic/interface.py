@@ -1112,6 +1112,13 @@ class MeshInterface:
             return
         pending = self._pending_config_completions.pop(packet.config_complete_id, None)
         if pending is not None and not pending.done():
+            # stream order means the whole exchange is applied, so the
+            # snapshot it rebuilt is confirmed now, not whenever the startup
+            # coroutine resumes: its config write can return after this
+            # response was processed, and a reconnect committing in between
+            # must merge into the confirmed snapshot, not discard it as the
+            # partial rebuild of an interrupted exchange
+            self._config_snapshot_unconfirmed = False
             pending.set_result(True)
 
     def _fail_pending_config_completions(self) -> None:

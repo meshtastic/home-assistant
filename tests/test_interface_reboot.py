@@ -538,6 +538,64 @@ async def test_a_peer_from_an_interrupted_exchange_after_a_reboot_does_not_survi
         await interface.stop()
 
 
+async def test_a_completed_exchange_with_a_delayed_write_survives_the_reconnect() -> None:
+    """The completion is processed before the config write returns, so its peers are confirmed, not discarded."""
+    radio = FakeRadio()
+    radio.config_stream_packets = [
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            node_packet(0x3333, "Peer A"),
+        ],
+        # the reconnect exchange carries only Peer B and the gateway
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            node_packet(0x4444, "Peer B"),
+        ],
+    ]
+    # the radio answers the first config request in full, completion included,
+    # but the write itself does not return until the test releases it
+    write_gate = asyncio.Event()
+    send_packet = radio._send_packet
+    delayed_writes = 1
+
+    async def delayed_send_packet(packet: bytes) -> bool:
+        nonlocal delayed_writes
+        sent = await send_packet(packet)
+        if delayed_writes and mesh_pb2.ToRadio.FromString(packet).HasField("want_config_id"):
+            delayed_writes -= 1
+            await write_gate.wait()
+        return sent
+
+    radio._send_packet = delayed_send_packet  # type: ignore[method-assign]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    await interface.start()
+    try:
+        for _ in range(500):
+            if 0x3333 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        assert 0x3333 in interface._node_database
+        # the startup coroutine is still stuck in the write, so readiness has
+        # not been signalled even though the exchange completed
+        assert not interface._connected_node_ready.is_set()
+
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        # Peer A came from a completed exchange, so the reconnect commit
+        # merges Peer B into that snapshot instead of discarding it
+        assert set(interface._node_database) == {0x1111, 0x3333, 0x4444}
+        assert radio.config_requests == 2
+    finally:
+        write_gate.set()
+        await settle()
+        await interface.stop()
+
+
 async def test_reconnect_retries_an_incomplete_config_exchange_before_reporting_connected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
