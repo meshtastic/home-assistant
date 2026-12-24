@@ -729,6 +729,65 @@ async def test_a_live_text_does_not_carry_the_interrupted_dumps_position() -> No
         await interface.stop()
 
 
+@pytest.mark.parametrize(
+    ("retry_key", "retry_name", "keeps_live_position"),
+    [
+        # a different peer now owns the number: the original's live fields go
+        (b"\x02" * 32, "Replacement Peer", False),
+        # the same peer renamed: its live position is still its own
+        (b"\x01" * 32, "Renamed Peer", True),
+    ],
+)
+async def test_live_fields_follow_the_peers_key_across_the_reconnect(
+    retry_key: bytes, retry_name: str, *, keeps_live_position: bool
+) -> None:
+    """Saved live fields belong to the peer that sent them, not to its node number."""
+    radio = FakeRadio()
+    radio.incomplete_config_requests = 1
+    radio.config_stream_packets = [
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            node_packet(0x8888, "Peer P", public_key=b"\x01" * 32),
+        ],
+        # the completed retry reports the same number, with no position
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            node_packet(0x8888, retry_name, public_key=retry_key),
+        ],
+    ]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    await interface.start()
+    try:
+        for _ in range(500):
+            if 0x8888 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+
+        # a live position from Peer P while the exchange is still unfinished
+        radio.receive(position_packet(0x8888, 123456))
+        await settle()
+        assert interface._node_database[0x8888]["position"]["latitudeI"] == 481_370_000
+        assert interface._node_database[0x8888]["lastHeard"] == 123456
+
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        record = interface._node_database[0x8888]
+        assert record["user"]["longName"] == retry_name
+        if keeps_live_position:
+            assert record["position"]["latitudeI"] == 481_370_000
+            assert record["lastHeard"] == 123456
+        else:
+            assert "position" not in record
+            assert "lastHeard" not in record
+    finally:
+        await interface.stop()
+
+
 async def test_reconnect_retries_an_incomplete_config_exchange_before_reporting_connected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

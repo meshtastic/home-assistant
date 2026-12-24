@@ -1232,8 +1232,30 @@ class MeshInterface:
             pre_restore = {
                 node_id: copy.deepcopy(self._node_database.get(node_id)) for node_id in self._unconfirmed_live_nodes
             }
+            # the saved fields belong to the peer that sent them, not to its
+            # number: if this exchange establishes a different public key at
+            # that number, a replacement peer owns it now and the original's
+            # live fields must not be published as the replacement's. A
+            # missing key on either side establishes nothing, so those
+            # fields are kept as before
+            staged_keys: dict[int, str] = {}
+            for packet in staged:
+                if packet.HasField("node_info"):
+                    staged_key = json_format.MessageToDict(packet.node_info).get("user", {}).get("publicKey")
+                    if staged_key:
+                        staged_keys[packet.node_info.num] = staged_key
+            kept_live_nodes = {
+                node_id: fields
+                for node_id, fields in self._unconfirmed_live_nodes.items()
+                if not (
+                    (previous := pre_restore.get(node_id))
+                    and (previous_key := previous.get("user", {}).get("publicKey"))
+                    and (staged_key := staged_keys.get(node_id))
+                    and staged_key != previous_key
+                )
+            }
             self._clear_config_snapshot()
-            self._node_database.update(copy.deepcopy(self._unconfirmed_live_nodes))
+            self._node_database.update(copy.deepcopy(kept_live_nodes))
         before: dict[int, dict[str, Any] | None] = {}
         for packet in staged:
             touched = self._node_touched_by(packet)
