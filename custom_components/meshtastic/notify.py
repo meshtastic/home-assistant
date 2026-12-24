@@ -26,6 +26,7 @@ from .api import (
     ATTR_EVENT_MESHTASTIC_API_DATA,
     ATTR_EVENT_MESHTASTIC_API_NODE,
     EVENT_MESHTASTIC_API_NODE_UPDATED,
+    MeshtasticApiNoAckError,
 )
 from .channel_identity import ChannelIdentity, async_current_channel_index, channel_identities
 from .const import (
@@ -578,7 +579,10 @@ class MeshtasticNodeNotify(NotifyEntity):
             ATTR_SERVICE_DATA_ACK: True,
         }
 
-        await self.hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, service_data, blocking=True)
+        try:
+            await self.hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, service_data, blocking=True)
+        except MeshtasticApiNoAckError as e:
+            LOGGER.info("Message to node %s: %s", self._node_id, e)
 
     def update_from(self, entity: MeshtasticNodeNotify) -> None:
         if entity._node_id != self._node_id:
@@ -650,6 +654,9 @@ class MeshtasticChannelNotify(NotifyEntity):
                     ATTR_SERVICE_DATA_ACK: True,
                 }
                 await self.hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, service_data, blocking=True)
+            except MeshtasticApiNoAckError as e:
+                LOGGER.info("Message to channel through gateway %s: %s", gateway_node_id, e)
+                return
             except HomeAssistantError as err:
                 LOGGER.info("Failed to send to channel, trying next gateway", exc_info=True)
                 if err.translation_key == "channel_gone":

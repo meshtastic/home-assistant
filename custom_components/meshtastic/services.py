@@ -262,6 +262,11 @@ def _selected_entry_ids(hass: HomeAssistant, call: ServiceCall) -> set[str | Non
     return entry_ids & {d.config_entry_id for d in devices if d.via_device_id is not None} or None
 
 
+def _require_sent(*, sent: bool) -> None:
+    if not sent:
+        raise HomeAssistantError(translation_domain=DOMAIN, translation_key="message_not_sent")
+
+
 async def _build_default_handler(
     hass: HomeAssistant,
     entry: MeshtasticConfigEntry,
@@ -372,13 +377,14 @@ async def _setup_service_send_direct_message_handler(
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="direct_message_to_self")
 
         text = call.data[ATTR_SERVICE_SEND_DIRECT_MESSAGE_DATA_MESSAGE]
-        await client.send_text(
+        sent = await client.send_text(
             text=text,
             destination_id=cast("int", to_node_id),  # None is passed through as before
             want_ack=call.data[ATTR_SERVICE_DATA_ACK],
             reply_id=call.data.get(ATTR_SERVICE_DATA_REPLY_ID, None),
             is_reaction=call.data.get(ATTR_SERVICE_DATA_IS_REACTION, False),
         )
+        _require_sent(sent=sent)
         return None
 
     _service_handlers[entry.entry_id][SERVICE_SEND_DIRECT_MESSAGE] = handle_service_call
@@ -415,13 +421,14 @@ async def _setup_service_broadcast_channel_message_handler(
         text = call.data[ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_MESSAGE]
         channel_index = await async_current_channel_index(entry, attributes[STATE_ATTRIBUTE_CHANNEL_INDEX])
 
-        await client.send_text(
+        sent = await client.send_text(
             text=text,
             channel_index=channel_index,
             want_ack=call.data[ATTR_SERVICE_DATA_ACK],
             reply_id=call.data.get(ATTR_SERVICE_DATA_REPLY_ID, None),
             is_reaction=call.data.get(ATTR_SERVICE_DATA_IS_REACTION, False),
         )
+        _require_sent(sent=sent)
         return None
 
     _service_handlers[entry.entry_id][SERVICE_BROADCAST_CHANNEL_MESSAGE] = handle_service_call
@@ -494,7 +501,7 @@ async def _setup_service_send_text_handler(
                 raise ServiceValidationError(str(e)) from e
             return
 
-        await client.send_text(
+        sent = await client.send_text(
             text=text,
             destination_id=to,
             channel_index=channel_index,
@@ -502,5 +509,6 @@ async def _setup_service_send_text_handler(
             reply_id=call.data.get(ATTR_SERVICE_DATA_REPLY_ID, None),
             is_reaction=call.data.get(ATTR_SERVICE_DATA_IS_REACTION, False),
         )
+        _require_sent(sent=sent)
 
     _service_handlers[entry.entry_id][SERVICE_SEND_TEXT] = await _build_default_handler(hass, entry, client, handler)
