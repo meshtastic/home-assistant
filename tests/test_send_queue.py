@@ -6,7 +6,10 @@ import asyncio
 
 import pytest
 
-from custom_components.meshtastic.aiomeshtastic.connection.errors import ClientApiConnectFailedError
+from custom_components.meshtastic.aiomeshtastic.connection.errors import (
+    ClientApiConnectFailedError,
+    ClientApiConnectionInterruptedError,
+)
 from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2
 
 from .test_interface_reboot import FakeRadio, settle
@@ -47,6 +50,11 @@ async def _start_waiting_sends(radio: RecordingRadio, *packet_ids: int) -> list[
     return sends
 
 
+async def _report_free_slots(radio: RecordingRadio, free: int) -> None:
+    await radio._update_queue_status(mesh_pb2.FromRadio(queueStatus=mesh_pb2.QueueStatus(free=free, maxlen=QUEUE_SIZE)))
+    await settle()
+
+
 async def _cancel(sends: list[asyncio.Task[bool]]) -> None:
     for send in sends:
         send.cancel()
@@ -72,32 +80,38 @@ async def test_sending_works_after_connecting_again_when_the_queue_was_used_up()
     assert radio.sent == [10]
 
 
-async def test_a_reconnect_releases_a_waiting_send() -> None:
+async def test_a_waiting_send_fails_when_its_link_is_replaced() -> None:
     radio = await _radio_with_a_used_up_queue()
-    sends = await _start_waiting_sends(radio, 10)
+    sends = await _start_waiting_sends(radio, 10, 11)
 
+    await radio.reconnect(force=True)
+    results = await asyncio.wait_for(asyncio.gather(*sends, return_exceptions=True), timeout=2)
+
+    assert [type(result) for result in results] == [ClientApiConnectionInterruptedError] * 2
+    assert radio.sent == []
+
+
+async def test_a_queue_report_releases_a_waiting_send_on_the_same_link() -> None:
+    radio = await _radio_with_a_used_up_queue()
+    sends = await _start_waiting_sends(radio, 10, 11)
     try:
-        await radio.reconnect(force=True)
-        await settle()
+        await _report_free_slots(radio, 1)
 
         assert radio.sent == [10]
     finally:
         await _cancel(sends)
 
 
-async def test_a_reconnect_releases_no_more_sends_than_the_queue_holds() -> None:
+async def test_a_reconnect_allows_no_more_sends_than_the_queue_holds() -> None:
     radio = await _radio_with_a_used_up_queue()
-    sends = await _start_waiting_sends(radio, 10, 11, 12)
+    await radio.reconnect(force=True)
+    sends = [asyncio.create_task(radio.send_packet(_packet(packet_id))) for packet_id in (10, 11, 12)]
     try:
-        await radio.reconnect(force=True)
         await settle()
 
         assert radio.sent == [10, 11]
 
-        await radio._update_queue_status(
-            mesh_pb2.FromRadio(queueStatus=mesh_pb2.QueueStatus(free=1, maxlen=QUEUE_SIZE))
-        )
-        await settle()
+        await _report_free_slots(radio, 1)
 
         assert radio.sent == [10, 11, 12]
     finally:

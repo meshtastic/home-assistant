@@ -1872,6 +1872,22 @@ class MeshInterface:
                 return c.index
         return 0
 
+    def _channel_identity(self, index: int) -> tuple[str, bytes] | None:
+        for channel in self._connected_node_channels or []:
+            if channel.index == index:
+                return channel.settings.name, channel.settings.psk
+        return None
+
+    async def _wait_for_current_channels(self, index: int) -> None:
+        """Wait while a reconnect reads the configuration, and refuse a slot that got another channel."""
+        if not self._reconnect_active.is_set() or not self._connection.is_connected:
+            return
+        before = self._channel_identity(index)
+        await self._wait_for_reconnect_to_finish()
+        if self._channel_identity(index) != before:
+            msg = f"Channel #{index} changed during the reconnect"
+            raise ValueError(msg)
+
     async def send_text_message(  # noqa: PLR0912, PLR0913
         self,
         text: str,
@@ -1910,6 +1926,7 @@ class MeshInterface:
         else:
             to_node = self.BROADCAST_NUM
 
+        await self._wait_for_current_channels(channel_index or 0)
         if channel_index is not None:
             assert self._connected_node_channels is not None  # noqa: S101  # len() below would raise on None
             if len(self._connected_node_channels) <= channel_index:

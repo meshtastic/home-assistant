@@ -70,6 +70,7 @@ class ClientApiConnection:
         self._current_packet_id: int | None = None
         self._queue_status: mesh_pb2.QueueStatus | None = None
         self._queue_status_update = asyncio.Event()
+        self._link = 0
         self._logger = LOGGER.getChild(self.__class__.__name__)
         self._reconnect_lock = asyncio.Lock()
         self._reconnect_in_progress = asyncio.Event()
@@ -84,7 +85,7 @@ class ClientApiConnection:
             raise
         except Exception as e:
             raise ClientApiConnectFailedError from e
-        self._reset_queue_status()
+        self._start_new_link()
 
     async def disconnect(self) -> None:
         for listener in self._packet_stream_listeners:
@@ -197,14 +198,20 @@ class ClientApiConnection:
             self._queue_status_update.clear()
             self._logger.debug("New Queue Status: %s", repr(self._queue_status).replace("\n", ""))
 
-    def _reset_queue_status(self) -> None:
-        """Forget packets counted on the previous link, whose queue reports may have been lost with it."""
-        if self._queue_status is None:
-            return
-        maxlen = self._queue_status.maxlen
-        self._queue_status = mesh_pb2.QueueStatus(free=maxlen, maxlen=maxlen)
+    def _start_new_link(self) -> None:
+        """Forget the packets counted on the previous link, and end the sends still waiting on it."""
+        self._link += 1
+        if self._queue_status is not None:
+            maxlen = self._queue_status.maxlen
+            self._queue_status = mesh_pb2.QueueStatus(free=maxlen, maxlen=maxlen)
         self._queue_status_update.set()
         self._queue_status_update.clear()
+
+    def _require_link(self, link: int) -> None:
+        """Refuse a packet meant for an earlier link: the radio's channels may have changed since."""
+        if link != self._link:
+            msg = "Connection was replaced before the packet was sent"
+            raise ClientApiConnectionInterruptedError(msg)
 
     async def _notify_packet_stream_listeners(self, packet: mesh_pb2.FromRadio, *, sequential: bool = False) -> None:
         async def notify(listener: ClientApiConnectionPacketStreamListener, new_packet: mesh_pb2.FromRadio) -> None:
@@ -460,6 +467,7 @@ class ClientApiConnection:
         if self._queue_status is None:
             self._logger.debug("No queue state available, sending directly")
             return await self._send_packet(packet)
+        link = self._link
         while self._queue_status.free == 0:
             self._logger.debug("Queue is full, waiting")
             queue_status_update_task = asyncio.create_task(self._queue_status_update.wait())
@@ -469,6 +477,7 @@ class ClientApiConnection:
             finally:  # also when the send itself is cancelled
                 queue_status_update_task.cancel()
                 sleep_task.cancel()
+            self._require_link(link)
 
         self._queue_status.free -= 1
         return await self._send_packet(packet)
@@ -576,7 +585,7 @@ class ClientApiConnection:
                         await self._disconnect()
                     self._logger.debug("Reconnect: disconnecting complete")
                 await self._connect()
-                self._reset_queue_status()
+                self._start_new_link()
 
                 async with self._reconnect_status_lock:
                     self._reconnect_completed.set()
