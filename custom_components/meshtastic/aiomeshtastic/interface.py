@@ -47,7 +47,7 @@ from .connection import (
 )
 from .const import LOGGER, UNDEFINED
 from .errors import MeshGatewayIdentityError, MeshInterfaceRequestError, MeshRoutingError, MeshtasticError
-from .packet import DatabaseNodeInfoPacket, FullNodeInfoPacket, Packet
+from .packet import DatabaseNodeInfoPacket, FullNodeInfoPacket, Packet, node_info_defaults
 from .protobuf import (
     admin_pb2,
     channel_pb2,
@@ -396,7 +396,7 @@ class MeshInterface:
 
         async def wrapper(node: MeshNode, source: Packet) -> None:
             if as_dict:
-                await callback(node, json_format.MessageToDict(source.app_payload))
+                await callback(node, source.as_dict())
             elif as_packet:
                 await callback(node, source)
             else:
@@ -1575,23 +1575,13 @@ class MeshInterface:
         if timestamped is not None:
             await self._notify_node_update(timestamped)
 
-    @staticmethod
-    @functools.cache
-    def _node_info_defaults() -> Mapping[str, Any]:
-        """Return the marks and the channel of a node record, which protobuf leaves out when cleared or 0."""
-        return {
-            field.json_name: field.default_value
-            for field in mesh_pb2.NodeInfo.DESCRIPTOR.fields
-            if not field.has_presence and (field.type == field.TYPE_BOOL or field.name == "channel")
-        }
-
     def _apply_node_info_record(self, packet: mesh_pb2.FromRadio) -> int | None:
         if not packet.HasField("node_info"):
             return None
         try:
             node_info_dict = json_format.MessageToDict(packet.node_info)
             db_node = self._get_or_create_node(packet.node_info.num)
-            cleared = {name: value for name, value in self._node_info_defaults().items() if name in db_node}
+            cleared = {name: value for name, value in node_info_defaults().items() if name in db_node}
             db_node.update({**cleared, **node_info_dict})
         except Exception:
             self._logger.warning("Failed to process node info", exc_info=True)

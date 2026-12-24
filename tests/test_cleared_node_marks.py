@@ -8,16 +8,23 @@ from __future__ import annotations
 
 import asyncio
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
 from custom_components.meshtastic.aiomeshtastic import MeshInterface
+from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2
 
-from .conftest import PEER_NUM
+from .conftest import GATEWAY_NUM, PEER_NUM
 from .test_interface_reboot import FakeRadio, node_packet, settle
 
 if TYPE_CHECKING:
-    from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2
+    from collections.abc import AsyncIterator
+
+    from homeassistant.core import HomeAssistant
+    from pytest_homeassistant.common import MockConfigEntry
+
+    from custom_components.meshtastic.coordinator import MeshtasticDataUpdateCoordinator
 
 MARKS = {
     "is_favorite": "isFavorite",
@@ -80,3 +87,67 @@ async def test_a_record_without_readings_keeps_them() -> None:
         assert node["position"] == {"latitudeI": 1, "longitudeI": 2}
     finally:
         await interface.stop()
+
+
+@pytest.fixture
+async def radio() -> FakeRadio:
+    radio = FakeRadio()
+    my_info = mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM))
+    radio.config_stream_packets = [[my_info, node_packet(GATEWAY_NUM, "Gateway"), peer(*MARKS, channel=2)]]
+    return radio
+
+
+@pytest.fixture
+async def coordinator(
+    hass: HomeAssistant, entry: MockConfigEntry, radio: FakeRadio
+) -> AsyncIterator[MeshtasticDataUpdateCoordinator]:
+    with (
+        patch("custom_components.meshtastic.api.AioTcpConnection", return_value=radio),
+        patch("custom_components.meshtastic.fetch_meshtastic_hardware_names", AsyncMock(return_value={})),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        yield entry.runtime_data.coordinator
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_home_assistant_clears_the_marks_with_the_record(
+    hass: HomeAssistant, radio: FakeRadio, coordinator: MeshtasticDataUpdateCoordinator
+) -> None:
+    radio.receive(peer("is_muted"))
+    await settle()
+    await hass.async_block_till_done()
+
+    node = coordinator.data[PEER_NUM]
+    assert {mark for mark in MARKS.values() if node.get(mark)} == {"isMuted"}
+    assert node["channel"] == 0
+
+
+async def test_home_assistant_clears_the_marks_after_a_reconnect(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    radio: FakeRadio,
+    coordinator: MeshtasticDataUpdateCoordinator,
+) -> None:
+    my_info = mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM))
+    radio.config_stream_packets = [[my_info, peer("is_muted")]]
+    await entry.runtime_data.client._interface._reconnect_while_running(force=True)
+    await hass.async_block_till_done()
+
+    assert {mark for mark in MARKS.values() if coordinator.data[PEER_NUM].get(mark)} == {"isMuted"}
+
+
+async def test_an_announcement_over_the_air_keeps_the_marks(
+    hass: HomeAssistant, radio: FakeRadio, coordinator: MeshtasticDataUpdateCoordinator
+) -> None:
+    announcement = mesh_pb2.FromRadio()
+    setattr(announcement.packet, "from", PEER_NUM)
+    announcement.packet.decoded.portnum = portnums_pb2.PortNum.NODEINFO_APP
+    announcement.packet.decoded.payload = mesh_pb2.User(long_name="Renamed").SerializeToString()
+    radio.receive(announcement)
+    await settle()
+    await hass.async_block_till_done()
+
+    node = coordinator.data[PEER_NUM]
+    assert node["user"]["longName"] == "Renamed"
+    assert all(node[mark] for mark in MARKS.values())

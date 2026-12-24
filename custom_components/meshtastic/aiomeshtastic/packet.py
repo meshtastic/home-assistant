@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 from collections.abc import Mapping
-from functools import cached_property
+from functools import cache, cached_property
 from typing import Any, TypeVar, cast
 
 from google.protobuf import json_format
@@ -15,6 +15,16 @@ from .protobuf import admin_pb2, mesh_beacon_pb2, mesh_pb2, portnums_pb2, storef
 T = TypeVar(
     "T", None, mesh_pb2.Routing, telemetry_pb2.Telemetry, admin_pb2.AdminMessage, storeforward_pb2.StoreAndForward, str
 )
+
+
+@cache
+def node_info_defaults() -> Mapping[str, Any]:
+    """Return the marks and the channel of a node record, which protobuf leaves out when cleared or 0."""
+    return {
+        field.json_name: field.default_value
+        for field in mesh_pb2.NodeInfo.DESCRIPTOR.fields
+        if not field.has_presence and (field.type == field.TYPE_BOOL or field.name == "channel")
+    }
 
 
 class Packet[T]:
@@ -65,6 +75,10 @@ class Packet[T]:
     @property
     def hop_limit(self) -> int | None:
         return self.mesh_packet.hop_limit if self.mesh_packet is not None else None
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return the decoded payload as a dict; protobuf leaves out fields at their default value."""
+        return cast("dict[str, Any]", json_format.MessageToDict(self.app_payload))
 
     @property
     def app_payload(self) -> Any:
@@ -159,6 +173,10 @@ class FullNodeInfoPacket(Packet[mesh_pb2.NodeInfo]):
     @cached_property
     def app_payload(self) -> mesh_pb2.NodeInfo:
         return cast("mesh_pb2.FromRadio", self._packet).node_info
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return the record as a dict; it is complete, so a mark that is missing is not set."""
+        return {**node_info_defaults(), **super().as_dict()}
 
 
 class DatabaseNodeInfoPacket(FullNodeInfoPacket):
