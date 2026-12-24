@@ -19,7 +19,7 @@ from homeassistant.const import EntityCategory
 
 from . import helpers
 from .entity import MeshtasticNodeEntity
-from .field_metadata import device_role_attributes
+from .field_metadata import device_role_attributes, node_role
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -44,9 +44,9 @@ def _build_texts(nodes: Mapping[int, Mapping[str, Any]], runtime_data: Meshtasti
             entity_description=MeshtasticTextEntityDescription(
                 key="node_role",
                 entity_category=EntityCategory.DIAGNOSTIC,
-                value_fn=lambda device: device.coordinator.data[device.node_id].get("user", {}).get("role", None),
+                value_fn=lambda device: node_role(device.coordinator.data[device.node_id].get("user", {})),
                 attributes_fn=lambda device: dict(
-                    device_role_attributes(device.coordinator.data[device.node_id].get("user", {}).get("role", None))
+                    device_role_attributes(node_role(device.coordinator.data[device.node_id].get("user", {})))
                 ),
             ),
             gateway=gateway,
@@ -95,7 +95,7 @@ async def async_setup_entry(
 
 @dataclass(frozen=True, kw_only=True)
 class MeshtasticTextEntityDescription(TextEntityDescription):
-    value_fn: Callable[[MeshtasticText], str]
+    value_fn: Callable[[MeshtasticText], str | None]
     attributes_fn: Callable[[MeshtasticText], dict[str, Any]] | None = None
 
 

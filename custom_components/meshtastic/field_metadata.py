@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from functools import cache
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from .aiomeshtastic.protobuf import channel_pb2, config_pb2, field_metadata_pb2, localonly_pb2
 
@@ -82,6 +82,17 @@ def sensitive_json_names() -> frozenset[str]:
         )
         for name in _sensitive_json_names(descriptor, seen)
     )
+
+
+def node_role(user: Mapping[str, Any]) -> str | None:
+    """
+    Return the role of a node; the default one, Client, is left out by protobuf.
+
+    A placeholder, made for a node that has not introduced itself, spells out hwModel UNSET; its role is unknown.
+    """
+    if user.get("role"):
+        return cast("str", user["role"])
+    return "CLIENT" if user and user.get("hwModel") != "UNSET" else None
 
 
 @cache
