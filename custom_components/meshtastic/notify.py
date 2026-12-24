@@ -12,11 +12,13 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 from homeassistant.components.notify import NotifyEntity, NotifyEntityFeature
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 
 from .api import (
     ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID,
@@ -64,6 +66,22 @@ if TYPE_CHECKING:
 
 PARALLEL_UPDATES = 1
 
+SIGNAL_NOTIFY_GATEWAY_UNLOADED = f"{DOMAIN}_notify_gateway_unloaded"
+
+
+@callback
+def _on_other_gateway_unloaded(
+    hass: HomeAssistant, config_entry: MeshtasticConfigEntry, add_missing_entities: Callable[[], None]
+) -> None:
+    """Call add_missing_entities when a gateway has unloaded and taken the entities it shared with it."""
+
+    @callback
+    def _gateway_unloaded() -> None:
+        if config_entry.state in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_IN_PROGRESS):
+            add_missing_entities()
+
+    config_entry.async_on_unload(async_dispatcher_connect(hass, SIGNAL_NOTIFY_GATEWAY_UNLOADED, _gateway_unloaded))
+
 
 def _create_node_entity_filter_factory(config_entry: MeshtasticConfigEntry) -> Callable[[int], bool]:
     create_nodes = config_entry.options.get(CONF_OPTION_NOTIFY_PLATFORM, {}).get(
@@ -90,6 +108,13 @@ async def async_setup_entry(  # noqa: C901, PLR0915
 ) -> None:
     entity_registry = er.async_get(hass)
     platform = entity_platform.async_get_current_platform()
+
+    @callback
+    def _announce_unload() -> None:
+        """Run after the routes of this gateway are gone: unload callbacks run last in, first out."""
+        async_dispatcher_send(hass, SIGNAL_NOTIFY_GATEWAY_UNLOADED)
+
+    config_entry.async_on_unload(_announce_unload)
 
     # keep each notify node's public key, so a firmware 2.8 renumber can be followed at the next
     # setup even for nodes this entry does not select. With notify on all, every new node on the
@@ -240,6 +265,22 @@ async def async_setup_entry(  # noqa: C901, PLR0915
         _add_or_update_node_entity(node_id, long_name)
 
     config_entry.async_on_unload(hass.bus.async_listen(EVENT_MESHTASTIC_API_NODE_UPDATED, _api_node_updated))
+
+    @callback
+    def _add_missing_node_entities() -> None:
+        nodes = config_entry.runtime_data.client.get_nodes_view()
+        stale_nums = stale_renumbered_nums(nodes)
+        for node_id, node_info in nodes.items():
+            if node_id in stale_nums or not (should_create_node(node_id) or node_id in moved_targets):
+                continue
+            entity_id = entity_registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{node_id}")
+            if entity_id in platform.domain_entities:
+                continue
+            if key := node_public_key(node_info):
+                record_notify_node_keys({node_id: key})
+            _add_or_update_node_entity(node_id, node_info.get("user", {}).get("longName") or str(node_id))
+
+    _on_other_gateway_unloaded(hass, config_entry, _add_missing_node_entities)
 
 
 def _notify_owned_by_other(
@@ -434,10 +475,13 @@ async def _add_channel_entities(
         if channel["role"] != "DISABLED"
     ]
     channel_ids = await config_entry.runtime_data.client.async_get_channel_ids()
-    entities = [
-        MeshtasticChannelNotify(channel, channel_ids[channel["index"]], gateway_node_id=gateway["num"])
-        for channel in channels
-    ]
+
+    def _create_entities() -> list[MeshtasticChannelNotify]:
+        return [
+            MeshtasticChannelNotify(channel, channel_ids[channel["index"]], gateway_node_id=gateway["num"])
+            for channel in channels
+        ]
+
     platform = entity_platform.async_get_current_platform()
     entity_registry = er.async_get(hass)
 
@@ -450,20 +494,26 @@ async def _add_channel_entities(
     # A gateway that unloads or reloads may come back with other channels, so it takes its routes off entities of
     # other gateways and the channels it has then add theirs back.
     config_entry.async_on_unload(_remove_gateway_routes)
-    _migrate_legacy_channel_unique_ids(entity_registry, channels, entities)
-    new_entities = []
-    for e in entities:
-        registered_entity_id = entity_registry.async_get_entity_id(
-            platform.domain, platform.platform_name, cast("str", e.unique_id)
-        )
-        if registered_entity_id is None or registered_entity_id not in platform.domain_entities:
-            new_entities.append(e)
-        else:
-            existing_entity = cast("MeshtasticChannelNotify", platform.domain_entities[registered_entity_id])
-            existing_entity.update_from(e)
+    _migrate_legacy_channel_unique_ids(entity_registry, channels, _create_entities())
 
-    if new_entities:
-        async_add_entities(new_entities)
+    @callback
+    def _add_or_update_entities() -> None:
+        new_entities = []
+        for e in _create_entities():
+            registered_entity_id = entity_registry.async_get_entity_id(
+                platform.domain, platform.platform_name, cast("str", e.unique_id)
+            )
+            if registered_entity_id is None or registered_entity_id not in platform.domain_entities:
+                new_entities.append(e)
+            else:
+                existing_entity = cast("MeshtasticChannelNotify", platform.domain_entities[registered_entity_id])
+                existing_entity.update_from(e)
+
+        if new_entities:
+            async_add_entities(new_entities)
+
+    _add_or_update_entities()
+    _on_other_gateway_unloaded(hass, config_entry, _add_or_update_entities)
 
 
 class MeshtasticNodeNotify(NotifyEntity):

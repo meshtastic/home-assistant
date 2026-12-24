@@ -1,0 +1,144 @@
+# SPDX-FileCopyrightText: 2026 Meshtastic Home Assistant contributors
+#
+# SPDX-License-Identifier: MIT
+
+"""Two gateways that share a channel or a node share its notify entity, and either can carry it alone."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, patch
+
+import pytest
+from homeassistant.config_entries import ConfigEntryDisabler
+from homeassistant.const import STATE_UNAVAILABLE
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.entity_component import DATA_INSTANCES
+
+from custom_components.meshtastic.const import (
+    CONF_OPTION_FILTER_NODES,
+    CONF_OPTION_NOTIFY_PLATFORM,
+    CONF_OPTION_NOTIFY_PLATFORM_CHANNELS,
+    CONF_OPTION_NOTIFY_PLATFORM_NODES,
+    DOMAIN,
+)
+
+from .conftest import GATEWAY_NUM, PEER_NUM, FakeClient, make_entry, make_node
+from .test_notify_channels import B_NUM, DEFAULT_KEY, channel, channel_unique_id, serve_channels
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from homeassistant.core import HomeAssistant
+    from pytest_homeassistant.common import MockConfigEntry
+
+C_NUM = 0x44444444
+ALPHA = channel(0, "Alpha", DEFAULT_KEY)
+SHARED = (channel_unique_id(ALPHA), f"meshtastic_node_{PEER_NUM}")
+
+
+@pytest.fixture
+def gateways() -> Iterator[list[MockConfigEntry]]:
+    entries, clients = [], {}
+    for index, num in enumerate((GATEWAY_NUM, B_NUM, C_NUM)):
+        client = FakeClient({num: make_node(num, f"Gateway {index}"), PEER_NUM: make_node(PEER_NUM, "Peer")}, num)
+        serve_channels(client, [channel(index, "Alpha", DEFAULT_KEY)])
+        entry = make_entry(
+            {
+                CONF_OPTION_FILTER_NODES: [{"id": num, "name": "Gateway"}, {"id": PEER_NUM, "name": "Peer"}],
+                CONF_OPTION_NOTIFY_PLATFORM: {
+                    CONF_OPTION_NOTIFY_PLATFORM_CHANNELS: True,
+                    CONF_OPTION_NOTIFY_PLATFORM_NODES: "selected",
+                },
+            },
+            unique_id=str(num),
+        )
+        clients[entry.entry_id] = client
+        entries.append(entry)
+    with (
+        patch(
+            "custom_components.meshtastic.MeshtasticApiClient",
+            side_effect=lambda *_, config_entry_id, **__: clients[config_entry_id],
+        ),
+        patch("custom_components.meshtastic.fetch_meshtastic_hardware_names", AsyncMock(return_value={})),
+    ):
+        yield entries
+
+
+async def _setup(hass: HomeAssistant, entries: list[MockConfigEntry]) -> None:
+    for entry in entries:
+        entry.add_to_hass(hass)
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+
+def _entity_ids(hass: HomeAssistant) -> list[str]:
+    return [er.async_get(hass).async_get_entity_id("notify", DOMAIN, unique_id) for unique_id in SHARED]
+
+
+def _available(hass: HomeAssistant) -> bool:
+    states = [hass.states.get(entity_id) for entity_id in _entity_ids(hass)]
+    return all(state is not None and state.state != STATE_UNAVAILABLE for state in states)
+
+
+def _routes(hass: HomeAssistant) -> dict[int, int]:
+    return dict(hass.data[DATA_INSTANCES]["notify"].get_entity(_entity_ids(hass)[0]).gateways)
+
+
+async def test_the_other_gateways_keep_shared_entities_when_one_is_disabled(
+    hass: HomeAssistant, gateways: list[MockConfigEntry], caplog: pytest.LogCaptureFixture
+) -> None:
+    await _setup(hass, gateways)
+    entity_ids = _entity_ids(hass)
+    assert _available(hass)
+    assert _routes(hass) == {GATEWAY_NUM: 0, B_NUM: 1, C_NUM: 2}
+
+    await hass.config_entries.async_set_disabled_by(gateways[0].entry_id, ConfigEntryDisabler.USER)
+    await hass.async_block_till_done()
+    assert _available(hass)
+    assert _routes(hass) == {B_NUM: 1, C_NUM: 2}
+
+    await hass.config_entries.async_set_disabled_by(gateways[0].entry_id, None)
+    await hass.async_block_till_done()
+    assert _available(hass)
+    assert _routes(hass) == {GATEWAY_NUM: 0, B_NUM: 1, C_NUM: 2}
+    assert _entity_ids(hass) == entity_ids
+    assert "does not generate unique IDs" not in caplog.text
+
+
+async def test_shared_entities_survive_the_removal_of_a_gateway(
+    hass: HomeAssistant, gateways: list[MockConfigEntry]
+) -> None:
+    await _setup(hass, gateways[:2])
+    entity_ids = _entity_ids(hass)
+
+    await hass.config_entries.async_remove(gateways[0].entry_id)
+    await hass.async_block_till_done()
+
+    assert _entity_ids(hass) == entity_ids
+    assert _available(hass)
+    assert _routes(hass) == {B_NUM: 1}
+
+
+async def test_a_gateway_does_not_take_over_what_its_options_leave_out(
+    hass: HomeAssistant, gateways: list[MockConfigEntry]
+) -> None:
+    first, second, _ = gateways
+    await _setup(hass, [first, second])
+    hass.config_entries.async_update_entry(
+        second,
+        options={
+            CONF_OPTION_FILTER_NODES: [],
+            CONF_OPTION_NOTIFY_PLATFORM: {
+                CONF_OPTION_NOTIFY_PLATFORM_CHANNELS: False,
+                CONF_OPTION_NOTIFY_PLATFORM_NODES: "none",
+            },
+        },
+    )
+    await hass.async_block_till_done()
+
+    assert await hass.config_entries.async_unload(first.entry_id)
+    await hass.async_block_till_done()
+
+    states = [hass.states.get(entity_id) for entity_id in _entity_ids(hass)]
+    assert {state.state for state in states} == {STATE_UNAVAILABLE}
