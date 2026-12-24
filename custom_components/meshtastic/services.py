@@ -177,6 +177,45 @@ async def async_unregister_gateway(entry: MeshtasticConfigEntry) -> None:
     _service_handlers.pop(entry.entry_id, None)
 
 
+def _from_id(call: ServiceCall) -> str:
+    return str(call.data.get(ATTR_SERVICE_DATA_FROM, "")).strip()
+
+
+def _convert_device_id_to_node_id(hass: HomeAssistant, device_id: str) -> int | None:
+    device = dr.async_get(hass).async_get(device_id)
+    if device is None:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="device_not_found",
+            translation_placeholders={"device_id": device_id},
+        )
+
+    return next((int(i[1]) for i in device.identifiers if i[0] == DOMAIN), None)
+
+
+def _is_sender(hass: HomeAssistant, gateway_node: Mapping[str, Any], from_id: str) -> bool:
+    """
+    Return whether ``from_id`` names this gateway.
+
+    A text that is no id at all is ignored with a single gateway, as there is no other one it could mean.
+    """
+    if from_id.startswith("!"):
+        return (gateway_node.get("user") or {}).get("id") == from_id
+    if from_id.isnumeric():
+        return int(from_id) == gateway_node["num"]
+    if from_id.isalnum():
+        return _convert_device_id_to_node_id(hass, from_id) == gateway_node["num"]
+
+    entity = er.async_get(hass).async_get(from_id)
+    device_id = entity.device_id if entity is not None else None
+    if device_id and _convert_device_id_to_node_id(hass, device_id) == gateway_node["num"]:
+        return True
+    if len(hass.config_entries.async_entries(DOMAIN, include_ignore=False)) == 1:
+        LOGGER.warning("Ignoring '%s' as the sender of an action: it does not name a gateway", from_id)
+        return True
+    return _convert_device_id_to_node_id(hass, device_id or from_id) == gateway_node["num"]
+
+
 def _selected_entry_ids(hass: HomeAssistant, call: ServiceCall) -> set[str | None] | None:
     """Return the config entries the channel entity, or else the target device, belongs to; None selects nothing."""
     channel = str(call.data.get(ATTR_SERVICE_DATA_CHANNEL, ""))
@@ -187,7 +226,7 @@ def _selected_entry_ids(hass: HomeAssistant, call: ServiceCall) -> set[str | Non
         return {entity.config_entry_id}
 
     to = str(call.data.get(ATTR_SERVICE_DATA_TO, ""))
-    if ATTR_SERVICE_DATA_FROM in call.data or to.isnumeric() or not to.isalnum():
+    if _from_id(call) or to.isnumeric() or not to.isalnum():
         return None
     registry = dr.async_get(hass)
     device = registry.async_get(to)
@@ -198,26 +237,14 @@ def _selected_entry_ids(hass: HomeAssistant, call: ServiceCall) -> set[str | Non
     return entry_ids & {d.config_entry_id for d in devices if d.via_device_id is not None} or None
 
 
-async def _build_default_handler(  # noqa: PLR0915
+async def _build_default_handler(
     hass: HomeAssistant,
     entry: MeshtasticConfigEntry,
     client: MeshtasticApiClient,
     implementation: _ServiceImplementation,
 ) -> _ServiceHandler:
-    device_registry = dr.async_get(hass)
     entity_registry = er.async_get(hass)
     gateway_node = await client.async_get_own_node()
-
-    def _convert_device_id_to_node_id(device_id: str) -> int | None:
-        device = device_registry.async_get(device_id)
-        if device is None:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="device_not_found",
-                translation_placeholders={"device_id": device_id},
-            )
-
-        return next((int(i[1]) for i in device.identifiers if i[0] == DOMAIN), None)
 
     def _convert_entity_to_channel_index(entity_id: str) -> int:
         entity = entity_registry.async_get(entity_id)
@@ -241,18 +268,8 @@ async def _build_default_handler(  # noqa: PLR0915
         return attributes[STATE_ATTRIBUTE_CHANNEL_INDEX]
 
     async def handle_service_call(call: ServiceCall) -> ServiceResponse | object:  # noqa: PLR0912
-        if ATTR_SERVICE_DATA_FROM in call.data:
-            from_id = call.data[ATTR_SERVICE_DATA_FROM]
-            if from_id.startswith("!"):
-                if (gateway_node.get("user") or {}).get("id") != from_id:
-                    return _SERVICE_CANT_HANDLE_RESPONSE
-            elif from_id.isnumeric():
-                if int(from_id) != gateway_node["num"]:
-                    return _SERVICE_CANT_HANDLE_RESPONSE
-            else:
-                node_id = _convert_device_id_to_node_id(from_id)
-                if node_id != gateway_node["num"]:
-                    return _SERVICE_CANT_HANDLE_RESPONSE
+        if (from_id := _from_id(call)) and not _is_sender(hass, gateway_node, from_id):
+            return _SERVICE_CANT_HANDLE_RESPONSE
         selected_entry_ids = _selected_entry_ids(hass, call)
         if selected_entry_ids is not None and entry.entry_id not in selected_entry_ids:
             return _SERVICE_CANT_HANDLE_RESPONSE
@@ -264,7 +281,7 @@ async def _build_default_handler(  # noqa: PLR0915
                 elif to.isnumeric():
                     to = int(to)
                 elif to.isalnum():
-                    to = int(cast("int", _convert_device_id_to_node_id(to)))  # None raises TypeError, as before
+                    to = int(cast("int", _convert_device_id_to_node_id(hass, to)))  # None raises TypeError, as before
             else:
                 to = MeshInterface.BROADCAST_ADDR
 
