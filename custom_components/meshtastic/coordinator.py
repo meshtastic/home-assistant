@@ -391,6 +391,10 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         data: Mapping[str, Any],
         **kwargs,  # noqa: ANN003, ARG002
     ) -> None:
+        if data.get("latitude") is None or data.get("longitude") is None:
+            self._logger.debug("Received position without coordinates, ignoring event")
+            return
+
         new_position = data
         existing_position = self.data.get(node_id, {}).get("position", {})
         if existing_position == new_position and node_id not in self._pending_receipts:
