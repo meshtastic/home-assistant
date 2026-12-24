@@ -330,6 +330,22 @@ class MeshtasticApiClient:
     def get_own_node(self) -> Mapping[str, Any]:
         return self._interface.connected_node() or {}
 
+    async def _async_gateway_num(self) -> int:
+        """
+        Return the gateway's node number, waiting for the gateway to be confirmed.
+
+        Events carry the gateway number, but get_own_node() is empty until the startup
+        config exchange has completed. A packet that reaches a listener before then
+        waits for the confirmation and fires once with the confirmed gateway, instead
+        of being lost to a KeyError.
+        """
+        own = self.get_own_node()
+        if "num" in own:
+            return cast("int", own["num"])
+        while not await self._interface.connected_node_ready():
+            continue  # readiness was cleared again before this waiter resumed
+        return cast("int", self.get_own_node()["num"])
+
     def get_node_info(self, node_id: int) -> MeshNode | None:
         return self._interface.find_node(node_id=node_id)
 
@@ -590,6 +606,10 @@ class MeshtasticApiClient:
             self._hass.bus.async_fire(EVENT_MESHTASTIC_API_NODE_DISCOVERED, dict(event_data))
 
     async def _on_text_message(self, node: MeshNode, packet: Packet) -> None:
+        # The event names the gateway, which only the confirmed config exchange
+        # provides: a message that arrives while the gateway is still starting up
+        # waits for it here, so it is delivered once instead of lost to a KeyError.
+        gateway_id = await self._async_gateway_num()
         if packet.to_id == MeshInterface.BROADCAST_NUM:
             to_channel = packet.channel_index
             to_node = None
@@ -611,6 +631,7 @@ class MeshtasticApiClient:
             packet.app_payload,
             to_node=to_node,
             to_channel=to_channel,
+            gateway=gateway_id,
             remember=(
                 (packet.from_id, packet.mesh_packet.id, packet.app_payload, False) if packet.mesh_packet.id else None
             ),
@@ -652,7 +673,7 @@ class MeshtasticApiClient:
         # it against this gateway's direct-message entity. (A broadcast replay
         # may also arrive under the broadcast address.) Off-target replays are
         # dropped unrecorded, so a correctly addressed copy can still deliver.
-        gateway_id = self.get_own_node().get("num")
+        gateway_id = await self._async_gateway_num()
         if packet.to_id != gateway_id and not (
             rr == storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST and packet.to_id == MeshInterface.BROADCAST_NUM
         ):
@@ -673,6 +694,7 @@ class MeshtasticApiClient:
             message,
             to_node=to_node,
             to_channel=to_channel,
+            gateway=gateway_id,
             store_forward=True,
             message_id=original_id or None,
             remember=(packet.from_id, original_id, message, True) if original_id else None,
@@ -704,6 +726,7 @@ class MeshtasticApiClient:
         *,
         to_node: int | None,
         to_channel: int | None,
+        gateway: int,
         store_forward: bool = False,
         message_id: int | None = None,
         remember: tuple[int | None, int, str, bool] | None = None,
@@ -718,7 +741,7 @@ class MeshtasticApiClient:
                 "from_short_name": from_short_name,
                 "from_long_name": from_long_name,
                 "to": {"node": to_node, "channel": to_channel},
-                "gateway": self.get_own_node()["num"],
+                "gateway": gateway,
                 "message": message,
                 # hop_start is 0 on packets from firmware too old to set it, so the hop count is unknown
                 "hops_away": (
@@ -749,6 +772,7 @@ class MeshtasticApiClient:
             self._remember_text_message(*remember[:3], replay=remember[3])
 
     async def _on_detection_sensor(self, node: MeshNode, packet: Packet) -> None:
+        gateway_id = await self._async_gateway_num()
         if packet.to_id == MeshInterface.BROADCAST_NUM:
             to_channel = packet.channel_index
             to_node = None
@@ -761,7 +785,7 @@ class MeshtasticApiClient:
             {
                 "from": packet.from_id,
                 "to": {"node": to_node, "channel": to_channel},
-                "gateway": self.get_own_node()["num"],
+                "gateway": gateway_id,
                 "message": packet.app_payload,
             },
         )
@@ -771,6 +795,7 @@ class MeshtasticApiClient:
         self._hass.bus.async_fire(EVENT_MESHTASTIC_API_DETECTION_SENSOR, event_data)
 
     async def _on_waypoint(self, node: MeshNode, packet: Packet) -> None:
+        gateway_id = await self._async_gateway_num()
         waypoint = self._message_to_dict(packet.app_payload)
         self._modify_position(waypoint)
 
@@ -786,7 +811,7 @@ class MeshtasticApiClient:
             {
                 "from": packet.from_id,
                 "to": {"node": to_node, "channel": to_channel},
-                "gateway": self.get_own_node()["num"],
+                "gateway": gateway_id,
                 "waypoint": waypoint,
             },
         )
@@ -796,6 +821,7 @@ class MeshtasticApiClient:
         self._hass.bus.async_fire(EVENT_MESHTASTIC_API_WAYPOINT, event_data)
 
     async def _on_mesh_beacon(self, node: MeshNode, packet: Packet) -> None:
+        gateway_id = await self._async_gateway_num()
         if packet.to_id == MeshInterface.BROADCAST_NUM:
             to_channel = packet.channel_index
             to_node = None
@@ -809,7 +835,7 @@ class MeshtasticApiClient:
             {
                 "from": packet.from_id,
                 "to": {"node": to_node, "channel": to_channel},
-                "gateway": self.get_own_node()["num"],
+                "gateway": gateway_id,
                 "beacon": self._message_to_dict(packet.app_payload),
                 "hop_start": packet.mesh_packet.hop_start,
                 "hop_limit": packet.mesh_packet.hop_limit,
