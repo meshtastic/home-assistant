@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Callable
 import pytest
 
 from custom_components.meshtastic.aiomeshtastic.connection.streaming import StreamingClientTransport
+from custom_components.meshtastic.aiomeshtastic.errors import MeshGatewayIdentityError
 from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2
 from custom_components.meshtastic.meshtastic_tcp import server
 
@@ -32,6 +33,13 @@ class FakeInterface:
     def __init__(self) -> None:
         self._connection = FakeConnection()
         self.packets: asyncio.Queue[mesh_pb2.FromRadio] = asyncio.Queue()
+        self.identity_refused = False
+
+    async def forward_client_write(self, packet: bytes, to_radio: mesh_pb2.ToRadio) -> bool:
+        if self.identity_refused:
+            msg = "Gateway identity was refused"
+            raise MeshGatewayIdentityError(msg)
+        return await self._connection.forward(packet, to_radio)
 
     async def from_radio_stream(self) -> AsyncIterator[mesh_pb2.FromRadio]:
         while True:
@@ -205,6 +213,24 @@ async def test_disconnect_is_never_forwarded(proxy: server.MeshtasticTcpProxy, v
     assert not other_writer.closing
     other_reader.feed_eof()
     await other
+
+
+async def test_a_refused_gateway_disconnects_the_proxy_client_without_forwarding(
+    proxy: server.MeshtasticTcpProxy,
+) -> None:
+    # the write is held while the reconnecting radio is judged and fails on
+    # refusal, so the client is dropped instead of its text reaching the
+    # replacement radio
+    proxy._interface.identity_refused = True
+    reader, writer = client()
+    handler = asyncio.create_task(proxy._handle_client(reader, writer))
+
+    send(reader, mesh_pb2.ToRadio(packet=mesh_pb2.MeshPacket(to=1, decoded={"payload": b"secret"})))
+    async with asyncio.timeout(2):
+        await handler
+
+    assert writer.closing
+    assert proxy._interface._connection.sent == []
 
 
 def bootstrap(nonce: int) -> list[mesh_pb2.FromRadio]:

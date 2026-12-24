@@ -1110,9 +1110,15 @@ async def test_a_send_during_reconnect_is_held_until_the_identity_is_confirmed(
 
         send = asyncio.create_task(interface.send_text_message("secret"))
         admin = asyncio.create_task(interface.send_admin_message(GATEWAY_NUM, admin_pb2.AdminMessage(set_time_only=1)))
+        # a proxy or web client's write takes the same hold, not the raw connection
+        forwarded_packet = mesh_pb2.ToRadio(packet=mesh_pb2.MeshPacket(to=PEER_NUM, decoded={"payload": b"secret"}))
+        forwarded = asyncio.create_task(
+            interface.forward_client_write(forwarded_packet.SerializeToString(), forwarded_packet)
+        )
         await settle()
         assert not send.done()
         assert not admin.done()
+        assert not forwarded.done()
         assert [w for w in written if w.HasField("packet")] == []
 
         release_exchange.set()
@@ -1122,7 +1128,61 @@ async def test_a_send_during_reconnect_is_held_until_the_identity_is_confirmed(
             await asyncio.wait_for(send, timeout=5)
         with pytest.raises(MeshGatewayIdentityError):
             await asyncio.wait_for(admin, timeout=5)
+        with pytest.raises(MeshGatewayIdentityError):
+            await asyncio.wait_for(forwarded, timeout=5)
         assert [w for w in written if w.HasField("packet")] == []
+    finally:
+        release_exchange.set()
+        await interface.stop()
+
+
+async def test_a_forwarded_write_goes_through_once_the_gateway_is_confirmed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # the other side of the hold: a proxy or web client's write waits out
+    # the reconnect's identity check, then reaches the confirmed radio
+    monkeypatch.setattr(interface_module.random, "randint", lambda _a, _b: 0)
+    radio = FakeRadio()
+    interface = await start_gateway(radio)
+    written: list[mesh_pb2.ToRadio] = []
+    original_send_packet = radio._send_packet
+
+    async def recording_send_packet(packet: bytes) -> bool:
+        written.append(mesh_pb2.ToRadio.FromString(packet))
+        return await original_send_packet(packet)
+
+    radio._send_packet = recording_send_packet  # type: ignore[method-assign]
+    exchange_started = asyncio.Event()
+    release_exchange = asyncio.Event()
+
+    async def delayed_request_config(
+        minimal: bool = False,  # noqa: FBT001, FBT002, ARG001
+        on_packet: object = None,
+    ) -> bool:
+        exchange_started.set()
+        await release_exchange.wait()
+        for packet in gateway_exchange(GATEWAY_NUM, GATEWAY_KEY_BYTES):
+            await on_packet(packet)  # type: ignore[operator]
+        return True
+
+    radio.request_config = delayed_request_config  # type: ignore[method-assign]
+    try:
+        reconnect = asyncio.create_task(interface._reconnect_while_running(force=True))
+        await asyncio.wait_for(exchange_started.wait(), timeout=5)
+
+        forwarded_packet = mesh_pb2.ToRadio(packet=mesh_pb2.MeshPacket(to=PEER_NUM, decoded={"payload": b"hello"}))
+        forwarded = asyncio.create_task(
+            interface.forward_client_write(forwarded_packet.SerializeToString(), forwarded_packet)
+        )
+        await settle()
+        assert not forwarded.done()
+        assert [w for w in written if w.HasField("packet")] == []
+
+        release_exchange.set()
+        await asyncio.wait_for(reconnect, timeout=5)
+        assert not interface.identity_refused
+        assert await asyncio.wait_for(forwarded, timeout=5)
+        assert [w.packet.decoded.payload for w in written if w.HasField("packet")] == [b"hello"]
     finally:
         release_exchange.set()
         await interface.stop()

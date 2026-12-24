@@ -1661,6 +1661,18 @@ class MeshInterface:
         async for packet in self._listen():
             yield packet
 
+    async def forward_client_write(self, packet: bytes, to_radio: mesh_pb2.ToRadio) -> bool:
+        """
+        Forward another client's write (the TCP proxy's or the web client's) to the radio.
+
+        It takes the same hold as Home Assistant's own writes: a client
+        writing while a reconnect's identity check is still running would
+        otherwise reach a replacement radio before it is refused, and be
+        told the write succeeded.
+        """
+        await self._hold_outgoing_write()
+        return await self._connection.forward(packet, to_radio)
+
     async def _listen(self) -> AsyncIterator[mesh_pb2.FromRadio]:
         with ClientApiConnectionPacketStreamListener() as listener:
             self._packet_stream_listeners.append(listener)
