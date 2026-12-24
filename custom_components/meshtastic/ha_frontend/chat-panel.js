@@ -1476,7 +1476,7 @@ class MeshtasticChatPanel extends HTMLElement {
     let result;
     try {
       // the slot can hold another channel by now; the gateway only applies the change to the one shown here
-      result = await this._hass.callWS({ ...message, expected_url: details.data.url ?? null });
+      result = await this._hass.callWS({ ...message, expected_url: details.data.settings_url ?? null });
     } catch (err) {
       details.busy = null;
       if (this._details === details) this._renderDetails();

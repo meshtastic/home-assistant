@@ -23,7 +23,6 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 from homeassistant.helpers.storage import Store
-from homeassistant.helpers.typing import UNDEFINED, UndefinedType
 from homeassistant.util import dt as dt_util
 from homeassistant.util import location as location_util
 from homeassistant.util.hass_dict import HassKey
@@ -772,7 +771,7 @@ class MeshtasticChat:
             msg = f"Unknown channel {index}"
             raise vol.Invalid(msg)
         # before the next await, so it belongs to the settings shown: the panel sends it back as expected_url
-        url = client.channel_url([index], add=True) if share_urls else None
+        settings_url = client.channel_url([index], lora=False) if share_urls else None
         settings = channel.get("settings", {})
         module_settings = settings.get("moduleSettings", {})
         lora = (await client.async_get_node_local_config()).get("lora", {})
@@ -803,27 +802,28 @@ class MeshtasticChat:
             },
             "activity": self.channel_activity(index),
             "conversation": channel_conversation(index),
-            "url": url,
+            "url": client.channel_url([index], add=True) if share_urls else None,
             "url_all": client.channel_url() if share_urls else None,
+            "settings_url": settings_url,
         }
 
     async def async_set_channel(  # noqa: PLR0913
         self,
         index: int,
         *,
+        expected_url: str | None,
         role: str | None = None,
         name: str | None = None,
         key: str = CHAT_CHANNEL_KEY_KEEP,
         uplink_enabled: bool | None = None,
         downlink_enabled: bool | None = None,
         position_precision: int | None = None,
-        expected_url: str | UndefinedType | None = UNDEFINED,
         user: User | None = None,
     ) -> dict[str, Any]:
         """
         Create or change a channel on the gateway; fields left out keep their current value.
 
-        ``expected_url`` is the share link of the channel the caller means to change, None for a free slot. The
+        ``expected_url`` is the ``settings_url`` of the channel the caller means to change, None for a free slot. The
         change is refused when the slot holds something else by now.
 
         A disabled slot becomes a secondary channel with a fresh AES-256 key unless another key is chosen. The
@@ -835,7 +835,7 @@ class MeshtasticChat:
             raise vol.Invalid(msg)
         client = self.entry.runtime_data.client
         current = await self._async_get_channel(index)
-        if expected_url is not UNDEFINED and expected_url != client.channel_url([index], add=True):
+        if expected_url != client.channel_url([index], lora=False):
             msg = f"Channel {index} changed since it was opened; close it and open it again"
             raise vol.Invalid(msg)
         current_role = (current or {}).get("role", CHAT_CHANNEL_ROLE_DISABLED)
@@ -1417,7 +1417,7 @@ async def websocket_chat_channel(
         vol.Optional("position_precision"): vol.All(
             vol.Coerce(int), vol.Range(min=0, max=CHAT_POSITION_PRECISION_FULL)
         ),
-        vol.Optional("expected_url"): vol.Any(str, None),
+        vol.Required("expected_url"): vol.Any(str, None),
     }
 )
 @websocket_api.async_response
@@ -1439,7 +1439,7 @@ async def websocket_chat_channel_set(
                 uplink_enabled=msg.get("uplink_enabled"),
                 downlink_enabled=msg.get("downlink_enabled"),
                 position_precision=msg.get("position_precision"),
-                expected_url=msg.get("expected_url", UNDEFINED),
+                expected_url=msg["expected_url"],
                 user=connection.user,
             )
     except vol.Invalid as e:

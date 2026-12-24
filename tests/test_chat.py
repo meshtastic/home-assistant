@@ -75,6 +75,7 @@ class FakeClient:
             2: self._channel(2, "DISABLED", "", ""),
         }
         self.written_channels: list[dict[str, Any]] = []
+        self.hop_limit = 3
         self.metadata = {"firmwareVersion": "2.7.26.abcdef", "hwModel": "HELTEC_V3", "role": "CLIENT"}
 
     @staticmethod
@@ -160,15 +161,16 @@ class FakeClient:
         self.written_channels.append({"index": index, "role": role, "name": name, "psk": psk})
         return stored
 
-    def channel_url(self, indexes: list[int] | None = None, *, add: bool = False) -> str | None:
+    def channel_url(self, indexes: list[int] | None = None, *, add: bool = False, lora: bool = True) -> str | None:
         enabled = [i for i in sorted(self.channels) if self.channels[i]["role"] != "DISABLED"]
         if indexes is not None:
             enabled = [i for i in enabled if i in indexes]
         if not enabled:
             return None
-        return f"https://meshtastic.org/e/{'?add=true' if add else ''}#" + "-".join(
+        url = f"https://meshtastic.org/e/{'?add=true' if add else ''}#" + "-".join(
             f"{i}{self.channels[i]['settings']['name']}" for i in enabled
         )
+        return f"{url}-hops{self.hop_limit}" if lora else url
 
     async def async_get_all_nodes(self) -> dict[int, dict[str, Any]]:
         return {
@@ -205,7 +207,7 @@ class FakeClient:
         }
 
     async def async_get_node_local_config(self) -> dict[str, Any]:
-        return {"lora": {"region": "EU_868", "modemPreset": "LONG_FAST", "hopLimit": 3}}
+        return {"lora": {"region": "EU_868", "modemPreset": "LONG_FAST", "hopLimit": self.hop_limit}}
 
     async def async_get_node_module_config(self) -> dict[str, Any]:
         return {"mqtt": {"enabled": True, "address": "mqtt.example.org"}, "storeForward": {"enabled": False}}
@@ -838,8 +840,12 @@ async def test_set_channel(chat_setup: ChatSetup) -> None:
     _, chat, client = chat_setup
     user = SimpleNamespace(name="Steve Smith", is_admin=True)
 
+    async def set_channel(index: int, **changes: Any) -> dict[str, Any]:
+        expected_url = client.channel_url([index], lora=False)
+        return await chat.async_set_channel(index, expected_url=expected_url, **changes)
+
     # a free slot becomes a secondary channel with a fresh 256 bit key
-    created = await chat.async_set_channel(3, name="Hikers", user=user)
+    created = await set_channel(3, name="Hikers", user=user)
     assert (created["index"], created["role"], created["name"]) == (3, "SECONDARY", "Hikers")
     assert created["key_bytes"] == 32
     assert created["public"] is False
@@ -849,53 +855,53 @@ async def test_set_channel(chat_setup: ChatSetup) -> None:
     assert len(first_key) == 32
 
     # renaming keeps the key
-    renamed = await chat.async_set_channel(3, name="Hikers2")
+    renamed = await set_channel(3, name="Hikers2")
     assert renamed["name"] == "Hikers2"
     assert client.written_channels[-1]["psk"] == first_key
 
     # key choices
-    assert (await chat.async_set_channel(3, key="default"))["public"] is True
+    assert (await set_channel(3, key="default"))["public"] is True
     assert client.written_channels[-1]["psk"] == b"\x01"
-    await chat.async_set_channel(3, key="none")
+    await set_channel(3, key="none")
     assert client.written_channels[-1]["psk"] == b""
-    await chat.async_set_channel(3, key="random128")
+    await set_channel(3, key="random128")
     assert len(client.written_channels[-1]["psk"]) == 16
-    await chat.async_set_channel(3, key=base64.b64encode(b"k" * 16).decode())
+    await set_channel(3, key=base64.b64encode(b"k" * 16).decode())
     assert client.written_channels[-1]["psk"] == b"k" * 16
 
     # flags and position precision
-    flags = await chat.async_set_channel(3, uplink_enabled=True, position_precision=13)
+    flags = await set_channel(3, uplink_enabled=True, position_precision=13)
     assert flags["uplink_enabled"] is True
     assert flags["downlink_enabled"] is False
     assert flags["position_precision_bits"] == 13
     assert flags["position_precision"] == 2918
 
     # disabling frees the slot again
-    disabled = await chat.async_set_channel(3, role="DISABLED")
+    disabled = await set_channel(3, role="DISABLED")
     assert disabled == {"index": 3, "role": "DISABLED", "conversation": "channel:3"}
     targets = await chat.async_targets()
     assert targets["free_channel_indexes"] == [2, 3, 4, 5, 6, 7]
 
     # the primary channel can be renamed and its flags changed, but it keeps its role and key
-    primary = await chat.async_set_channel(0, name="Main", uplink_enabled=True)
+    primary = await set_channel(0, name="Main", uplink_enabled=True)
     assert primary["name"] == "Main"
     assert client.written_channels[-1]["role"] == "PRIMARY"
     assert client.written_channels[-1]["psk"] == b"\x01"
 
     with pytest.raises(vol.Invalid, match="primary channel cannot be disabled"):
-        await chat.async_set_channel(0, role="DISABLED")
+        await set_channel(0, role="DISABLED")
     with pytest.raises(vol.Invalid, match="key of the primary channel"):
-        await chat.async_set_channel(0, key="random")
+        await set_channel(0, key="random")
     with pytest.raises(vol.Invalid, match="Only channel 0"):
-        await chat.async_set_channel(1, role="PRIMARY")
+        await set_channel(1, role="PRIMARY")
     with pytest.raises(vol.Invalid, match="limited to 11 bytes"):
-        await chat.async_set_channel(1, name="x" * 12)
+        await set_channel(1, name="x" * 12)
     with pytest.raises(vol.Invalid, match="not valid base64"):
-        await chat.async_set_channel(1, key="!!!")
+        await set_channel(1, key="!!!")
     with pytest.raises(vol.Invalid, match="A key must be"):
-        await chat.async_set_channel(1, key=base64.b64encode(b"short").decode())
+        await set_channel(1, key=base64.b64encode(b"short").decode())
     with pytest.raises(vol.Invalid, match="between 0 and 7"):
-        await chat.async_set_channel(8)
+        await set_channel(8)
 
 
 @pytest.mark.parametrize(
@@ -926,10 +932,10 @@ async def test_websocket_channel_set_permissions(  # noqa: PLR0913
         await ws.send_json({"id": 2, "type": "meshtastic/chat/channel", "entry_id": entry.entry_id, "index": 1})
         details = (await ws.receive_json())["result"]
         assert (details["url"] is not None) is allowed
+        assert (details["settings_url"] is not None) is allowed
 
-        await ws.send_json(
-            {"id": 3, "type": "meshtastic/chat/channel/set", "entry_id": entry.entry_id, "index": 2, "name": "New"}
-        )
+        change = {"type": "meshtastic/chat/channel/set", "entry_id": entry.entry_id}
+        await ws.send_json({"id": 3, **change, "index": 2, "name": "New", "expected_url": None})
         response = await ws.receive_json()
         if allowed:
             assert response["success"]
@@ -940,16 +946,13 @@ async def test_websocket_channel_set_permissions(  # noqa: PLR0913
 
     if admin_allowed:
         ws = await hass_ws_client(hass)
-        await ws.send_json(
-            {"id": 3, "type": "meshtastic/chat/channel/set", "entry_id": entry.entry_id, "index": 1, "key": "!!!"}
-        )
+        change |= {"index": 1, "expected_url": client.channel_url([1], lora=False)}
+        await ws.send_json({"id": 3, **change, "key": "!!!"})
         response = await ws.receive_json()
         assert response["error"]["code"] == "invalid_format"
 
         client.request_error = MeshtasticApiClientError("No acknowledgement received")
-        await ws.send_json(
-            {"id": 4, "type": "meshtastic/chat/channel/set", "entry_id": entry.entry_id, "index": 1, "name": "X"}
-        )
+        await ws.send_json({"id": 4, **change, "name": "X"})
         response = await ws.receive_json()
         assert response["error"]["code"] == "unknown_error"
         assert response["error"]["message"] == "No acknowledgement received"
@@ -964,7 +967,7 @@ async def test_websocket_channel_set_refuses_a_replaced_channel(
     await async_setup_chat(hass, entry)
     ws = await hass_ws_client(hass)
     await ws.send_json({"id": 1, "type": "meshtastic/chat/channel", "entry_id": entry.entry_id, "index": 1})
-    opened = (await ws.receive_json())["result"]["url"]
+    opened = (await ws.receive_json())["result"]["settings_url"]
 
     # both slots are taken by another channel while the editor and the new channel form stay open
     client.channels[1] = FakeClient._channel(1, "SECONDARY", "New", "AQ==")
@@ -980,12 +983,19 @@ async def test_websocket_channel_set_refuses_a_replaced_channel(
         response = await ws.receive_json()
         assert response["error"]["code"] == "invalid_format"
         assert "changed since it was opened" in response["error"]["message"]
+    # a panel from before this check does not say which channel it shows
+    await ws.send_json({"id": 5, **command, "index": 1, "role": "DISABLED"})
+    error = (await ws.receive_json())["error"]
+    assert error["code"] == "invalid_format"
+    assert "expected_url" in error["message"]
     assert client.written_channels == []
 
-    current = client.channel_url([1], add=True)
-    await ws.send_json({"id": 5, **command, "index": 1, "role": "DISABLED", "expected_url": current})
+    await ws.send_json({"id": 6, "type": "meshtastic/chat/channel", "entry_id": entry.entry_id, "index": 1})
+    current = (await ws.receive_json())["result"]["settings_url"]
+    client.hop_limit = 2  # a setting of the gateway, not of the channel
+    await ws.send_json({"id": 7, **command, "index": 1, "role": "DISABLED", "expected_url": current})
     assert (await ws.receive_json())["success"]
-    await ws.send_json({"id": 6, **command, "index": 1, "name": "Mine", "expected_url": None})
+    await ws.send_json({"id": 8, **command, "index": 1, "name": "Mine", "expected_url": None})
     assert (await ws.receive_json())["success"]
     await async_unload_chat(hass, entry)
 
@@ -1005,7 +1015,7 @@ async def test_websocket_channel_set_checks_after_a_running_change(
         return await write(*args, **kwargs)
 
     client.async_write_channel = slow_write
-    opened = client.channel_url([1], add=True)
+    opened = client.channel_url([1], lora=False)
     change = {"type": "meshtastic/chat/channel/set", "entry_id": entry.entry_id, "index": 1, "expected_url": opened}
     await ws.send_json({"id": 1, **change, "name": "New"})
     await writing.wait()
@@ -1022,7 +1032,7 @@ async def test_websocket_channel_set_checks_after_a_running_change(
 
 async def test_channel_details_url_belongs_to_the_settings(chat_setup: ChatSetup) -> None:
     _, chat, client = chat_setup
-    opened = client.channel_url([1], add=True)
+    opened = client.channel_url([1], lora=False)
     get_config = client.async_get_node_local_config
 
     async def replace_channel() -> dict[str, Any]:
@@ -1032,7 +1042,7 @@ async def test_channel_details_url_belongs_to_the_settings(chat_setup: ChatSetup
     client.async_get_node_local_config = replace_channel
     details = await chat.async_channel_details(1, share_urls=True)
     assert details["name"] == "SOSPrivate"
-    assert details["url"] == opened
+    assert details["settings_url"] == opened
 
 
 async def test_interface_write_and_request_channel() -> None:
@@ -1093,6 +1103,12 @@ async def test_api_client_channel_url_and_write() -> None:
     assert url_add.startswith("https://meshtastic.org/e/?add=true#")
     assert [s.name for s in decode(url_add).settings] == ["SOS"]
     assert client.channel_url([2]) is None
+
+    settings_url = client.channel_url([1], lora=False)
+    local_config.lora.hop_limit = 2
+    assert client.channel_url([1], lora=False) == settings_url
+    second.settings.psk = b"t" * 16
+    assert client.channel_url([1], lora=False) != settings_url
 
     stored = await client.async_write_channel(
         3,
