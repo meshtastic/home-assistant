@@ -20,6 +20,7 @@ from homeassistant.helpers.service_info.hassio import HassioServiceInfo
 from homeassistant.helpers.service_info.usb import UsbServiceInfo
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 
+from custom_components import meshtastic as meshtastic_module
 from custom_components.meshtastic.api import MeshtasticApiClientCommunicationError
 from custom_components.meshtastic.config_flow import CannotConnectError, validate_input_for_connection
 from custom_components.meshtastic.const import (
@@ -28,6 +29,8 @@ from custom_components.meshtastic.const import (
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
     CONF_CONNECTION_TYPE,
+    CONF_GATEWAY_NODE_NUM,
+    CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_FILTER_NODES,
     CONF_OPTION_NODE,
     CONF_OPTION_NOTIFY_PLATFORM,
@@ -36,13 +39,14 @@ from custom_components.meshtastic.const import (
     DOMAIN,
 )
 
-from .conftest import GATEWAY_KEY, GATEWAY_NUM, HOST, PEER_NUM, canonical, make_entry, make_node
+from .conftest import GATEWAY_KEY, GATEWAY_NUM, HOST, PEER_KEY, PEER_NUM, canonical, make_entry, make_node
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
     from pytest_homeassistant.common import MockConfigEntry
 
 NEW_HOST = "192.0.2.99"
+OTHER_NUM = 0x33333333
 
 
 def _setup_entry_patch() -> Any:
@@ -121,6 +125,8 @@ async def test_hassio_updates_existing_tcp_gateway_after_confirmation(
     assert result["reason"] == "already_configured"
     assert entry.data[CONF_CONNECTION_TCP_HOST] == "local-mesh-gateway"
     assert entry.data[CONF_CONNECTION_TCP_PORT] == 4404
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == GATEWAY_NUM
     assert hass.config_entries.async_entries(DOMAIN) == [entry]
     assert (await _discover_app(hass, port=4404))["reason"] == "already_configured"
     validate_input.assert_awaited_once()
@@ -244,7 +250,15 @@ async def test_manual_tcp_flow_creates_entry_with_nodes_and_options(
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["title"] == "Gateway"
-    assert result["data"] == {CONF_CONNECTION_TYPE: "tcp", **connection}
+    # the confirmed gateway's key and number are carried into the entry,
+    # so a renumber before the first setup is proven by the key instead
+    # of going stale
+    assert result["data"] == {
+        CONF_CONNECTION_TYPE: "tcp",
+        **connection,
+        CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY,
+        CONF_GATEWAY_NODE_NUM: GATEWAY_NUM,
+    }
     # chat is off unless asked for; the other chat options keep their defaults
     assert result["options"].pop("chat")["enable"] is False
     assert result["options"] == {
@@ -420,6 +434,11 @@ async def test_reconfigure_keeps_a_gateway_that_was_renumbered_with_the_same_key
 
     assert result["reason"] == "reconfigure_successful"
     assert entry.data[CONF_CONNECTION_TCP_HOST] == NEW_HOST
+    # the confirmed renumber is persisted at once, not left for setup to
+    # rediscover: a keyless gateway at the new number is judged against it
+    assert entry.unique_id == str(canonical(GATEWAY_KEY))
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == canonical(GATEWAY_KEY)
 
 
 async def test_reconfigure_to_another_device_aborts_without_changes(
@@ -433,6 +452,36 @@ async def test_reconfigure_to_another_device_aborts_without_changes(
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "different_device"
     assert entry.data[CONF_CONNECTION_TCP_HOST] == HOST
+
+
+async def test_reconfigure_to_a_keyless_different_device_aborts_without_changes(
+    hass: HomeAssistant, validate_input: AsyncMock, entry: MockConfigEntry
+) -> None:
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY})
+    other = make_node(0x33333333, "Other")
+    validate_input.return_value = (other, {other["num"]: other})
+
+    result = await _reconfigure(hass, entry, NEW_HOST)
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "different_device"
+    assert entry.data[CONF_CONNECTION_TCP_HOST] == HOST
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+
+
+async def test_reconfigure_keeps_a_keyless_gateway_at_the_known_number(
+    hass: HomeAssistant, validate_input: AsyncMock, entry: MockConfigEntry
+) -> None:
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY})
+    keyless = make_node(GATEWAY_NUM, "Gateway")
+    validate_input.return_value = (keyless, {GATEWAY_NUM: keyless})
+
+    result = await _reconfigure(hass, entry, NEW_HOST)
+
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_CONNECTION_TCP_HOST] == NEW_HOST
+    # the saved key survives a keyless confirmation, so setup still enforces it
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
 
 
 async def test_reconfigure_cannot_connect_shows_the_form_again(
@@ -529,3 +578,238 @@ async def test_partial_metadata_survives_setup_and_options_reload(
     assert peer.serial_number == ((user or {}).get("id") or f"!{PEER_NUM:08x}")
     assert peer.via_device_id == gateway.id
     assert registry.async_get_entity_id("notify", DOMAIN, f"meshtastic_node_{PEER_NUM}") is not None
+
+
+async def test_reconfigure_repairs_a_legacy_unique_id_from_the_gateway_entity_evidence(
+    hass: HomeAssistant, validate_input: AsyncMock, entry: MockConfigEntry
+) -> None:
+    # a legacy entry with no numeric unique id is matched against the number
+    # its gateway entity carries, and the confirmed number is persisted so
+    # the reload setup judges a keyless gateway against it
+    hass.config_entries.async_update_entry(
+        entry, unique_id=None, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY}
+    )
+    er.async_get(hass).async_get_or_create(
+        DOMAIN, DOMAIN, f"{entry.entry_id}_gateway_{GATEWAY_NUM}", config_entry=entry
+    )
+    keyless = make_node(GATEWAY_NUM, "Gateway")
+    validate_input.return_value = (keyless, {GATEWAY_NUM: keyless})
+
+    result = await _reconfigure(hass, entry, NEW_HOST)
+
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_CONNECTION_TCP_HOST] == NEW_HOST
+    assert entry.unique_id == str(GATEWAY_NUM)
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+
+
+async def test_reconfigure_after_an_unproven_keyed_load_while_conflicted_does_not_persist_it(
+    hass: HomeAssistant, validate_input: AsyncMock, entry: MockConfigEntry, fake_client: Any
+) -> None:
+    # a keyed gateway loads while gateway entities conflict and no key is
+    # saved, but that load proves nothing: reconfigure must not take the
+    # live gateway as the known identity, match it against itself, and
+    # persist its number and key, locking the other conflicted number out
+    other_num = 0x33333333
+    hass.config_entries.async_update_entry(entry, unique_id=None)
+    for num in (GATEWAY_NUM, other_num):
+        er.async_get(hass).async_get_or_create(DOMAIN, DOMAIN, f"{entry.entry_id}_gateway_{num}", config_entry=entry)
+    fake_client.nodes[other_num] = make_node(other_num, "Gateway", PEER_KEY)
+    fake_client.gateway_num = other_num
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id is None
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+
+    validate_input.return_value = (fake_client.nodes[other_num], fake_client.nodes)
+    result = await _reconfigure(hass, entry, NEW_HOST)
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "different_device"
+    assert entry.data[CONF_CONNECTION_TCP_HOST] == HOST
+    assert entry.unique_id is None
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+
+
+async def test_reconfigure_after_an_unproven_keyed_load_at_a_different_number_does_not_persist_it(
+    hass: HomeAssistant, validate_input: AsyncMock, entry: MockConfigEntry, fake_client: Any
+) -> None:
+    # a numeric unique id, no saved key and no gateway entities yet: a keyed
+    # gateway at a different number loads unproven, and the gateway entities
+    # platform setup would create at its number must not become the sole
+    # entity evidence overriding the unique id, or reconfigure would take
+    # the live gateway as proven, match it against itself, and persist its
+    # number and key, locking the gateway at the known number out
+    other_num = 0x33333333
+    fake_client.nodes[other_num] = make_node(other_num, "Gateway", PEER_KEY)
+    fake_client.gateway_num = other_num
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(GATEWAY_NUM)
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+    assert er.async_get(hass).async_get_entity_id(DOMAIN, DOMAIN, f"{entry.entry_id}_gateway_{other_num}") is None
+
+    validate_input.return_value = (fake_client.nodes[other_num], fake_client.nodes)
+    result = await _reconfigure(hass, entry, NEW_HOST)
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "different_device"
+    assert entry.data[CONF_CONNECTION_TCP_HOST] == HOST
+    assert entry.unique_id == str(GATEWAY_NUM)
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+
+
+async def test_reconfigure_after_a_saved_key_match_while_conflicted_still_succeeds(
+    hass: HomeAssistant, validate_input: AsyncMock, entry: MockConfigEntry, fake_client: Any
+) -> None:
+    # the saved key is the recovery from conflicted evidence: a gateway
+    # matching it loads, heals the entry, and reconfigures as itself
+    other_num = 0x33333333
+    hass.config_entries.async_update_entry(
+        entry, unique_id=None, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY}
+    )
+    for num in (GATEWAY_NUM, other_num):
+        er.async_get(hass).async_get_or_create(DOMAIN, DOMAIN, f"{entry.entry_id}_gateway_{num}", config_entry=entry)
+    fake_client.nodes[other_num] = make_node(other_num, "Gateway", GATEWAY_KEY)
+    fake_client.gateway_num = other_num
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    assert entry.unique_id == str(other_num)
+
+    validate_input.return_value = (fake_client.nodes[other_num], fake_client.nodes)
+    result = await _reconfigure(hass, entry, NEW_HOST)
+
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_CONNECTION_TCP_HOST] == NEW_HOST
+    assert entry.unique_id == str(other_num)
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+
+
+@pytest.mark.usefixtures("fake_client")
+@pytest.mark.parametrize(
+    ("gateway_num", "reason"),
+    [(OTHER_NUM, "reconfigure_successful"), (GATEWAY_NUM, "different_device")],
+)
+async def test_reconfigure_after_a_loaded_same_key_renumber_judges_the_confirmed_number(
+    hass: HomeAssistant,
+    validate_input: AsyncMock,
+    entry: MockConfigEntry,
+    gateway_num: int,
+    reason: str,
+) -> None:
+    # a same-key reconnect renumbers the loaded gateway and the pin
+    # confirms the new number in entry data; the gateway snapshot setup
+    # captured still names the retired number with the saved key.
+    # Reconfigure must judge a keyless gateway against the confirmed
+    # number: the original radio there is accepted, and a keyless radio
+    # at the retired number is refused instead of overwriting the
+    # confirmed number and unique id with the stale snapshot's
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY})
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    pinned = meshtastic_module.MeshtasticApiClient.call_args.kwargs["on_gateway_identity_pinned"]
+    pinned(OTHER_NUM, GATEWAY_KEY)
+    await hass.async_block_till_done()
+    assert entry.unique_id == str(OTHER_NUM)
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == OTHER_NUM
+    # the pin moves the runtime snapshot with it...
+    assert entry.runtime_data.gateway_node["num"] == OTHER_NUM
+    # ...and even a snapshot left stale at the retired number must not
+    # prove identity from its key alone
+    entry.runtime_data.gateway_node = make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY)
+
+    keyless = make_node(gateway_num, "Gateway")
+    validate_input.return_value = (keyless, {gateway_num: keyless})
+    result = await _reconfigure(hass, entry, NEW_HOST)
+
+    assert result["reason"] == reason
+    assert entry.data[CONF_CONNECTION_TCP_HOST] == (NEW_HOST if reason == "reconfigure_successful" else HOST)
+    assert entry.unique_id == str(OTHER_NUM)
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == OTHER_NUM
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+
+
+async def test_reconfigure_keeps_a_key_learned_while_validation_waits(
+    hass: HomeAssistant, validate_input: AsyncMock, entry: MockConfigEntry
+) -> None:
+    # the running client learns the gateway's key while reconfigure is
+    # awaiting validation, and the validation response is keyless at the
+    # accepted number: the final write is built from the entry data as
+    # it stands at the decision, so the learned key survives instead of
+    # being dropped by a copy taken before the wait
+    keyless = make_node(GATEWAY_NUM, "Gateway")
+
+    async def learn_key_during_validation(*_args: object, **_kwargs: object) -> tuple[dict, dict]:
+        hass.config_entries.async_update_entry(
+            entry,
+            data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY, CONF_GATEWAY_NODE_NUM: GATEWAY_NUM},
+        )
+        return keyless, {GATEWAY_NUM: keyless}
+
+    validate_input.side_effect = learn_key_during_validation
+    result = await _reconfigure(hass, entry, NEW_HOST)
+
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_CONNECTION_TCP_HOST] == NEW_HOST
+    assert entry.data[CONF_GATEWAY_PUBLIC_KEY] == GATEWAY_KEY
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == GATEWAY_NUM
+
+
+async def test_reconfigure_refuses_a_stale_result_after_a_renumber_during_validation(
+    hass: HomeAssistant, validate_input: AsyncMock, entry: MockConfigEntry
+) -> None:
+    # validation read the gateway keyed at its old number, then the
+    # running client proved a same-key renumber before the decision:
+    # the stale result carries the saved key, but writing it would
+    # restore the retired number over the confirmed one, so the
+    # endpoint result is judged against the identity as it now stands
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY})
+    stale = make_node(GATEWAY_NUM, "Gateway", GATEWAY_KEY)
+
+    async def pin_renumber_during_validation(*_args: object, **_kwargs: object) -> tuple[dict, dict]:
+        hass.config_entries.async_update_entry(
+            entry,
+            unique_id=str(OTHER_NUM),
+            data={**entry.data, CONF_GATEWAY_NODE_NUM: OTHER_NUM},
+        )
+        return stale, {GATEWAY_NUM: stale}
+
+    validate_input.side_effect = pin_renumber_during_validation
+    result = await _reconfigure(hass, entry, NEW_HOST)
+
+    assert result["reason"] == "different_device"
+    assert entry.data[CONF_CONNECTION_TCP_HOST] == HOST
+    assert entry.unique_id == str(OTHER_NUM)
+    assert entry.data[CONF_GATEWAY_NODE_NUM] == OTHER_NUM
+
+
+@pytest.mark.parametrize("key", [GATEWAY_KEY, None])
+async def test_manual_readd_does_not_bind_a_legacy_entry_against_its_gateway_entity_evidence(
+    hass: HomeAssistant, validate_input: AsyncMock, entry: MockConfigEntry, key: str | None
+) -> None:
+    # a legacy entry with no saved key whose numeric unique id disagrees
+    # with its sole gateway entity number: startup and reconfigure treat
+    # the entity number as the known gateway, so manually re-adding a
+    # radio at the unique id's number must not write its endpoint, key
+    # and number over the entry and install it as the identity setup
+    # then treats as authoritative
+    er.async_get(hass).async_get_or_create(DOMAIN, DOMAIN, f"{entry.entry_id}_gateway_{OTHER_NUM}", config_entry=entry)
+    gateway = make_node(GATEWAY_NUM, "Gateway", key)
+    validate_input.return_value = (gateway, {GATEWAY_NUM: gateway})
+
+    flow_id = await _start_manual_tcp(hass)
+    with _setup_entry_patch():
+        result = await hass.config_entries.flow.async_configure(
+            flow_id, {CONF_CONNECTION_TCP_HOST: NEW_HOST, CONF_CONNECTION_TCP_PORT: 4403}
+        )
+        await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "different_device"
+    assert entry.data[CONF_CONNECTION_TCP_HOST] == HOST
+    assert CONF_GATEWAY_PUBLIC_KEY not in entry.data
+    assert CONF_GATEWAY_NODE_NUM not in entry.data
+    assert len(hass.config_entries.async_entries(DOMAIN)) == 1

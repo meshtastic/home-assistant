@@ -19,6 +19,7 @@ from homeassistant.auth.const import GROUP_ID_READ_ONLY
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 
+from custom_components.meshtastic.aiomeshtastic.errors import MeshGatewayIdentityError
 from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2
 from custom_components.meshtastic.const import (
     CONF_OPTION_FILTER_NODES,
@@ -200,7 +201,7 @@ async def test_two_tabs_in_one_browser_keep_their_own_sessions(
         yield mesh_pb2.FromRadio()
 
     fake_client._interface = SimpleNamespace(  # type: ignore[attr-defined]
-        _connection=SimpleNamespace(forward=AsyncMock()), from_radio_stream=from_radio_stream
+        forward_client_write=AsyncMock(), from_radio_stream=from_radio_stream
     )
     _, gateway = await setup_gateway(hass)
     paths = [
@@ -227,6 +228,32 @@ async def test_two_tabs_in_one_browser_keep_their_own_sessions(
         await asyncio.gather(*consumers, return_exceptions=True)
 
     assert statuses == [HTTPStatus.OK, HTTPStatus.OK]
+
+
+async def test_a_refused_gateway_answers_the_web_client_with_an_error(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_client_no_auth: ClientSessionGenerator,
+    fake_client: FakeClient,
+) -> None:
+    # a write held through the identity check fails on refusal; the web
+    # client must see that failure, not a 200 for a text the wrong radio got
+    fake_client._interface = SimpleNamespace(  # type: ignore[attr-defined]
+        forward_client_write=AsyncMock(side_effect=MeshGatewayIdentityError("Gateway identity was refused"))
+    )
+    _, gateway = await setup_gateway(hass)
+    path = parse_qs(urlparse((await open_web_client(hass_ws_client, hass, gateway))["result"]["url"]).query)["path"][0]
+    http = await hass_client_no_auth()
+
+    put = await http.put(
+        f"{path}/api/v1/toradio",
+        data=mesh_pb2.ToRadio(
+            packet=mesh_pb2.MeshPacket(to=PEER_NUM, decoded={"payload": b"secret"})
+        ).SerializeToString(),
+        headers={"Content-Type": "application/x-protobuf"},
+    )
+
+    assert put.status == HTTPStatus.BAD_GATEWAY
 
 
 def test_a_token_expires_when_idle() -> None:

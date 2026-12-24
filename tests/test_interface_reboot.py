@@ -141,23 +141,30 @@ def telemetry_packet(from_id: int, rx_time: int, battery_level: int = 87) -> mes
     return packet
 
 
-def announcement_packet(from_id: int, long_name: str, rx_time: int = 123456) -> mesh_pb2.FromRadio:
+def announcement_packet(
+    from_id: int, long_name: str, rx_time: int = 123456, public_key: bytes | None = None
+) -> mesh_pb2.FromRadio:
     packet = mesh_pb2.FromRadio()
     mesh_packet = packet.packet
     mesh_packet.__setattr__("from", from_id)
     mesh_packet.rx_time = rx_time
     mesh_packet.decoded.portnum = portnums_pb2.PortNum.NODEINFO_APP
-    mesh_packet.decoded.payload = mesh_pb2.User(id=f"!{from_id:08x}", long_name=long_name).SerializeToString()
+    user = mesh_pb2.User(id=f"!{from_id:08x}", long_name=long_name)
+    if public_key is not None:
+        user.public_key = public_key
+    mesh_packet.decoded.payload = user.SerializeToString()
     return packet
 
 
-def position_packet(from_id: int, rx_time: int) -> mesh_pb2.FromRadio:
+def position_packet(
+    from_id: int, rx_time: int, latitude_i: int = 481_370_000, longitude_i: int = 115_750_000
+) -> mesh_pb2.FromRadio:
     packet = mesh_pb2.FromRadio()
     mesh_packet = packet.packet
     mesh_packet.__setattr__("from", from_id)
     mesh_packet.rx_time = rx_time
     mesh_packet.decoded.portnum = portnums_pb2.PortNum.POSITION_APP
-    mesh_packet.decoded.payload = mesh_pb2.Position(latitude_i=481_370_000, longitude_i=115_750_000).SerializeToString()
+    mesh_packet.decoded.payload = mesh_pb2.Position(latitude_i=latitude_i, longitude_i=longitude_i).SerializeToString()
     return packet
 
 
@@ -788,6 +795,70 @@ async def test_live_fields_follow_the_peers_key_across_the_reconnect(
         await interface.stop()
 
 
+@pytest.mark.parametrize(
+    ("retry_key", "retry_name", "replacement_position", "expected_latitude"),
+    [
+        # a replacement peer announcing itself with a different key: the
+        # original's live position goes, the replacement's own stays
+        (b"\x02" * 32, "Replacement Peer", True, 491_370_000),
+        (b"\x02" * 32, "Replacement Peer", False, None),
+        # the same peer announcing a rename: its live position is still its own
+        (b"\x01" * 32, "Renamed Peer", False, 481_370_000),
+    ],
+)
+async def test_live_fields_follow_the_announced_key_across_the_reconnect(
+    retry_key: bytes, retry_name: str, *, replacement_position: bool, expected_latitude: int | None
+) -> None:
+    """A live announcement in the retry establishes ownership just as a node_info record does."""
+    retry_packets = [
+        mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+        node_packet(0x1111, "Gateway"),
+        # no node_info for the peer: it identifies itself by announcing
+        announcement_packet(0x8888, retry_name, rx_time=234567, public_key=retry_key),
+    ]
+    if replacement_position:
+        retry_packets.append(position_packet(0x8888, 234568, latitude_i=491_370_000))
+    radio = FakeRadio()
+    radio.incomplete_config_requests = 1
+    radio.config_stream_packets = [
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            node_packet(0x8888, "Peer P", public_key=b"\x01" * 32),
+        ],
+        retry_packets,
+    ]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    await interface.start()
+    try:
+        for _ in range(500):
+            if 0x8888 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+
+        # a live position from Peer P while the exchange is still unfinished
+        radio.receive(position_packet(0x8888, 123456))
+        await settle()
+        assert interface._node_database[0x8888]["position"]["latitudeI"] == 481_370_000
+        assert interface._node_database[0x8888]["lastHeard"] == 123456
+
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        record = interface._node_database[0x8888]
+        assert record["user"]["longName"] == retry_name
+        if expected_latitude is None:
+            assert "position" not in record
+        else:
+            assert record["position"]["latitudeI"] == expected_latitude
+        # last-heard is the retry traffic's, never the original peer's
+        assert record["lastHeard"] == (234568 if replacement_position else 234567)
+    finally:
+        await interface.stop()
+
+
 async def test_reconnect_retries_an_incomplete_config_exchange_before_reporting_connected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1140,7 +1211,11 @@ async def test_a_loop_initiated_reconnect_still_commits_its_exchange() -> None:
         await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
         await settle()
         events.clear()
-        radio.config_stream_packets = [[node_packet(0x4444, "Peer B")]]
+        # a completed exchange identifies the gateway with my_info; one that
+        # never does is refused once an identity is pinned
+        radio.config_stream_packets = [
+            [mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)), node_packet(0x4444, "Peer B")]
+        ]
 
         # the stream ends under the loop, which reconnects by itself
         await radio.disconnect()
