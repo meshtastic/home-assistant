@@ -247,7 +247,7 @@
         },
         "from": {
           "name": "From",
-          "description": "Select the gateway node to send the message from. If not provided, the best gateway node is chosen automatically. Can be a home assistant device, meshtastic node number or meshtastic user id."
+          "description": "Select the gateway node to send the message from. If not provided, the gateway of the channel entity or device is used, otherwise the first gateway. Can be a home assistant device, meshtastic node number or meshtastic user id."
         },
         "to": {
           "name": "To",

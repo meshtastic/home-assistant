@@ -192,8 +192,27 @@ async def _channel_index_on_gateway(
     return None if any_gateway else await async_same_channel_index(client, owner, index, entity_id)
 
 
+def _selected_entry_ids(hass: HomeAssistant, call: ServiceCall) -> set[str | None] | None:
+    """Return the config entries the channel entity, or else the target device, belongs to; None selects nothing."""
+    channel = str(call.data.get(ATTR_SERVICE_DATA_CHANNEL, ""))
+    if channel and not channel.isnumeric():
+        entity = er.async_get(hass).async_get(channel)
+        if entity is None or hass.data[DATA_COMPONENT].get_entity(entity.entity_id) is None:
+            return None
+        return {entity.config_entry_id}
+
+    to = str(call.data.get(ATTR_SERVICE_DATA_TO, ""))
+    if ATTR_SERVICE_DATA_FROM in call.data or to.isnumeric() or not to.isalnum():
+        return None
+    device = dr.async_get(hass).async_get(to)
+    if not isinstance(device, dr.DeviceEntry) or device.via_device_id is None:
+        return None
+    return set(device.config_entries) if device.is_composite_device else {device.config_entry_id}
+
+
 async def _build_default_handler(  # noqa: PLR0915
     hass: HomeAssistant,
+    entry: MeshtasticConfigEntry,
     client: MeshtasticApiClient,
     implementation: _ServiceImplementation,
 ) -> _ServiceHandler:
@@ -243,10 +262,13 @@ async def _build_default_handler(  # noqa: PLR0915
             elif from_id.isnumeric():
                 if int(from_id) != gateway_node["num"]:
                     return _SERVICE_CANT_HANDLE_RESPONSE
-            elif from_id.isalnum():
+            else:
                 node_id = _convert_device_id_to_node_id(from_id)
                 if node_id != gateway_node["num"]:
                     return _SERVICE_CANT_HANDLE_RESPONSE
+        selected_entry_ids = _selected_entry_ids(hass, call)
+        if selected_entry_ids is not None and entry.entry_id not in selected_entry_ids:
+            return _SERVICE_CANT_HANDLE_RESPONSE
         try:
             if ATTR_SERVICE_DATA_TO in call.data:
                 to = call.data[ATTR_SERVICE_DATA_TO]
@@ -381,7 +403,9 @@ async def _setup_service_request_telemetry_handler(
         metric_type = next(t for t in TelemetryType if t.value == call.data[ATTR_SERVICE_REQUEST_TELEMETRY_DATA_TYPE])
         return await entry.runtime_data.client.request_telemetry(to, metric_type)
 
-    _service_handlers[entry.entry_id][SERVICE_REQUEST_TELEMETRY] = await _build_default_handler(hass, client, handler)
+    _service_handlers[entry.entry_id][SERVICE_REQUEST_TELEMETRY] = await _build_default_handler(
+        hass, entry, client, handler
+    )
 
 
 async def _setup_service_request_position_handler(
@@ -390,7 +414,9 @@ async def _setup_service_request_position_handler(
     async def handler(call: ServiceCall, to: int, channel_index: int | None) -> Mapping[str, Any]:  # noqa: ARG001
         return await entry.runtime_data.client.request_position(to)
 
-    _service_handlers[entry.entry_id][SERVICE_REQUEST_POSITION] = await _build_default_handler(hass, client, handler)
+    _service_handlers[entry.entry_id][SERVICE_REQUEST_POSITION] = await _build_default_handler(
+        hass, entry, client, handler
+    )
 
 
 async def _setup_service_request_traceroute_handler(
@@ -399,7 +425,9 @@ async def _setup_service_request_traceroute_handler(
     async def handler(call: ServiceCall, to: int, channel_index: int | None) -> Mapping[str, Any]:  # noqa: ARG001
         return await entry.runtime_data.client.request_traceroute(to)
 
-    _service_handlers[entry.entry_id][SERVICE_REQUEST_TRACEROUTE] = await _build_default_handler(hass, client, handler)
+    _service_handlers[entry.entry_id][SERVICE_REQUEST_TRACEROUTE] = await _build_default_handler(
+        hass, entry, client, handler
+    )
 
 
 async def _setup_service_send_text_handler(
@@ -444,4 +472,4 @@ async def _setup_service_send_text_handler(
             is_reaction=call.data.get(ATTR_SERVICE_DATA_IS_REACTION, False),
         )
 
-    _service_handlers[entry.entry_id][SERVICE_SEND_TEXT] = await _build_default_handler(hass, client, handler)
+    _service_handlers[entry.entry_id][SERVICE_SEND_TEXT] = await _build_default_handler(hass, entry, client, handler)
