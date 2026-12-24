@@ -269,14 +269,15 @@ class MeshInterface:
         # A reconnect over a confirmed snapshot leaves this clear and merges,
         # preserving the records it already holds.
         self._config_snapshot_unconfirmed = False
-        # records live mesh traffic created or updated while the snapshot is
-        # unconfirmed, by node number. A mesh packet is not exchange state,
-        # so the reconnect discard above must keep these and drop only the
-        # records the interrupted exchange itself reported, or a peer heard
-        # live during it would vanish until it announced again. Each record
-        # is snapshotted at its live update, so exchange records applied
-        # afterwards do not ride along with it, and the dict is cleared
-        # whenever the snapshot is confirmed or rebuilt again.
+        # fields live mesh traffic set while the snapshot is unconfirmed, by
+        # node number. A mesh packet is not exchange state, so the reconnect
+        # discard above must keep these and drop only what the interrupted
+        # exchange itself reported, or a peer heard live during it would
+        # vanish until it announced again. Only the fields each live packet
+        # actually set are kept, never the whole record it touched: a text
+        # updating receipt time must not carry the dump's position along
+        # and publish it as current. The dict is cleared whenever the
+        # snapshot is confirmed or rebuilt again.
         self._unconfirmed_live_nodes: dict[int, dict[str, Any]] = {}
         self._queue: asyncio.Queue = asyncio.Queue()
 
@@ -1104,8 +1105,12 @@ class MeshInterface:
             self._create_db_node(node_id, updates)
             if notify:
                 await self._notify_node_update(node_id)
+        else:
+            # telemetry or position for a node the database does not hold is
+            # not applied, so there is no live field to keep either
+            return
         if notify:
-            self._note_live_node_update(node_id)
+            self._note_live_node_update(node_id, updates)
 
     def _notify_app_listeners(self, packet: Packet[Any]) -> None:
         node_id = int(cast("int", packet.from_id))
@@ -1189,11 +1194,14 @@ class MeshInterface:
         self._connected_node_queue_status = None
         self._node_database = {}
 
-    def _note_live_node_update(self, node_id: int) -> None:
+    def _note_live_node_update(self, node_id: int, updates: Mapping[str, Any]) -> None:
         # only while unconfirmed: a confirmed snapshot is merged into, not
-        # discarded, so its live records need no separate keeping
-        if self._config_snapshot_unconfirmed and node_id in self._node_database:
-            self._unconfirmed_live_nodes[node_id] = copy.deepcopy(self._node_database[node_id])
+        # discarded, so its live fields need no separate keeping. The fields
+        # accumulate across packets, each at the value its live packet set,
+        # so a later exchange record overwriting one does not replace it
+        if self._config_snapshot_unconfirmed:
+            kept = self._unconfirmed_live_nodes.setdefault(node_id, {"num": node_id})
+            kept.update(copy.deepcopy(dict(updates)))
 
     def _confirm_config_snapshot(self) -> None:
         self._config_snapshot_unconfirmed = False
@@ -1204,25 +1212,33 @@ class MeshInterface:
         # node that is new or actually changed, with its final record. Known
         # nodes the dump merely repeats stay silent, so a reconnect re-dump
         # does not report the whole database as updated or discovered.
+        # records as listeners last saw them, for nodes whose live fields are
+        # about to be restored over the discard: the final record is compared
+        # against these, not against the restored fields, or a retry
+        # reporting the live value again would look unchanged and listeners
+        # would keep whatever the interrupted dump last told them
+        pre_restore: dict[int, dict[str, Any] | None] = {}
         if self._config_snapshot_unconfirmed:
             # the snapshot under this commit is the partial rebuild of a
             # startup exchange that never completed, not a confirmed one:
             # discard it, gateway fields included, so records only that
             # interrupted exchange reported do not survive into the snapshot
-            # this completed exchange publishes. Records live mesh traffic
-            # created or updated during it are not the exchange's, so they
-            # are put back for the staged records to merge into. The flag
-            # stays set until the staged records are applied, so a commit
-            # that fails partway is discarded again by the next attempt,
-            # which restores the same live records from their snapshots
-            # rather than whatever the failed commit merged into them.
+            # this completed exchange publishes. Fields live mesh traffic
+            # set during it are not the exchange's, so they are put back for
+            # the staged records to merge into. The flag stays set until the
+            # staged records are applied, so a commit that fails partway is
+            # discarded again by the next attempt, which restores the same
+            # live fields rather than whatever the failed commit merged in.
+            pre_restore = {
+                node_id: copy.deepcopy(self._node_database.get(node_id)) for node_id in self._unconfirmed_live_nodes
+            }
             self._clear_config_snapshot()
             self._node_database.update(copy.deepcopy(self._unconfirmed_live_nodes))
         before: dict[int, dict[str, Any] | None] = {}
         for packet in staged:
             touched = self._node_touched_by(packet)
             if touched is not None and touched not in before:
-                before[touched] = copy.deepcopy(self._node_database.get(touched))
+                before[touched] = pre_restore.pop(touched, copy.deepcopy(self._node_database.get(touched)))
             await self._process_connected_node_packets(packet)
             self._apply_node_info_record(packet)
             # mesh traffic delivered live during the window staged its node
@@ -1234,6 +1250,11 @@ class MeshInterface:
                     await self._apply_mesh_packet_state(parsed, notify=False)
             self._apply_node_timestamp(packet)
 
+        # restored nodes the staged exchange never touched still compare
+        # against their pre-restore records: one whose final record lost
+        # dump-only fields has changed as far as listeners are concerned,
+        # while one restored exactly as last seen stays silent
+        before.update(pre_restore)
         # the completed exchange is applied, so the snapshot it built (or
         # merged into) is confirmed from here on
         self._confirm_config_snapshot()
@@ -1263,9 +1284,10 @@ class MeshInterface:
 
         timestamped = self._apply_node_timestamp(packet)
         if timestamped is not None:
-            # live contact with a peer the exchange reported, like a state
-            # packet from it: the record is no longer the exchange's alone
-            self._note_live_node_update(timestamped)
+            # live contact with a peer the exchange reported: keep the
+            # receipt fields it set, and only those, through a discard
+            record = self._node_database[timestamped]
+            self._note_live_node_update(timestamped, {"lastHeard": record["lastHeard"], "snr": record["snr"]})
             await self._notify_node_update(timestamped)
 
     def _apply_node_info_record(self, packet: mesh_pb2.FromRadio) -> int | None:
@@ -1646,7 +1668,7 @@ class MeshInterface:
             self._connected_node_ready.clear()
             self._clear_config_snapshot()
             # the rebuild below is applied live by the packet loop and stays
-            # unconfirmed until its completion response arrives; live records
+            # unconfirmed until its completion response arrives; live fields
             # kept from an earlier unconfirmed rebuild were cleared with it
             self._config_snapshot_unconfirmed = True
             self._unconfirmed_live_nodes.clear()

@@ -659,14 +659,72 @@ async def test_live_peers_from_an_interrupted_exchange_survive_the_reconnect() -
         await settle()
 
         # Peer A was only in the interrupted exchange, so it is discarded;
-        # the live peers were heard on the mesh, so they stay, with no
-        # second notification for records the commit did not change
+        # the live peers were heard on the mesh, so the fields their packets
+        # set stay, while the user records only the dump supplied do not.
+        # Peers D and E are notified again because their final records lost
+        # those dump-only fields; the announcement peer is restored exactly
+        # as listeners last saw it, so it stays silent
         assert set(interface._node_database) == {0x1111, 0x4444, 0x5555, 0x6666, 0x7777}
         assert interface._node_database[0x5555]["user"]["longName"] == "Live Peer"
         assert interface._node_database[0x6666]["deviceMetrics"]["batteryLevel"] == 87
+        assert "user" not in interface._node_database[0x6666]
         assert interface._node_database[0x7777]["lastHeard"] == 123456
-        assert [node_id for node_id, _ in events] == [0x1111, 0x4444]
+        assert "user" not in interface._node_database[0x7777]
+        assert [node_id for node_id, _ in events] == [0x1111, 0x4444, 0x6666, 0x7777]
         assert radio.config_requests == 2
+    finally:
+        await interface.stop()
+
+
+async def test_a_live_text_does_not_carry_the_interrupted_dumps_position() -> None:
+    """Only the fields live traffic set survive: a text must not make the dump's position look current."""
+    peer = node_packet(0x8888, "Peer P")
+    peer.node_info.position.latitude_i = 481_370_000
+    peer.node_info.position.longitude_i = 115_750_000
+    radio = FakeRadio()
+    radio.incomplete_config_requests = 1
+    radio.config_stream_packets = [
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            peer,
+        ],
+        # the completed retry omits Peer P entirely
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            node_packet(0x4444, "Peer B"),
+        ],
+    ]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    events = collect_node_updates(interface)
+    await interface.start()
+    try:
+        for _ in range(500):
+            if 0x8888 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        assert "position" in interface._node_database[0x8888]
+
+        # a live text from Peer P updates only its receipt time and signal
+        radio.receive(timestamp_packet(0x8888, 123456))
+        await settle()
+        assert interface._node_database[0x8888]["lastHeard"] == 123456
+        events.clear()
+
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        # the live contact survives, but the position and user record only
+        # the interrupted dump supplied do not ride along with it, and
+        # listeners are told the final record instead of keeping the dump's
+        record = interface._node_database[0x8888]
+        assert record["lastHeard"] == 123456
+        assert "position" not in record
+        assert "user" not in record
+        assert 0x8888 in [node_id for node_id, _ in events]
     finally:
         await interface.stop()
 
