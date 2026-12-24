@@ -1040,7 +1040,7 @@ class MeshtasticChat:
         elif error != "NONE":
             message["status"] = MessageStatus.FAILED
             message["error"] = error
-        elif channel_index is None and ack_from == destination:
+        elif ack_from == destination:
             message["status"] = MessageStatus.DELIVERED
         else:
             message["status"] = MessageStatus.SENT
@@ -1057,8 +1057,8 @@ class MeshtasticChat:
                     "gateway": self.gateway_id,
                     "message_id": message["id"],
                     "to": {
-                        "node": destination if channel_index is None else None,
-                        "channel": channel_index,
+                        "node": None if destination == MeshInterface.BROADCAST_NUM else destination,
+                        "channel": channel_index if destination == MeshInterface.BROADCAST_NUM else None,
                     },
                     "message": message["text"],
                     "prefix": message.get("prefix"),
@@ -1073,7 +1073,8 @@ class MeshtasticChat:
         if gateway_id is None:
             return
         entity_registry = er.async_get(self.hass)
-        if channel_index is not None:
+        if destination == MeshInterface.BROADCAST_NUM:
+            assert channel_index is not None  # noqa: S101  (a broadcast always goes to a channel)
             unique_id = GatewayChannelEntity.build_unique_id(self.entry.entry_id, gateway_id, channel_index)
             from_name = f"{message['from_name']} ({message['from_user_id']})"
         else:
