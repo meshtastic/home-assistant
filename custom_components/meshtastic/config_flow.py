@@ -984,7 +984,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         self.options: dict[str, Any] = {}
         self.nodes: Mapping[int, Mapping[str, Any]] | None = None
 
-    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:  # noqa: PLR0912
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Edit selected nodes and gateway options using available node metadata."""
         errors: dict[str, str] = {}
 
@@ -1016,7 +1016,6 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         already_selected_node_ids = [el["id"] for el in current_filter_node_option]
 
         if user_input is not None:
-            new_data = {}
             updated_filter_node_option = deepcopy(current_filter_node_option)
 
             removed_node_ids = [
@@ -1039,32 +1038,25 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     }
                 )
 
+            self.options[CONF_OPTION_FILTER_NODES] = updated_filter_node_option
+            for section in (
+                CONF_OPTION_NOTIFY_PLATFORM,
+                CONF_OPTION_WEB_CLIENT,
+                CONF_OPTION_TCP_PROXY,
+                CONF_OPTION_CHAT,
+            ):
+                if section in user_input:
+                    self.options[section] = user_input[section]
+
             if user_input.get(CONF_OPTION_ADD_ANOTHER_NODE, False):
-                self.options[CONF_OPTION_FILTER_NODES] = updated_filter_node_option
                 return await self.async_step_init()
-            new_data[CONF_OPTION_FILTER_NODES] = updated_filter_node_option
 
-            if CONF_OPTION_NOTIFY_PLATFORM in user_input:
-                new_data[CONF_OPTION_NOTIFY_PLATFORM] = user_input[CONF_OPTION_NOTIFY_PLATFORM]
+            if await validate_tcp_proxy_port(self.hass, self.config_entry, user_input):
+                return self.async_create_entry(title="", data=self.options)
 
-            if CONF_OPTION_WEB_CLIENT in user_input:
-                new_data[CONF_OPTION_WEB_CLIENT] = user_input[CONF_OPTION_WEB_CLIENT]
-
-            if CONF_OPTION_CHAT in user_input:
-                new_data[CONF_OPTION_CHAT] = user_input[CONF_OPTION_CHAT]
-
-            if CONF_OPTION_TCP_PROXY in user_input:
-                if not await validate_tcp_proxy_port(self.hass, self.config_entry, user_input):
-                    errors["base"] = "option_invalid"
-                    errors["tcp_proxy"] = "port_in_use"
-                else:
-                    new_data[CONF_OPTION_TCP_PROXY] = user_input[CONF_OPTION_TCP_PROXY]
-
-            if not errors:
-                return self.async_create_entry(
-                    title="",
-                    data=new_data,
-                )
+            errors["base"] = "option_invalid"
+            errors["tcp_proxy"] = "port_in_use"
+            already_selected_node_ids = [el["id"] for el in updated_filter_node_option]
 
         selected_nodes = {
             str(node_id): all_nodes.get(str(node_id), f"Unknown (id: {node_id})")
