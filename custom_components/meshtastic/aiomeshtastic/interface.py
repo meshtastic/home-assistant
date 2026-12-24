@@ -1599,13 +1599,31 @@ class MeshInterface:
         # contact and updates as before.
         if (
             not parsed.from_id
-            or not parsed.rx_time
             or parsed.from_id not in self._node_database
             or self._is_store_forward_text_replay(parsed)
         ):
             return None
-        self._node_database[parsed.from_id].update(lastHeard=parsed.rx_time, snr=parsed.rx_snr)
+        updates: dict[str, Any] = {"lastHeard": parsed.rx_time} if parsed.rx_time else {}
+        if self._connected_node_info is None or parsed.from_id != self._connected_node_info.my_node_num:
+            updates.update(self._reception_of(packet.packet))
+        node = self._node_database[parsed.from_id]
+        if not parsed.rx_time and updates.items() <= {"viaMqtt": False, **node}.items():
+            return None
+        node.update(updates)
         return parsed.from_id
+
+    @staticmethod
+    def _reception_of(packet: mesh_pb2.MeshPacket) -> dict[str, Any]:
+        """Return how a packet reached the gateway, by the rules of NodeDB::updateFrom and getHopsAway in firmware."""
+        if not packet.HasField("decoded"):
+            return {}
+        reception: dict[str, Any] = {"viaMqtt": packet.via_mqtt}
+        if packet.rx_snr:
+            reception["snr"] = packet.rx_snr
+        hops_known = packet.hop_start or packet.decoded.HasField("bitfield")
+        if hops_known and packet.hop_start >= packet.hop_limit:
+            reception["hopsAway"] = packet.hop_start - packet.hop_limit
+        return reception
 
     @staticmethod
     def _is_store_forward_text_replay(p: Packet[Any]) -> bool:
