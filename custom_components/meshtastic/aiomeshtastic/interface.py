@@ -60,7 +60,6 @@ from .protobuf import (
     telemetry_pb2,
 )
 from .protobuf.mesh_pb2 import MeshPacket
-from .redact import without_secrets
 
 # nanopb limits on MqttClientProxyMessage (mesh.options); firmware cannot decode anything larger.
 # A string's max_size counts its terminating NUL, so the 60 byte topic field holds 59 bytes of text.
@@ -1052,7 +1051,7 @@ class MeshInterface:
             return None
 
         if packet.app_payload is None:
-            self._logger.debug("Packet has no payload: %s", repr(without_secrets(packet.data)).replace("\n", ""))
+            self._logger.debug("Packet has no payload on port %s", packet.port_num)
             return None
 
         return packet

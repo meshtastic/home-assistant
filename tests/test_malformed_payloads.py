@@ -180,15 +180,29 @@ async def test_a_response_on_a_port_that_is_not_decoded_is_still_returned(
     assert response.data.payload == b"\xff"
 
 
-async def test_a_malformed_admin_payload_is_not_logged(
-    interface: MeshInterface, radio: AnsweringRadio, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize(
+    ("port", "payload"),
+    [
+        (portnums_pb2.PortNum.ADMIN_APP, b"\x0a\xffhunter2"),
+        (TEXT_PORT, b"hunter2\xff"),
+        (portnums_pb2.PortNum.DETECTION_SENSOR_APP, b"hunter2\xff"),
+        (portnums_pb2.PortNum.PRIVATE_APP, b"hunter2"),
+    ],
+    ids=["admin", "text", "detection-sensor", "unhandled-port"],
+)
+async def test_a_payload_that_is_not_decoded_is_not_logged(
+    interface: MeshInterface,
+    radio: AnsweringRadio,
+    caplog: pytest.LogCaptureFixture,
+    port: portnums_pb2.PortNum.ValueType,
+    payload: bytes,
 ) -> None:
     caplog.set_level(logging.DEBUG)
     texts = collect_texts(interface)
 
-    radio.receive(payload_packet(portnums_pb2.PortNum.ADMIN_APP, b"\x0a\xffhunter2"))
+    radio.receive(payload_packet(port, payload))
     radio.receive(payload_packet(TEXT_PORT, b"next"))
 
     assert await asyncio.wait_for(texts.get(), 2) == "next"
-    assert "Packet has no payload" in caplog.text
+    assert f"Packet has no payload on port {port}" in caplog.text
     assert "hunter2" not in caplog.text
