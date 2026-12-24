@@ -189,10 +189,13 @@ def _selected_entry_ids(hass: HomeAssistant, call: ServiceCall) -> set[str | Non
     to = str(call.data.get(ATTR_SERVICE_DATA_TO, ""))
     if ATTR_SERVICE_DATA_FROM in call.data or to.isnumeric() or not to.isalnum():
         return None
-    device = dr.async_get(hass).async_get(to)
-    if not isinstance(device, dr.DeviceEntry) or device.via_device_id is None:
+    registry = dr.async_get(hass)
+    device = registry.async_get(to)
+    if not isinstance(device, dr.DeviceEntry):
         return None
-    return set(device.config_entries) if device.is_composite_device else {device.config_entry_id}
+    devices = registry.async_get_devices_for_composite_device_id(to) if device.is_composite_device else [device]
+    entry_ids: set[str | None] = {entry.entry_id for entry in hass.config_entries.async_entries(DOMAIN)}
+    return entry_ids & {d.config_entry_id for d in devices if d.via_device_id is not None} or None
 
 
 async def _build_default_handler(  # noqa: PLR0915
