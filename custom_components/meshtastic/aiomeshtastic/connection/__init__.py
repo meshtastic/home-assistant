@@ -6,7 +6,9 @@
 import asyncio
 import contextlib
 import logging
+import math
 import random
+import time
 from abc import abstractmethod
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
@@ -16,6 +18,7 @@ from typing import Any, Self
 import google
 from google.protobuf.message import Message
 
+from ..const import TEXT_MESSAGE_INTERVAL  # noqa: TID252
 from ..packet import Packet  # noqa: TID252
 from ..protobuf import mesh_pb2, portnums_pb2  # noqa: TID252
 from ..redact import without_secrets  # noqa: TID252
@@ -71,6 +74,8 @@ class ClientApiConnection:
         self._queue_status: mesh_pb2.QueueStatus | None = None
         self._queue_status_update = asyncio.Event()
         self._link = 0
+        self._text_turn = asyncio.Lock()
+        self._last_text_write = -math.inf
         self._logger = LOGGER.getChild(self.__class__.__name__)
         self._reconnect_lock = asyncio.Lock()
         self._reconnect_in_progress = asyncio.Event()
@@ -440,6 +445,25 @@ class ClientApiConnection:
         finally:
             self._note_write(to_radio)
 
+    @asynccontextmanager
+    async def text_turn(self) -> AsyncIterator[Callable[[], None]]:
+        """Wait until the radio accepts another text; calling the given function after the write ends the turn."""
+        held = True
+
+        def end_turn() -> None:
+            nonlocal held
+            if held:
+                held = False
+                self._text_turn.release()
+
+        await self._text_turn.acquire()
+        try:
+            while (wait := self._last_text_write + TEXT_MESSAGE_INTERVAL - time.monotonic()) > 0:  # noqa: ASYNC110
+                await asyncio.sleep(wait)
+            yield end_turn
+        finally:
+            end_turn()
+
     async def forward(self, packet: bytes, to_radio: mesh_pb2.ToRadio) -> bool:
         """Send another client's ToRadio (the web client's or a proxy client's) to the radio as received."""
         try:
@@ -448,6 +472,8 @@ class ClientApiConnection:
             self._note_write(to_radio)
 
     def _note_write(self, to_radio: mesh_pb2.ToRadio) -> None:
+        if to_radio.packet.decoded.portnum == portnums_pb2.PortNum.TEXT_MESSAGE_APP:
+            self._last_text_write = time.monotonic()
         if self.on_write is not None:
             try:
                 self.on_write(to_radio)

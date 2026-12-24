@@ -34,6 +34,7 @@ from .aiomeshtastic import (
 from .aiomeshtastic import (
     TcpConnection as AioTcpConnection,
 )
+from .aiomeshtastic.const import TEXT_MESSAGE_INTERVAL
 from .aiomeshtastic.errors import MeshGatewayIdentityError, MeshRoutingError, MeshtasticError
 from .aiomeshtastic.protobuf import apponly_pb2, channel_pb2, mesh_pb2, portnums_pb2, storeforward_pb2
 from .const import (
@@ -44,6 +45,7 @@ from .const import (
     CONF_CONNECTION_TYPE,
     DOMAIN,
     LOGGER,
+    SEND_TEXT_TIMEOUT,
     ConnectionType,
 )
 from .renumber import canonical_node_num, node_public_key
@@ -131,6 +133,8 @@ class MeshtasticApiClientIdentityError(MeshtasticApiClientError):
 
 
 class MeshtasticApiClient:
+    _texts_in_progress = 0
+
     def __init__(  # noqa: PLR0913
         self,
         data: Mapping[str, Any],
@@ -411,6 +415,15 @@ class MeshtasticApiClient:
         event_data["message_id"] = message_id
         self._hass.bus.async_fire(EVENT_MESHTASTIC_API_TEXT_MESSAGE_OUT, event_data)
 
+    async def _send_text_message(self, timeout: float, text: str, **kwargs: Any) -> Packet | None:  # noqa: ASYNC109
+        """Send a text, with time on top of ``timeout`` for the turns of the texts still on their way."""
+        timeout += self._texts_in_progress * TEXT_MESSAGE_INTERVAL
+        self._texts_in_progress += 1
+        try:
+            return await asyncio.wait_for(self._interface.send_text_message(text, **kwargs), timeout)
+        finally:
+            self._texts_in_progress -= 1
+
     async def send_text(  # noqa: PLR0913
         self,
         text: str,
@@ -442,18 +455,16 @@ class MeshtasticApiClient:
             )
 
         try:
-            await asyncio.wait_for(
-                self._interface.send_text_message(
-                    text,
-                    destination=destination_id,
-                    want_ack=want_ack,
-                    channel_index=channel_index,
-                    packet_id=packet_id,
-                    reply_id=reply_id,
-                    is_reaction=is_reaction,
-                    on_message_sent=_on_message_sent,
-                ),
-                timeout=30,
+            await self._send_text_message(
+                SEND_TEXT_TIMEOUT,
+                text,
+                destination=destination_id,
+                want_ack=want_ack,
+                channel_index=channel_index,
+                packet_id=packet_id,
+                reply_id=reply_id,
+                is_reaction=is_reaction,
+                on_message_sent=_on_message_sent,
             )
         except TimeoutError:
             return False
@@ -489,17 +500,15 @@ class MeshtasticApiClient:
                 on_sent()
 
         try:
-            ack_packet = await asyncio.wait_for(
-                self._interface.send_text_message(
-                    text,
-                    destination=destination_id,
-                    want_ack=True,
-                    channel_index=channel_index,
-                    packet_id=packet_id,
-                    reply_id=reply_id,
-                    on_message_sent=_on_message_sent,
-                ),
-                timeout=ack_timeout,
+            ack_packet = await self._send_text_message(
+                ack_timeout,
+                text,
+                destination=destination_id,
+                want_ack=True,
+                channel_index=channel_index,
+                packet_id=packet_id,
+                reply_id=reply_id,
+                on_message_sent=_on_message_sent,
             )
         except TimeoutError:
             return None, None
