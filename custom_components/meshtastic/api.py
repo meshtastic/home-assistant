@@ -944,6 +944,14 @@ class MeshtasticApiClient:
         except MeshtasticError as e:
             raise self._request_failed(e) from e
 
+    async def _current_channel(self, index: int) -> channel_pb2.Channel | None:
+        """Return a channel as the gateway has it now, or the last known one when the gateway does not answer."""
+        try:
+            return await self._interface.request_channel(index)
+        except MeshtasticError:
+            self._logger.debug("Could not read channel %s before writing it", index, exc_info=True)
+        return next((c for c in self._interface.connected_node_channels() or [] if c.index == index), None)
+
     async def async_write_channel(  # noqa: PLR0913
         self,
         index: int,
@@ -956,7 +964,13 @@ class MeshtasticApiClient:
         position_precision: int,
     ) -> Mapping[str, Any]:
         """Write a channel to the gateway and return the channel as the gateway stored it."""
-        channel = channel_pb2.Channel(index=index, role=channel_pb2.Channel.Role.Value(role))
+        new_role = channel_pb2.Channel.Role.Value(role)
+        channel = channel_pb2.Channel()
+        current = await self._current_channel(index)
+        if current is not None and channel_pb2.Channel.Role.DISABLED not in (current.role, new_role):
+            channel.CopyFrom(current)
+        channel.index = index
+        channel.role = new_role
         channel.settings.name = name
         channel.settings.psk = psk
         channel.settings.uplink_enabled = uplink_enabled
