@@ -195,19 +195,34 @@ class _PersistedGatewayIdentity:
     refusing the renumbered gateway when it later reports no key. The
     number is stored with the entry independently of its unique id,
     which another entry may own, and a pin landing while setup is still
-    running moves the runtime proven number with it, so the entity
-    platform creates the gateway entities at the number the gateway
-    actually renumbered to instead of comparing the current radio
-    against setup's stale proof and adding none. The update must not
-    reload the entry it was learned under, so the reload listener below
-    skips exactly the updates this class makes; any other update still
-    reloads as before.
+    running moves the runtime proven number and gateway snapshot with
+    it, so the entity platform creates the gateway entities at the
+    number the gateway actually renumbered to instead of comparing the
+    current radio against setup's stale proof and adding none, and
+    reconfigure judges a keyless gateway against the number the pin
+    confirmed instead of the snapshot setup captured. Pins are also
+    tracked independently of setup's own verdict: a pin landing while
+    the renumber follow is awaiting its stores is a newer verified
+    connection generation than the snapshot that follow started from,
+    so setup retries the follow from the pinned gateway instead of
+    committing registry changes for the stale one, or finishing with
+    no proof when the pin proved the original gateway after an
+    unproven load. The update must not reload the entry it was learned
+    under, so the reload listener below skips exactly the updates this
+    class makes; any other update still reloads as before.
     """
 
     def __init__(self, hass: HomeAssistant, entry: MeshtasticConfigEntry) -> None:
         self._hass = hass
         self._entry = entry
         self._reload_suppressions = 0
+        self._pinned_identity: tuple[int, str | None] | None = None
+        self._pin_count = 0
+
+    @property
+    def pin_count(self) -> int:
+        """How many distinct proven pins have landed; setup retries when this moves under it."""
+        return self._pin_count
 
     def persist(self, node_num: int, public_key: str | None) -> None:
         # the number the persisted identity names, where it names one: the
@@ -240,10 +255,16 @@ class _PersistedGatewayIdentity:
             return
         # the pin is proven, so setup steps still to run (device setup,
         # the gateway entity platform) judge the current radio against
-        # it, not against the number setup proved before the renumber
+        # it, not against the number setup proved before the renumber.
+        # The same pin reported again is not a newer generation, so it
+        # does not make setup retry a follow that already judged it
+        if (node_num, public_key) != self._pinned_identity:
+            self._pinned_identity = (node_num, public_key)
+            self._pin_count += 1
         runtime_data = getattr(self._entry, "runtime_data", None)
         if runtime_data is not None:
             runtime_data.proven_gateway_num = node_num
+            runtime_data.gateway_node = self._pinned_gateway_snapshot(runtime_data.gateway_node, node_num, public_key)
         updates: dict[str, Any] = {}
         data_updates: dict[str, Any] = {}
         if public_key and saved_key != public_key:
@@ -269,6 +290,28 @@ class _PersistedGatewayIdentity:
             return
         self._reload_suppressions += 1
         self._hass.config_entries.async_update_entry(self._entry, **updates)
+
+    @staticmethod
+    def _pinned_gateway_snapshot(
+        old_node: Mapping[str, Any], node_num: int, public_key: str | None
+    ) -> Mapping[str, Any]:
+        # the gateway snapshot setup captured is stale after a renumber:
+        # move it with the pin, or consumers reading the gateway number
+        # from it (reconfigure's known identity, the gateway flag on node
+        # entities, chat) keep judging by the retired number. The
+        # snapshot's metadata only carries over when it is the same
+        # radio's (same number, or the pinned key); a pin proving the
+        # original gateway after an unproven load replaces the arrival's
+        # snapshot with only the facts the pin proved, instead of
+        # relabelling the arrival
+        same_radio = old_node.get("num") == node_num or (
+            public_key is not None and node_public_key(old_node) == public_key
+        )
+        user: dict[str, Any] = {**(old_node.get("user") or {})} if same_radio else {}
+        user["id"] = f"!{node_num:08x}"
+        if public_key:
+            user["publicKey"] = public_key
+        return {**old_node, "num": node_num, "user": user} if same_radio else {"num": node_num, "user": user}
 
     def clear_reload_suppression(self) -> None:
         # updates made before the reload listener is registered fired no
@@ -385,6 +428,11 @@ async def _async_setup_connected_entry(  # noqa: PLR0913
     *,
     evidence_conflicted: bool = False,
 ) -> None:
+    # a proven pin landing while this snapshot is read, or while the
+    # renumber follow awaits its stores, is a newer verified generation
+    # than the snapshot: the follow retries from the pinned gateway, so
+    # its registry changes and proof describe the same connection
+    pin_count = persisted_identity.pin_count
     gateway_node = await client.async_get_own_node()
     if not _is_known_gateway(
         known_num,
@@ -395,9 +443,12 @@ async def _async_setup_connected_entry(  # noqa: PLR0913
         # The endpoint now serves a different radio than the one this entry was confirmed
         # for; attaching it would overwrite the saved identity and follow the replacement.
         raise ConfigEntryError(translation_domain=DOMAIN, translation_key="different_gateway")
-    keep_device_nums, keep_evidence_device_nums, proven_gateway_num = await _async_follow_renumbered_nodes(
-        hass, entry, client, gateway_node
-    )
+    (
+        keep_device_nums,
+        keep_evidence_device_nums,
+        proven_gateway_num,
+        gateway_node,
+    ) = await _async_follow_renumbered_nodes(hass, entry, client, gateway_node, persisted_identity, pin_count)
     _raise_if_gateway_identity_refused(client)
     if proven_gateway_num is not None:
         # a proven reconnect pin landing after the follow's verdict but
@@ -438,9 +489,6 @@ async def _async_setup_connected_entry(  # noqa: PLR0913
         client,
         keep_device_nums,
         keep_evidence_device_nums=keep_evidence_device_nums,
-        # a proven reconnect pin since the renumber follow moved the
-        # runtime proven number; the captured one is stale by then
-        proven_gateway_num=entry.runtime_data.proven_gateway_num,
     )
     # the devices exist first, so the platform's entities attach to them
     await hass.data[DATA_COMPONENT].async_setup_entry(entry)
@@ -547,20 +595,57 @@ def _notify_entities_by_num(
     return by_num, owned
 
 
-async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
+async def _async_follow_renumbered_nodes(  # noqa: PLR0913
     hass: HomeAssistant,
     entry: MeshtasticConfigEntry,
     client: MeshtasticApiClient,
     gateway_node: Mapping[str, Any],
-) -> tuple[set[int], set[int], int | None]:
+    persisted_identity: _PersistedGatewayIdentity,
+    pin_count: int,
+) -> tuple[set[int], set[int], int | None, Mapping[str, Any]]:
     """
     Move devices and entities to renumbered node numbers.
 
     Returns the device numbers device setup must keep, the numbers whose
     devices carry gateway identity evidence an unproven load must not
-    remove, and the gateway number setup proved (None for an unproven
-    load), which gates gateway entity and device creation on that load.
+    remove, the gateway number setup proved (None for an unproven
+    load), which gates gateway entity and device creation on that load,
+    and the gateway snapshot that verdict was judged from. A proven pin
+    landing while an attempt awaits (the node DB, the notify-key store,
+    or its save at the end) is a newer verified generation than that
+    attempt's snapshot: the attempt is retried from the pinned gateway
+    instead of committing registry changes for the stale one, or
+    returning no proof when the pin proved the original gateway after
+    an unproven load and the gateway platform would then omit its
+    entities until another setup.
     """
+    while True:
+        (
+            keep_device_nums,
+            keep_evidence_device_nums,
+            proven_gateway_num,
+            gateway_node,
+            retry,
+        ) = await _async_follow_renumbered_nodes_once(hass, entry, client, gateway_node, persisted_identity, pin_count)
+        if not retry:
+            return keep_device_nums, keep_evidence_device_nums, proven_gateway_num, gateway_node
+        # the baseline for the next attempt is taken before the fresh
+        # snapshot is read, so a pin landing during that read is caught
+        # by the attempt's own check instead of being judged as its
+        # starting generation
+        pin_count = persisted_identity.pin_count
+        gateway_node = await client.async_get_own_node()
+
+
+async def _async_follow_renumbered_nodes_once(  # noqa: C901, PLR0912, PLR0913, PLR0915
+    hass: HomeAssistant,
+    entry: MeshtasticConfigEntry,
+    client: MeshtasticApiClient,
+    gateway_node: Mapping[str, Any],
+    persisted_identity: _PersistedGatewayIdentity,
+    pin_count: int,
+) -> tuple[set[int], set[int], int | None, Mapping[str, Any], bool]:
+    """One renumber-follow attempt; the last value asks the caller to retry on a newer pin."""
     # the gateway snapshot was read before this ran; if a reconnect proves
     # a newer identity while setup awaits below, the snapshot is stale and
     # must not be persisted or confirmed over the newer pin
@@ -577,6 +662,12 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
     # old node DB entry the radio may still hold. Only this entry's own notify entities start
     # a follow here; another gateway's entity is never moved by this entry
     stored_notify_keys = await async_load_notify_node_keys(hass, entry.entry_id)
+    if persisted_identity.pin_count != pin_count:
+        # a proven pin landed while this attempt awaited, before anything
+        # was committed: retry from the pinned gateway, or the registry
+        # rewrite below moves devices and entities for the stale snapshot
+        # and the newer pin is adopted for entry data alone
+        return set(), set(), None, gateway_node, True
     notify_by_num, owned_notify_nums = _notify_entities_by_num(hass, entry)
     known_keys: dict[int, str | None] = {el["id"]: el.get("public_key") for el in filter_nodes}
     for num, key in stored_notify_keys.items():
@@ -802,6 +893,7 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
     )
     proven_gateway_num = gateway_num if identity_proven and gateway_num is not None else None
 
+    pin_count = persisted_identity.pin_count
     await _async_keep_notify_node_keys(
         hass,
         entry,
@@ -812,7 +904,17 @@ async def _async_follow_renumbered_nodes(  # noqa: PLR0912, PLR0915
         {cast("int", el["id"]): el["public_key"] for el in new_filter_nodes if el.get("public_key")},
         moved_notify_nums,
     )
-    return keep_device_nums, keep_evidence_device_nums, proven_gateway_num
+    # a pin landing during the save is newer than this attempt's verdict,
+    # including a pin proving the original gateway after an unproven
+    # load captured no proof: retry, so the returned proof and registry
+    # describe the pinned gateway instead of the stale snapshot
+    return (
+        keep_device_nums,
+        keep_evidence_device_nums,
+        proven_gateway_num,
+        gateway_node,
+        persisted_identity.pin_count != pin_count,
+    )
 
 
 def _retarget_live_notify_entity(hass: HomeAssistant, entity_id: str, new_num: int) -> None:
@@ -945,21 +1047,37 @@ async def async_unload_meshtastic_chat(hass: HomeAssistant, entry: MeshtasticCon
         return True
 
 
-async def _setup_meshtastic_devices(  # noqa: PLR0913
+async def _setup_meshtastic_devices(
     hass: HomeAssistant,
     entry: MeshtasticConfigEntry,
     client: MeshtasticApiClient,
     keep_device_nums: set[int] | None = None,
     *,
     keep_evidence_device_nums: set[int] | None = None,
-    proven_gateway_num: int | None = None,
 ) -> Mapping[str, Any]:
-    gateway_node = await client.async_get_own_node()
-    nodes = await client.async_get_all_nodes()
+    # the proof is read from the runtime data after the radio, never
+    # passed in by value before awaiting it: a same-key renumber proved
+    # on a reconnect while these reads are in flight moves the runtime
+    # proven number, and comparing the renumbered radio against the
+    # number setup proved before it would take the unproven path,
+    # skipping missing selected-peer devices and leaving via-device
+    # links on the old gateway even though setup succeeds. A pin
+    # landing after the radio was read is the same mismatch from the
+    # other side, so the reads retry until the identity generation
+    # holds still across them and the decisions below judge the same
+    # verified connection the entity platform will read
+    device_hardware_names: Mapping[str, str] | None = None
+    while True:
+        identity_version = client.gateway_identity_version
+        gateway_node = await client.async_get_own_node()
+        nodes = await client.async_get_all_nodes()
+        if device_hardware_names is None:
+            device_hardware_names = await fetch_meshtastic_hardware_names(hass)
+        if client.gateway_identity_version == identity_version:
+            break
     device_registry = dr.async_get(hass)
     filter_nodes = entry.options.get(CONF_OPTION_FILTER_NODES, [])
     filter_node_nums = [el["id"] for el in filter_nodes]
-    device_hardware_names = await fetch_meshtastic_hardware_names(hass)
     # the gateway always gets its device set up, selected or not, and goes first
     # so selected peers can point at it as their via device. An unproven load
     # creates no devices and rewires no via device, though: devices are
@@ -972,7 +1090,8 @@ async def _setup_meshtastic_devices(  # noqa: PLR0913
     # before; a selected node with no device yet loads its entities without
     # one until a proven load creates it
     gateway_node_id = cast("int", gateway_node["num"])
-    gateway_proven = proven_gateway_num == gateway_node_id
+    runtime_data = getattr(entry, "runtime_data", None)
+    gateway_proven = runtime_data is not None and runtime_data.proven_gateway_num == gateway_node_id
 
     def device_standing(node_id: int) -> bool:
         return device_registry.async_get_device_by_identifier((DOMAIN, str(node_id)), entry.entry_id) is not None

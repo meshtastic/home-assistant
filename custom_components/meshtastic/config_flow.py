@@ -390,10 +390,26 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 self.data.pop(CONF_GATEWAY_PUBLIC_KEY, None)
             if self.source == config_entries.SOURCE_HASSIO:
                 updates = self._supervisor_connection_updates(entry, gateway_node)
-            elif entry is not None and key and entry.data.get(CONF_GATEWAY_PUBLIC_KEY) in (None, key):
-                # re-adding the same gateway repairs a missing saved key; a
-                # different key at the same number never overwrites the saved one
-                updates = {**user_input, CONF_GATEWAY_PUBLIC_KEY: key, CONF_GATEWAY_NODE_NUM: gateway_node["num"]}
+            elif entry is not None:
+                # the duplicate entry is selected by unique id alone, but
+                # that number is not always the entry's strongest identity
+                # evidence: a legacy entry with no saved key can have a
+                # numeric unique id that disagrees with its sole gateway
+                # entity number, which startup and reconfigure treat as
+                # the known gateway. Binding this validated endpoint, key
+                # and number to the entry without the same continuity
+                # check would install a radio the entry's own rules do
+                # not recognize as its authoritative identity, so refuse
+                # before the duplicate flow changes identity or endpoint
+                known_num, known_key = _known_gateway_identity(self.hass, entry)
+                if not is_same_gateway(known_num, known_key, gateway_node):
+                    raise data_entry_flow.AbortFlow(reason="different_device")
+                if key and entry.data.get(CONF_GATEWAY_PUBLIC_KEY) in (None, key):
+                    # re-adding the same gateway repairs a missing saved key; a
+                    # different key at the same number never overwrites the saved one
+                    updates = {**user_input, CONF_GATEWAY_PUBLIC_KEY: key, CONF_GATEWAY_NODE_NUM: gateway_node["num"]}
+                else:
+                    updates = user_input
             else:
                 updates = user_input
             self._abort_if_unique_id_configured(updates=updates)
@@ -838,12 +854,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         entry = self._get_reconfigure_entry()
         errors: dict[str, str] = {}
         if user_input is not None:
+            known_before = _known_gateway_identity(self.hass, entry)
             # stale keys of the previous connection type must not survive a switch
-            new_data = {k: v for k, v in entry.data.items() if k not in CONNECTION_DATA_KEYS}
-            new_data |= {CONF_CONNECTION_TYPE: connection_type.value, **user_input}
+            validation_data = {k: v for k, v in entry.data.items() if k not in CONNECTION_DATA_KEYS}
+            validation_data |= {CONF_CONNECTION_TYPE: connection_type.value, **user_input}
             try:
                 # the entry's own client may hold the only API connection, so this can fail until it is released
-                gateway_node, _ = await validate_input_for_connection(self.hass, new_data, no_nodes=True)
+                gateway_node, _ = await validate_input_for_connection(self.hass, validation_data, no_nodes=True)
                 if not gateway_node.get("num"):
                     raise CannotConnectError  # noqa: TRY301
             except CannotConnectError:
@@ -852,9 +869,29 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 _LOGGER.warning("Unexpected exception", exc_info=True)
                 errors["base"] = "unknown"
             else:
+                # the authoritative identity and the entry data it is
+                # written into are taken together here, at the final
+                # decision, not copied before the validation wait: the
+                # running client can learn a key, or prove a renumber,
+                # while validation is in flight, and a write built from
+                # the earlier copy would drop the learned key or restore
+                # the retired number over the confirmed one. An endpoint
+                # result read before such a change is stale evidence for
+                # the new identity, so when the known identity moved
+                # during the wait the result must also sit at the number
+                # now known, not merely carry its key from before the
+                # renumber; a key learned at the same number still
+                # confirms a keyless result there, and the rebuilt data
+                # below keeps that key
                 known_num, known_key = _known_gateway_identity(self.hass, entry)
-                if not is_same_gateway(known_num, known_key, gateway_node):
+                if not is_same_gateway(known_num, known_key, gateway_node) or (
+                    (known_num, known_key) != known_before
+                    and known_num is not None
+                    and gateway_node["num"] != known_num
+                ):
                     return self.async_abort(reason="different_device")
+                new_data = {k: v for k, v in entry.data.items() if k not in CONNECTION_DATA_KEYS}
+                new_data |= {CONF_CONNECTION_TYPE: connection_type.value, **user_input}
                 # carry the confirmed identity into setup, as the Supervisor
                 # move does: the key, the number stored with the entry, and
                 # the number as the unique id, so a legacy or stale unique
@@ -888,12 +925,20 @@ def _known_gateway_identity(hass: HomeAssistant, entry: ConfigEntry) -> tuple[in
     Return the gateway node number and public key the entry can prove, where known.
 
     The live runtime gateway only counts when persisted evidence proves it:
-    its key matches the saved key, it sits at the known number, or nothing
-    was expected yet and it is the first gateway. An unproven load (a keyed
-    gateway while gateway entities conflict with no saved key to match, or
-    at a different number than the known one) must not become the known
-    identity here, or reconfigure would match it against itself and persist
-    its number and key, locking the proven gateway out.
+    its key matches the saved key at a number the persisted evidence does
+    not contradict, it sits at the known number, or nothing was expected
+    yet and it is the first gateway. The runtime gateway is the snapshot
+    setup captured, so after a same-key renumber pin, or a reconfigure
+    confirming a new number while the entry stays loaded, its key can
+    match the saved key at the retired number: proving identity from
+    that key alone would refuse the original radio keyless at its
+    confirmed number, and let a keyless radio at the retired number
+    overwrite the confirmed number and unique id. An unproven load (a
+    keyed gateway while gateway entities conflict with no saved key to
+    match, or at a different number than the known one) must not become
+    the known identity here either, or reconfigure would match it
+    against itself and persist its number and key, locking the proven
+    gateway out.
     """
     # a legacy or stale unique id is not the only trace: the gateway's
     # entities and device carry the number it last reported at setup
@@ -909,7 +954,7 @@ def _known_gateway_identity(hass: HomeAssistant, entry: ConfigEntry) -> tuple[in
     live_num = live_node.get("num") if live_node else None
     live_key = node_public_key(live_node)
     live_proven = live_num is not None and (
-        (saved_key is not None and live_key == saved_key)
+        (saved_key is not None and live_key == saved_key and persisted_num in (None, live_num))
         or (saved_key is not None and not live_key and not evidence_conflicted and persisted_num in (None, live_num))
         or (saved_key is None and persisted_num is not None and live_num == persisted_num)
         or (saved_key is None and persisted_num is None and not evidence_conflicted)

@@ -37,7 +37,6 @@ async def async_setup_entry(
 ) -> None:
     """Create gateway and channel entities even when gateway user metadata is incomplete."""
     client = config_entry.runtime_data.client
-    gateway_node = await client.async_get_own_node()
     # Gateway, channel and messages entities are persisted identity
     # evidence: their number is read back as the known gateway number, and
     # a sole entity number overrides a numeric unique id when no key is
@@ -51,18 +50,32 @@ async def async_setup_entry(
     # same-key renumber pinned on a reconnect after setup captured its
     # proof but before this platform reads the radio moves the runtime
     # proven number with the pin, so the verified gateway still gets its
-    # entities at the new number instead of finishing setup with none
-    gateway_num = gateway_node.get("num")
-    if gateway_num is None:
-        return
-    unproven = gateway_num != config_entry.runtime_data.proven_gateway_num
-    if unproven and gateway_num not in gateway_entity_nums(
-        config_entry.entry_id,
-        (e.unique_id for e in er.async_entries_for_config_entry(er.async_get(hass), config_entry.entry_id)),
-    ):
-        return
-    local_config = await client.async_get_node_local_config()
-    module_config = await client.async_get_node_module_config()
+    # entities at the new number instead of finishing setup with none.
+    # A pin landing while this platform reads the radio or its config is
+    # a newer verified generation than the snapshot in hand, so the reads
+    # retry from the pinned gateway instead of committing entities for
+    # the stale number, or omitting the pinned gateway's entities when
+    # the snapshot was an unproven arrival the pin superseded
+    while True:
+        proven_before = config_entry.runtime_data.proven_gateway_num
+        gateway_node = await client.async_get_own_node()
+        gateway_num = gateway_node.get("num")
+        if gateway_num is None:
+            return
+        proven_gateway_num = config_entry.runtime_data.proven_gateway_num
+        if proven_gateway_num not in (proven_before, gateway_num):
+            continue
+        unproven = gateway_num != proven_gateway_num
+        if unproven and gateway_num not in gateway_entity_nums(
+            config_entry.entry_id,
+            (e.unique_id for e in er.async_entries_for_config_entry(er.async_get(hass), config_entry.entry_id)),
+        ):
+            return
+        local_config = await client.async_get_node_local_config()
+        module_config = await client.async_get_node_module_config()
+        channels = await client.async_get_channels()
+        if config_entry.runtime_data.proven_gateway_num == proven_gateway_num:
+            break
 
     gateway_node_entity = GatewayEntity(
         config_entry_id=config_entry.entry_id,
@@ -92,7 +105,7 @@ async def async_setup_entry(
             settings=channel["settings"],
             has_logbook=has_logbook,
         )
-        for channel in map(without_sensitive_channel, await client.async_get_channels())
+        for channel in map(without_sensitive_channel, channels)
         if channel["role"] != "DISABLED"
     ]
 
