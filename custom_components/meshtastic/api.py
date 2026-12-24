@@ -973,12 +973,13 @@ class MeshtasticApiClient:
             stored = channel
         return self._message_to_dict(stored)
 
-    def channel_url(self, indexes: Iterable[int] | None = None, *, add: bool = False) -> str | None:
+    def channel_url(self, indexes: Iterable[int] | None = None, *, add: bool = False, lora: bool = True) -> str | None:
         """
         Build a meshtastic.org channel URL (the one the apps show as QR code).
 
         ``indexes`` limits the URL to those channels; ``add`` marks it as "add these channels" instead of
-        "replace all channels" for the app that scans it. None if no enabled channel matches.
+        "replace all channels" for the app that scans it. ``lora`` includes the LoRa settings of the gateway, which the
+        apps expect. None if no enabled channel matches.
         """
         channel_set = apponly_pb2.ChannelSet()
         for channel in self._interface.connected_node_channels() or []:
@@ -989,7 +990,7 @@ class MeshtasticApiClient:
             channel_set.settings.append(channel.settings)
         if not channel_set.settings:
             return None
-        local_config = self._interface.connected_node_local_config()
+        local_config = self._interface.connected_node_local_config() if lora else None
         if local_config is not None:
             channel_set.lora_config.CopyFrom(local_config.lora)
         encoded = base64.urlsafe_b64encode(channel_set.SerializeToString()).decode("ascii").rstrip("=")
