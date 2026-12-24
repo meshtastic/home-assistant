@@ -7,6 +7,7 @@ from __future__ import annotations
 import typing
 
 import aiohttp
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_platform
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.util.hass_dict import HassKey
@@ -18,10 +19,10 @@ if typing.TYPE_CHECKING:
     from typing import Any
 
     from homeassistant.core import HomeAssistant
-    from homeassistant.helpers.entity import Entity
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
     from .data import MeshtasticConfigEntry, MeshtasticData
+    from .entity import MeshtasticNodeEntity
 
 
 def get_nodes(entry: MeshtasticConfigEntry) -> typing.Mapping[int, typing.Mapping[str, Any]]:
@@ -44,16 +45,39 @@ _HARDWARE_NAMES_TIMEOUT_SECONDS = 10
 
 
 async def setup_platform_entry(
-    hass: HomeAssistant,  # noqa: ARG001 function argument: `hass`
+    hass: HomeAssistant,
     entry: MeshtasticConfigEntry,
     async_add_entities: AddEntitiesCallback,
-    entity_factory: Callable[[typing.Mapping[int, typing.Mapping[str, Any]], MeshtasticData], Iterable[Entity]],
+    entity_factory: Callable[
+        [typing.Mapping[int, typing.Mapping[str, Any]], MeshtasticData], Iterable[MeshtasticNodeEntity]
+    ],
 ) -> None:
-    async_add_entities(entity_factory(get_nodes(entry), entry.runtime_data))
+    def build_entities() -> list[MeshtasticNodeEntity]:
+        entities = list(entity_factory(get_nodes(entry), entry.runtime_data))
+        if entry.runtime_data.proven_gateway_num is None:
+            # an unproven load may not leave device identity evidence
+            # behind: a selected node whose device does not exist yet (the
+            # arrival itself, a peer first heard through it) loads its
+            # entities without one, instead of adding them creating a
+            # via-device-less device that collapses the lone-device
+            # evidence for the known gateway number. Entities whose device
+            # already stands attach to it as before
+            device_registry = dr.async_get(hass)
+            deviceless_nums = {
+                entity.node_id
+                for entity in entities
+                if device_registry.async_get_device_by_identifier((DOMAIN, str(entity.node_id)), entry.entry_id) is None
+            }
+            for entity in entities:
+                if entity.node_id in deviceless_nums:
+                    entity.detach_from_device()
+        return entities
+
+    async_add_entities(build_entities())
     platform = entity_platform.async_get_current_platform()
 
     def on_coordinator_data_update() -> None:
-        entities = entity_factory(get_nodes(entry), entry.runtime_data)
+        entities = build_entities()
         existing_unique_ids = {entity.unique_id for entity in platform.entities.values()}
         new_entities = [s for s in entities if s.unique_id not in existing_unique_ids]
         if new_entities:

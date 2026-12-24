@@ -181,7 +181,11 @@ class MeshtasticTcpProxy:
                         ClientApiConnection._protobuf_log(to_radio),  # noqa: SLF001
                     )
 
-                    await self._interface._connection.forward(packet_bytes, to_radio)  # noqa: SLF001
+                    # through the interface, so the write is held while a
+                    # reconnecting radio's identity is judged and fails on
+                    # refusal instead of reaching the replacement radio; the
+                    # failure ends this handler and drops the client
+                    await self._interface.forward_client_write(packet_bytes, to_radio)
 
             async def forward_from_radio() -> None:
                 while client_connection.is_connected:

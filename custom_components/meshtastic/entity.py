@@ -47,6 +47,16 @@ class MeshtasticEntity(Entity):
         self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, str(node))})
         self._attr_device_class = meshtastic_class
 
+    def detach_from_device(self) -> None:
+        """
+        Load without a device, so adding the entity creates none.
+
+        An unproven gateway load may not leave device identity evidence
+        behind, so its standing gateway entities re-add without recreating
+        a device that is gone; a proven load attaches them again.
+        """
+        self._attr_device_info = None
+
     @property
     def suggested_object_id(self) -> str | None:
         suggested_id = super().suggested_object_id
@@ -285,6 +295,16 @@ class MeshtasticNodeEntity(MeshtasticCoordinatorEntity, ABC):
     @property
     def node_id(self) -> int:
         return self._node_id
+
+    def detach_from_device(self) -> None:
+        """
+        Load without a device, so adding the entity creates none.
+
+        An unproven gateway load may not leave device identity evidence
+        behind, so a selected node with no device yet loads its entities
+        without one; a proven load creates the device and attaches them.
+        """
+        self._attr_device_info = None
 
     def _can_update_attrs(self) -> bool:
         return bool(self.coordinator.data) and self.node_id in self.coordinator.data
