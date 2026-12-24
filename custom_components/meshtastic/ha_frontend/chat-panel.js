@@ -1556,6 +1556,7 @@ class MeshtasticChatPanel extends HTMLElement {
       this._applyLayout();
       this._renderDetails();
       this._renderList();
+      this._markReadAtEnd();
     }
   }
 
