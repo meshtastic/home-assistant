@@ -471,6 +471,26 @@ async def test_pending_send_is_settled_on_unload(hass: HomeAssistant, status: Me
     assert chat.history("channel:1")[-1]["status"] == status
 
 
+async def test_a_connection_lost_after_the_message_was_sent_is_a_missing_acknowledgement(
+    hass: HomeAssistant, chat_setup: ChatSetup
+) -> None:
+    _, chat, client = chat_setup
+    events = async_capture_events(hass, "meshtastic_chat_message_sent")
+
+    async def connection_lost(*_args: Any, on_sent: Any, **_kwargs: Any) -> tuple[int | None, str | None]:
+        on_sent()
+        msg = "connection lost"
+        raise MeshtasticApiClientError(msg)
+
+    client.send_text_with_ack = connection_lost
+    await chat.async_send("channel:1", "hello")
+    await hass.async_block_till_done()
+
+    stored = chat.history("channel:1")[-1]
+    assert (stored["status"], stored.get("error")) == (MessageStatus.NO_ACK, None)
+    assert [event.data["status"] for event in events] == [MessageStatus.NO_ACK]
+
+
 async def test_websocket_api(hass: HomeAssistant, hass_ws_client: WebSocketGenerator, chat_setup: ChatSetup) -> None:
     entry, _, client = chat_setup
     ws = await hass_ws_client(hass)

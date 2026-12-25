@@ -1031,12 +1031,14 @@ class MeshtasticChat:
             raise
         except (MeshtasticApiClientError, ValueError) as e:
             _LOGGER.debug("Failed to send chat message", exc_info=True)
-            message["status"] = MessageStatus.FAILED
-            message["error"] = _error_text(e)
-            self._publish("update", conversation, message)
-            if handed_over is not None and not handed_over.done():
-                handed_over.set_exception(e)
-            return
+            if not is_sent:
+                message["status"] = MessageStatus.FAILED
+                message["error"] = _error_text(e)
+                self._publish("update", conversation, message)
+                if handed_over is not None and not handed_over.done():
+                    handed_over.set_exception(e)
+                return
+            error = None
         if not want_ack and sent:
             _handed_over()
 
