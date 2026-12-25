@@ -2576,6 +2576,11 @@ class MeshtasticChatPanel extends HTMLElement {
     this._detailsErrorEl = el.querySelector(".error");
     const form = el.querySelector("form.channel-form");
     if (form && draft && draft.index === form.dataset.index) this._restoreChannelFormDraft(form, draft);
+    const slot = form && details.kind === "new-channel" ? this._formField(form, "index") : null;
+    if (slot && slot.value) {
+      details.id = Number(slot.value);
+      form.dataset.index = slot.value;
+    }
 
     const mapContainer = el.querySelector(".map");
     if (mapContainer) {
