@@ -580,7 +580,6 @@ class MeshtasticChatPanel extends HTMLElement {
     this._drafts = new Map(); // `${entryId}|${conversation}` -> { text, channel } that is not sent yet
     this._draftKey = null; // the conversation that the text box belongs to
     this._draftChannel = null; // the fingerprint of the channel that the text was written for
-    this._draftRestored = false; // whether the channel of a restored text still has to be compared
     this._reply = null; // { entryId, conversation, id, name, text } while a message is being answered
   }
 
@@ -1094,7 +1093,8 @@ class MeshtasticChatPanel extends HTMLElement {
     textarea.setRangeText(emoji, start, end, "end");
     this._rememberEmoji(emoji);
     textarea.focus();
-    this._onDraftEdited();
+    this._autoGrow();
+    this._updateComposer();
   }
 
   async _clearConversation() {
@@ -1609,22 +1609,15 @@ class MeshtasticChatPanel extends HTMLElement {
       const draft = this._drafts.get(key);
       this._draftKey = key;
       this._draftChannel = draft ? draft.channel : null;
-      this._draftRestored = !!draft;
       this._setDraft(draft ? draft.text : "");
     }
     const channel = info && info.fingerprint;
     if (!channel || this._gateway().targets_loaded === false) return;
-    // the slot can have gone to another channel since the text was put away
-    if (this._draftRestored && this._draftChannel && this._draftChannel !== channel) this._setDraft("");
-    this._draftRestored = false;
-    if (!this._draftChannel || !this._textarea.value) this._draftChannel = channel;
-  }
-
-  _onDraftEdited() {
-    const info = this._conversationInfo(this._gateway(), this._conversation);
-    if (info && info.fingerprint) this._draftChannel = info.fingerprint;
-    this._autoGrow();
-    this._updateComposer();
+    if (this._draftChannel && this._draftChannel !== channel && this._textarea.value) {
+      this._setDraft("");
+      this._showError("Another channel is in this slot now, or its name or key changed. The unsent text was removed.");
+    }
+    this._draftChannel = channel;
   }
 
   _setDraft(text) {
@@ -2126,7 +2119,10 @@ class MeshtasticChatPanel extends HTMLElement {
       }
     });
 
-    this._textarea.addEventListener("input", () => this._onDraftEdited());
+    this._textarea.addEventListener("input", () => {
+      this._autoGrow();
+      this._updateComposer();
+    });
   }
 
   _applyLayout() {

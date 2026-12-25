@@ -167,9 +167,9 @@ def _is_public_channel(psk: str | None) -> bool:
     return length is not None and length <= 1
 
 
-def _channel_fingerprint(entry_id: str, settings: Mapping[str, Any]) -> str:
+def _channel_fingerprint(entry_id: str, index: int, settings: Mapping[str, Any]) -> str:
     """Tell a channel from another one in the same slot by its name and key, without giving away the key."""
-    digest = hashlib.blake2b(entry_id.encode(), digest_size=16)
+    digest = hashlib.blake2b(f"{entry_id}:{index}".encode(), digest_size=16)
     digest.update(b"\0")
     digest.update((settings.get("psk") or "").encode())
     digest.update(b"\0")
@@ -521,7 +521,7 @@ class MeshtasticChat:
                     "name": _channel_name(channel),
                     "primary": role == CHAT_CHANNEL_ROLE_PRIMARY,
                     "public": _is_public_channel(channel.get("settings", {}).get("psk")),
-                    "fingerprint": _channel_fingerprint(self.entry.entry_id, channel.get("settings", {})),
+                    "fingerprint": _channel_fingerprint(self.entry.entry_id, index, channel.get("settings", {})),
                     "conversation": channel_conversation(index),
                 }
             )
