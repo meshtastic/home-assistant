@@ -10,17 +10,20 @@ from enum import StrEnum
 
 import probatio as vol
 from homeassistant.core import callback
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import Entity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.util import slugify
 
-from .const import DOMAIN, STATE_ATTRIBUTE_CHANNEL_INDEX, STATE_ATTRIBUTE_CHANNEL_NODE
+from .const import DOMAIN, ENTITY_OPTION_CHANNEL, STATE_ATTRIBUTE_CHANNEL_INDEX, STATE_ATTRIBUTE_CHANNEL_NODE
 from .coordinator import MeshtasticDataUpdateCoordinator
 
 if typing.TYPE_CHECKING:
     from homeassistant.helpers.entity import EntityDescription
     from homeassistant.helpers.typing import Undefined
+
+    from .channel_identity import ChannelIdentity
 
 
 class MeshtasticDeviceClass(StrEnum):
@@ -144,8 +147,11 @@ class GatewayChannelEntity(MeshtasticEntity):
         primary: bool = False,  # noqa: FBT001, FBT002
         secondary: bool = False,  # noqa: FBT001, FBT002
         has_logbook: bool = True,  # noqa: FBT001, FBT002
+        identity: ChannelIdentity | None = None,
     ) -> None:
         super().__init__(config_entry_id, gateway_node, MeshtasticDeviceClass.CHANNEL, index)
+
+        self._identity = identity
 
         self._index = index
         self._attr_messages: list[typing.Any] = []
@@ -180,6 +186,13 @@ class GatewayChannelEntity(MeshtasticEntity):
             "uplink_enabled": self._settings["uplinkEnabled"],
             "downlink_enabled": self._settings["downlinkEnabled"],
         }
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if self._identity is not None:
+            er.async_get(self.hass).async_update_entity_options(
+                self.entity_id, DOMAIN, {ENTITY_OPTION_CHANNEL: self._identity._asdict()}
+            )
 
     @property
     def suggested_object_id(self) -> str | None:

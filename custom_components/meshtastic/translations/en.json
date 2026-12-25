@@ -794,6 +794,12 @@
     "no_gateway_available": {
       "message": "No gateway available"
     },
+    "channel_gone": {
+      "message": "The radio no longer has the channel \"{channel}\" this entity stands for. Reload the integration to update its channels"
+    },
+    "channel_not_on_gateway": {
+      "message": "The gateway to send from does not have the channel of {entity_id}"
+    },
     "channel_send_failed": {
       "message": "Could not send to channel"
     },
