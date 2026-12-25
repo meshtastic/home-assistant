@@ -598,6 +598,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._narrow = narrow;
     if (this._menuButton) this._menuButton.narrow = narrow;
     this._applyLayout();
+    if (this._initialized) this._markReadAtEnd();
   }
 
   set panel(panel) {
@@ -853,9 +854,10 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _isUnread(gateway, conversation) {
     const summary = gateway.conversations[conversation];
-    if (!summary || summary.direction !== "in") return false;
+    if (!summary) return false;
     const lastRead = (this._persisted.lastRead[gateway.entry_id] || {})[conversation] || 0;
-    return summary.ts > lastRead;
+    const loaded = this._messages.get(`${gateway.entry_id}|${conversation}`) || [];
+    return [summary, ...loaded].some((m) => m.direction === "in" && m.ts > lastRead);
   }
 
   _markReadAtEnd() {
