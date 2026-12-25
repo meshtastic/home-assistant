@@ -17,9 +17,10 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.meshtastic import api
+from custom_components.meshtastic.aiomeshtastic.errors import MeshtasticError
 from custom_components.meshtastic.aiomeshtastic.packet import Packet
 from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2
-from custom_components.meshtastic.api import MeshtasticApiClient, MeshtasticApiNoAckError
+from custom_components.meshtastic.api import MeshtasticApiClient, MeshtasticApiClientError, MeshtasticApiNoAckError
 from custom_components.meshtastic.const import (
     DOMAIN,
     SERVICE_BROADCAST_CHANNEL_MESSAGE,
@@ -31,6 +32,7 @@ from custom_components.meshtastic.entity import GatewayChannelEntity
 from custom_components.meshtastic.notify import MeshtasticChannelNotify, MeshtasticNodeNotify
 
 from .conftest import GATEWAY_NUM, PEER_NUM, FakeClient
+from .test_interface_reboot import FakeRadio
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant, ServiceCall
@@ -86,6 +88,40 @@ async def test_an_acknowledgement_that_never_comes_is_an_error(monkeypatch: pyte
 
     with pytest.raises(MeshtasticApiNoAckError):
         await client.send_text("hi", want_ack=True)
+
+
+async def test_a_connection_lost_after_the_message_was_sent_is_a_missing_acknowledgement() -> None:
+    async def hand_over_and_fail(*_args: Any, on_message_sent: Any, **_kwargs: Any) -> None:
+        await on_message_sent(SimpleNamespace(mesh_packet=SimpleNamespace(id=1)))
+        raise MeshtasticError
+
+    client = api_client(side_effect=hand_over_and_fail)
+    client._publish_event_text_message_out = AsyncMock()
+
+    with pytest.raises(MeshtasticApiNoAckError):
+        await client.send_text("hi", want_ack=True)
+
+
+async def test_a_connection_lost_before_the_message_was_sent_says_why() -> None:
+    client = api_client(side_effect=MeshtasticError("no link"))
+
+    with pytest.raises(MeshtasticApiClientError, match="no link") as error:
+        await client.send_text("hi", want_ack=True)
+
+    assert not isinstance(error.value, MeshtasticApiNoAckError)
+
+
+@pytest.mark.parametrize("want_ack", [True, False])
+async def test_a_failed_write_is_not_a_sent_message(*, want_ack: bool) -> None:
+    radio = FakeRadio()
+    await radio.connect()
+    radio._send_packet = AsyncMock(return_value=False)
+    on_sent = AsyncMock()
+
+    with pytest.raises(MeshtasticError, match="did not take"):
+        await asyncio.wait_for(radio.send_mesh_packet(PEER_NUM, b"hi", ack=want_ack, out_callback=on_sent), timeout=2)
+
+    on_sent.assert_not_awaited()
 
 
 async def test_a_message_the_radio_never_took_is_not_sent(monkeypatch: pytest.MonkeyPatch) -> None:

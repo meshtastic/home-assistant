@@ -164,11 +164,11 @@ class ClientApiConnection:
                         try:
                             await on_start
                         except Exception as e:
-                            raise ClientApiConnectionError from e
+                            raise ClientApiConnectionError(str(e)) from e
                     async for packet in listener:
                         yield packet
                 except Exception as e:
-                    raise ClientApiListenInterruptedError from e
+                    raise ClientApiListenInterruptedError(str(e)) from e
                 finally:
                     with contextlib.suppress(ValueError):
                         self._packet_stream_listeners.remove(listener)
@@ -366,7 +366,7 @@ class ClientApiConnection:
         to_radio.packet.CopyFrom(mesh_packet)
 
         if not ack and not want_response:
-            await self.send_packet(to_radio)
+            await self._send_or_raise(to_radio)
             if out_callback is not None:
                 try:
                     await out_callback(Packet(to_radio))
@@ -395,7 +395,7 @@ class ClientApiConnection:
         response_packet = None
 
         async def on_start() -> None:
-            await self.send_packet(to_radio)
+            await self._send_or_raise(to_radio)
             if out_callback is not None:
                 try:
                     await out_callback(Packet(to_radio))
@@ -454,6 +454,11 @@ class ClientApiConnection:
             return await self._send_queued(to_radio)
         finally:
             self._note_write(to_radio)
+
+    async def _send_or_raise(self, to_radio: mesh_pb2.ToRadio) -> None:
+        if not await self.send_packet(to_radio):
+            msg = "The radio did not take the packet"
+            raise ClientApiConnectionInterruptedError(msg)
 
     @asynccontextmanager
     async def text_turn(self, check: Callable[[], None] | None = None) -> AsyncIterator[Callable[[], None]]:
