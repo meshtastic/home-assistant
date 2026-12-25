@@ -1148,11 +1148,14 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _openNewChannel() {
     const gateway = this._gateway();
-    if (!gateway || !gateway.can_manage_channels || !(gateway.free_channel_indexes || []).length) return;
+    const free = (gateway && gateway.free_channel_indexes) || [];
+    if (!gateway || !gateway.can_manage_channels || !free.length) return;
     this._hideTooltip();
+    const open = this._details;
+    const isOpen = open && open.kind === "new-channel" && open.entryId === gateway.entry_id;
     this._details = {
       kind: "new-channel",
-      id: gateway.free_channel_indexes[0],
+      id: isOpen && free.includes(open.id) ? open.id : free[0],
       entryId: gateway.entry_id,
       data: {},
       error: null,
