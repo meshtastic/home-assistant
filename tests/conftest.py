@@ -82,6 +82,9 @@ class FakeClient:
             self.expected_gateway_identity = (node_num, public_key)
             self.gateway_identity_version += 1
 
+    def release_startup_events(self) -> None:
+        return
+
     @property
     def node_count(self) -> int:
         return len(self.nodes)

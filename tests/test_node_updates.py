@@ -47,6 +47,8 @@ def bare_client(hass: HomeAssistant | None = None) -> MeshtasticApiClient:
     client._node_discovery_seeded = False
     client._interface.connected_node_info.return_value = None
     client._store_forward_seen = {}
+    client._events_released = asyncio.Event()
+    client._events_released.set()
     return client
 
 
