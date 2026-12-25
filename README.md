@@ -162,8 +162,8 @@ With `ack: true`, the `send_direct_message`, `broadcast_channel_message` and `se
 acknowledgement arrives within 60 seconds or the radio reports an error. For a channel, the acknowledgement means that
 another node repeated the message. Use `ack: false`, or `continue_on_error: true` on the action, if the automation
 should go on regardless. While [Mesh Chat](#automations-and-other-chats) is enabled, `send_text` does not wait for the
-acknowledgement and the chat shows it instead. Device actions and `notify` entities never fail because of a missing
-acknowledgement.
+acknowledgement and the chat shows it instead, except for replies and reactions, which the chat does not record.
+Device actions and `notify` entities never fail because of a missing acknowledgement.
 
 #### Triggers
 There are triggers when messages have been sent or have been received.

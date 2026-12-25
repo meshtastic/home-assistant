@@ -450,13 +450,16 @@ async def test_history_is_persisted_and_trimmed(hass: HomeAssistant, hass_storag
     assert f"{DOMAIN}.chat.{entry.entry_id}" not in hass_storage
 
 
-async def test_pending_send_is_settled_on_unload(hass: HomeAssistant) -> None:
+@pytest.mark.parametrize(("is_sent", "status"), [(True, MessageStatus.NO_ACK), (False, MessageStatus.FAILED)])
+async def test_pending_send_is_settled_on_unload(hass: HomeAssistant, status: MessageStatus, *, is_sent: bool) -> None:
     client = FakeClient()
     entry = _make_entry(hass, client)
     chat = await async_setup_chat(hass, entry)
     started = asyncio.Event()
 
-    async def never_acked(*args: Any, **kwargs: Any) -> tuple[int | None, str | None]:  # noqa: ARG001
+    async def never_acked(*_args: Any, on_sent: Any, **_kwargs: Any) -> tuple[int | None, str | None]:
+        if is_sent:
+            on_sent()
         started.set()
         await asyncio.sleep(3600)
         return None, None
@@ -465,7 +468,7 @@ async def test_pending_send_is_settled_on_unload(hass: HomeAssistant) -> None:
     await chat.async_send("channel:1", "hello")
     await started.wait()
     await async_unload_chat(hass, entry)
-    assert chat.history("channel:1")[-1]["status"] == MessageStatus.NO_ACK
+    assert chat.history("channel:1")[-1]["status"] == status
 
 
 async def test_websocket_api(hass: HomeAssistant, hass_ws_client: WebSocketGenerator, chat_setup: ChatSetup) -> None:

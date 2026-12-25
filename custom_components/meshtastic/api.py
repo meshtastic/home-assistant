@@ -479,6 +479,9 @@ class MeshtasticApiClient:
                 raise MeshtasticApiNoAckError(msg) from e
             return False
         except Exception as e:
+            if handed_over:
+                msg = "the connection to the radio ended"
+                raise MeshtasticApiNoAckError(msg) from e
             raise MeshtasticApiClientError from e
 
         if want_ack:

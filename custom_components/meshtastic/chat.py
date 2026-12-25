@@ -225,6 +225,10 @@ def _error_text(error: Exception) -> str:
     return str(shown) or type(shown).__name__
 
 
+def _not_sent() -> HomeAssistantError:
+    return HomeAssistantError(translation_domain=DOMAIN, translation_key="message_not_sent")
+
+
 def _user_fields(node_id: int, user: Mapping[str, Any]) -> dict[str, Any]:
     """Describe a node by the user part of its node database entry, the way the panel shows it."""
     user_id = user.get("id") or f"!{node_id:08x}"
@@ -974,7 +978,7 @@ class MeshtasticChat:
         task.add_done_callback(self._pending.discard)
         if handed_over is not None:
             # never leave the caller waiting, whatever ends the delivery
-            task.add_done_callback(lambda _: None if handed_over.done() else handed_over.set_result(None))
+            task.add_done_callback(lambda _: None if handed_over.done() else handed_over.set_exception(_not_sent()))
             await asyncio.shield(handed_over)
         return dict(message)
 
@@ -990,7 +994,11 @@ class MeshtasticChat:
     ) -> None:
         client = self.entry.runtime_data.client
 
+        is_sent = False
+
         def _handed_over() -> None:
+            nonlocal is_sent
+            is_sent = True
             if handed_over is not None and not handed_over.done():
                 handed_over.set_result(None)
 
@@ -1016,8 +1024,10 @@ class MeshtasticChat:
                 )
         except asyncio.CancelledError:
             message["status"] = MessageStatus.NO_ACK
+            if not is_sent:
+                message["status"] = MessageStatus.FAILED
+                message["error"] = "Stopped before it was sent"
             self._publish("update", conversation, message)
-            _handed_over()
             raise
         except (MeshtasticApiClientError, ValueError) as e:
             _LOGGER.debug("Failed to send chat message", exc_info=True)
@@ -1027,18 +1037,15 @@ class MeshtasticChat:
             if handed_over is not None and not handed_over.done():
                 handed_over.set_exception(e)
             return
-        if want_ack or sent:
+        if not want_ack and sent:
             _handed_over()
-        elif handed_over is not None and not handed_over.done():
-            handed_over.set_exception(HomeAssistantError(translation_domain=DOMAIN, translation_key="message_not_sent"))
 
-        if not want_ack:
+        if not is_sent:
+            message["status"] = MessageStatus.FAILED
+            message["error"] = "Timed out while sending"
+        elif not want_ack:
             # no delivery tracking: the message counts as sent once the mesh has taken it
-            if sent:
-                message["status"] = MessageStatus.SENT
-            else:
-                message["status"] = MessageStatus.FAILED
-                message["error"] = "Timed out while sending"
+            message["status"] = MessageStatus.SENT
         elif error is None:
             message["status"] = MessageStatus.NO_ACK
         elif error != "NONE":
