@@ -490,13 +490,18 @@ class ClientApiConnection:
         try:
             async with self._write_turn:
                 self._require_link(link)
-                return await self._send_packet(packet)
+                return await self._write(packet, to_radio)
         finally:
             self._note_write(to_radio)
 
+    async def _write(self, packet: bytes, to_radio: mesh_pb2.ToRadio) -> bool:
+        try:
+            return await self._send_packet(packet)
+        finally:
+            if to_radio.packet.decoded.portnum == portnums_pb2.PortNum.TEXT_MESSAGE_APP:
+                self._last_text_write = time.monotonic()
+
     def _note_write(self, to_radio: mesh_pb2.ToRadio) -> None:
-        if to_radio.packet.decoded.portnum == portnums_pb2.PortNum.TEXT_MESSAGE_APP:
-            self._last_text_write = time.monotonic()
         if self.on_write is not None:
             try:
                 self.on_write(to_radio)
@@ -528,7 +533,7 @@ class ClientApiConnection:
                         self._check_text()
                     if self._queue_status is not None:
                         self._queue_status.free -= 1
-                    return await self._send_packet(packet)
+                    return await self._write(packet, to_radio)
             if is_queue_full:
                 await self._wait_for_queue_update()
             else:

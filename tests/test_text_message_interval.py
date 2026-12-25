@@ -203,6 +203,39 @@ async def test_a_text_is_not_sent_on_a_slot_disabled_meanwhile(radio: TimedRadio
     assert radio.texts == []
 
 
+@pytest.mark.parametrize(("settings", "sent"), [(FAMILY, [b"1"]), (PUBLIC, [])], ids=["same", "other"])
+async def test_a_text_started_during_a_restart_is_only_sent_on_the_same_channel(
+    radio: TimedRadio, interface: MeshInterface, settings: Any, sent: list[bytes]
+) -> None:
+    interface._connected_node_ready.clear()
+    waiting = await _start_waiting_text(interface, "1", channel_index=0)
+    interface._connected_node_channels[0].settings.CopyFrom(settings)
+    interface._connected_node_ready.set()
+    async with interface._identity_confirmation:
+        interface._identity_confirmation.notify_all()
+    await asyncio.wait([waiting], timeout=5)
+
+    assert radio.texts == sent
+    assert isinstance(waiting.exception(), ValueError) is (not sent)
+
+
+async def test_a_refused_text_does_not_hold_up_the_next(
+    monkeypatch: pytest.MonkeyPatch, radio: TimedRadio, interface: MeshInterface
+) -> None:
+    monkeypatch.setattr(connection, "TEXT_MESSAGE_INTERVAL", 60)
+    _set_free_queue_slots(radio, 0)
+    await settle()
+    refused = await _start_waiting_text(interface, "1", channel_index=0)
+    interface._connected_node_channels[0].settings.CopyFrom(PUBLIC)
+    _set_free_queue_slots(radio, 16)
+    with pytest.raises(ValueError, match="Channel #0 changed"):
+        await asyncio.wait_for(refused, timeout=5)
+
+    await asyncio.wait_for(interface.send_text_message("2"), timeout=5)
+
+    assert radio.texts == [b"2"]
+
+
 async def _hold_write(monkeypatch: pytest.MonkeyPatch, radio: TimedRadio, held: bytes) -> asyncio.Event:
     """Keep the write of a packet with the given payload going until the returned event is set."""
     send_packet = radio._send_packet
