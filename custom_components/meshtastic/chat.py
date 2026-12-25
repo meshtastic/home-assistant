@@ -1023,10 +1023,13 @@ class MeshtasticChat:
                     reply_id=message["reply_to"],
                 )
         except asyncio.CancelledError:
-            message["status"] = MessageStatus.NO_ACK
-            if not is_sent:
-                message["status"] = MessageStatus.FAILED
-                message["error"] = "Stopped before it was sent"
+            if client.is_write_interrupted(message["packet_id"]):
+                _handed_over()
+            message.update(
+                {"status": MessageStatus.NO_ACK}
+                if is_sent
+                else {"status": MessageStatus.FAILED, "error": "Stopped before it was sent"}
+            )
             self._publish("update", conversation, message)
             raise
         except (MeshtasticApiClientError, ValueError) as e:

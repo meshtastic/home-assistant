@@ -62,6 +62,7 @@ class FakeClient:
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
         self.sent_ids: list[tuple[int | None, int | None]] = []  # (packet id, reply id) of what was sent
+        self.interrupted_writes: set[int] = set()
         self._packet_id = 1000
         self.ack: tuple[int | None, str | None] | Exception = (GATEWAY, "NONE")
         self.send_error: Exception | None = None
@@ -90,6 +91,9 @@ class FakeClient:
         if node_id == GATEWAY:
             return MeshNode(id=GATEWAY, user_id="!00004904", short_name="4904", long_name="Home Gateway")
         return None
+
+    def is_write_interrupted(self, packet_id: int) -> bool:
+        return packet_id in self.interrupted_writes
 
     def new_packet_id(self) -> int:
         self._packet_id += 1
@@ -469,6 +473,34 @@ async def test_pending_send_is_settled_on_unload(hass: HomeAssistant, status: Me
     await started.wait()
     await async_unload_chat(hass, entry)
     assert chat.history("channel:1")[-1]["status"] == status
+
+
+@pytest.mark.parametrize("want_ack", [True, False])
+async def test_a_message_stopped_while_the_radio_takes_it_counts_as_sent(
+    hass: HomeAssistant, *, want_ack: bool
+) -> None:
+    """The radio may have it, so nobody should be told to send it again."""
+    client = FakeClient()
+    entry = _make_entry(hass, client)
+    chat = await async_setup_chat(hass, entry)
+    started = asyncio.Event()
+
+    async def interrupted_write(*_args: Any, packet_id: int, **_kwargs: Any) -> None:
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            client.interrupted_writes.add(packet_id)
+
+    client.send_text_with_ack = interrupted_write
+    client.send_text = interrupted_write
+    send = hass.async_create_task(chat.async_send("channel:1", "hello", want_ack=want_ack, raise_on_error=True))
+    await started.wait()
+    await async_unload_chat(hass, entry)
+
+    await send
+    stored = chat.history("channel:1")[-1]
+    assert (stored["status"], stored.get("error")) == (MessageStatus.NO_ACK, None)
 
 
 async def test_a_connection_lost_after_the_message_was_sent_is_a_missing_acknowledgement(

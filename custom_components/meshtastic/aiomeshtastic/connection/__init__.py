@@ -8,6 +8,7 @@ import contextlib
 import logging
 import random
 from abc import abstractmethod
+from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from types import TracebackType
@@ -68,6 +69,7 @@ class ClientApiConnection:
         self._on_demand_streaming_processing_lock = asyncio.Lock()
         self._on_demand_streaming_processing_stop = asyncio.Event()
         self._current_packet_id: int | None = None
+        self._interrupted_writes: deque[int] = deque(maxlen=16)
         self._queue_status: mesh_pb2.QueueStatus | None = None
         self._queue_status_update = asyncio.Event()
         self._link = 0
@@ -433,6 +435,10 @@ class ClientApiConnection:
         random_part = (random.randint(0, 0x3FFFFF) << 10) & 0xFFFFFFFF  # noqa: S311
         self._current_packet_id = next_packet_id | random_part
         return self._current_packet_id
+
+    def is_write_interrupted(self, packet_id: int) -> bool:
+        """Say whether the write of this packet was cancelled halfway, so the radio may have it."""
+        return packet_id in self._interrupted_writes
 
     async def send_packet(self, to_radio: mesh_pb2.ToRadio) -> bool:
         try:

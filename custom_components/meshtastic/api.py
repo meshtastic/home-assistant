@@ -546,6 +546,10 @@ class MeshtasticApiClient:
             error_name = mesh_pb2.Routing.Error.Name(routing.error_reason)
         return ack_packet.from_id, error_name
 
+    def is_write_interrupted(self, packet_id: int) -> bool:
+        """Say whether sending this packet was cancelled while the radio took it, so the radio may have it."""
+        return self._interface.is_write_interrupted(packet_id)
+
     def new_packet_id(self) -> int:
         return self._interface.generate_packet_id()
 

@@ -335,9 +335,9 @@ class BluetoothConnection(ClientApiConnection):
         if not self._bleak_client.is_connected:
             raise ClientApiNotConnectedError
 
+        to_radio = mesh_pb2.ToRadio()
         # Check if this packet requires a forced read
         try:
-            to_radio = mesh_pb2.ToRadio()
             to_radio.ParseFromString(data)
             if to_radio.HasField("want_config_id"):
                 self._logger.debug("want_config_id detected, setting force read event.")
@@ -349,7 +349,11 @@ class BluetoothConnection(ClientApiConnection):
 
         async def write() -> None:
             self._require_link(link)
-            await self._bleak_client.write_gatt_char(self._ble_to_radio, data)
+            try:
+                await self._bleak_client.write_gatt_char(self._ble_to_radio, data)
+            except asyncio.CancelledError:
+                self._interrupted_writes.append(to_radio.packet.id)
+                raise
 
         async with self._write_lock:
             try:
