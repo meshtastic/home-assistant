@@ -64,7 +64,7 @@ Home Assistant includes the Marketplace (**Settings** > **Marketplace**), which 
 
 ### Configuration is done in the UI
 
-To change how a gateway is reached (a new IP address, serial port or Bluetooth address), open the integration, choose the entry's menu and select **Reconfigure**. Devices, entities and automations are kept. The new connection must reach the same radio: it is matched by public key, or by node number when a key is missing, and a different radio is rejected. A radio accepts one API client at a time, so a new address on the same radio can only be validated once the old connection is gone.
+To change how a gateway is reached (a new IP address, serial port or Bluetooth address), open the integration, choose the entry's menu and select **Reconfigure**. Devices, entities and automations are kept. The new connection must reach the same radio: it is matched by public key, or by node number when a key is missing, and a different radio is rejected. A radio accepts one API client at a time, so a new address on the same radio can only be validated once the old connection is gone. The same check runs on every reconnect and at startup, with the identity the entry expects: a radio reporting a different public key than the expected key is refused, and a radio reporting no public key at a different node number than the known number is refused; the integration disconnects from it and the entry stays unavailable instead of following it, until the original radio is back and the entry is reloaded. A gateway reporting no public key at the known node number still loads, and when a key is expected but no number is known yet, a keyless gateway loads and the first number it is observed at is stored with the entry and pinned for later reconnects, so a keyless gateway at a different number is refused afterwards. When no key is expected yet, the first keyed gateway at the known number (or the first gateway of all) has its key stored with the entry, so a reload verifies the same key the live connection enforced. The known number and key are kept with the entry from setup and reconfigure on; an older entry without them recovers the number from its gateway entities or device, and an accepted setup or reconfigure repairs the stored identity instead of leaving it absent or stale. If an older entry's gateway entities sit at two different numbers and nothing else resolves them, neither number is trusted: a gateway reporting no public key is refused at either number, a keyed gateway that does connect does not have its number or key stored or pinned as the entry's identity and its arrival does not remove the other number's device or entities, reconfigure cannot adopt it, and only a gateway whose public key matches the stored key repairs the entry. A gateway that loads without proving it is this entry's — a keyed gateway at a different number than the known number, with no stored key to judge it by, say — likewise has neither its number nor its key stored, no gateway, channel or direct-message entities or devices are created for it at a new gateway number (entities already standing at its number are re-added, and any missing ones completed), and existing devices are not rewired to point at it, so its arrival cannot become the entry's identity or lock the known gateway out. A renumber followed only because the gateway sits at the number its own key derives, with no earlier key to match it against, is not proof either: devices and entities follow as they always have, but that key and number are not stored as the entry's identity. A renumber the stored key does prove, including one seen on a reconnect, is stored, so a later keyless reload is judged against the number the gateway actually moved to.
 
 <!---->
 
@@ -212,7 +212,7 @@ On text messages, `hop_start` minus `hop_limit` is the number of hops the messag
 set `hop_start` (it is 0 otherwise). `rx_snr` and `rx_rssi` are as measured by the gateway, `via_mqtt` is true
 when the message came in over MQTT, and `xeddsa_signed` is true only when firmware verified the sender's
 signature. `reply_id` is the `message_id` the message replies to, or empty, and `is_reaction` is true when
-the message is an emoji reaction to that message. `store_forward` is true when the message is a Store & Forward replay of a message the gateway missed; its `message_id` is the original packet id. A replay still fires this flagged event (so Mesh Chat, the logbook and listeners that opt in see it), but it does not fire the device triggers, so an old message cannot run an automation. Deduplication is in memory only: a message already received since the gateway entry started is not fired again when it is replayed, but after a restart or entry reload the same replay can fire again, still flagged. `beacon` holds `message` and, when offered, `offerChannel`, `offerRegion`, `offerPreset` and
+the message is an emoji reaction to that message. `store_forward` is true when the message is a Store & Forward replay of a message the gateway missed; its `message_id` is the original packet id. A replay still fires this flagged event (so Mesh Chat and the logbook see it), but it does not fire the device triggers, so an old message cannot run an automation through a device trigger. That replay guard applies to device triggers only: an automation listening directly to `meshtastic_api_text_message` still receives replays, so filter on `store_forward: false` in the trigger's `event_data.data` (as in the echo examples below) if it should only react to live messages. Deduplication is in memory only: a message already received since the gateway entry started is not fired again when it is replayed, but after a restart or entry reload the same replay can fire again, still flagged. `beacon` holds `message` and, when offered, `offerChannel`, `offerRegion`, `offerPreset` and
 `offerFrequencySlot`.
 
 #### Examples
@@ -311,6 +311,7 @@ the message is an emoji reaction to that message. `store_forward` is true when t
           node:
           channel: 0
         gateway: 3771721320
+        store_forward: false
   conditions: []
   actions:
   - delay:
@@ -334,6 +335,7 @@ the message is an emoji reaction to that message. `store_forward` is true when t
           node: 3771721320
           channel:
         gateway: 3771721320
+        store_forward: false
   conditions: []
   actions:
   - delay:
@@ -357,7 +359,7 @@ To do this, create a new Home Assistant automation that triggers on "Manual Even
 trigger:
   event:
     event_type: meshtastic_api_text_message
-    event_data:
+    data:
       data:
         from: 1127918844
         to:
@@ -373,6 +375,7 @@ trigger:
         xeddsa_signed: true
         reply_id: null
         is_reaction: false
+        store_forward: false
       message_id: 2834221771
 ```
 
