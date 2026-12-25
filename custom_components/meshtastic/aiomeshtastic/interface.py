@@ -2359,11 +2359,15 @@ class MeshInterface:
         """
         known = self._connected_node_ready.is_set()
         before = self._channel_identity(index)
-        async with self._connection.text_turn() as end_turn:
-            await self._hold_outgoing_write()
+
+        def check() -> None:
             if known and self._channel_identity(index) != before:
                 msg = f"Channel #{index} changed before the message was sent"
                 raise ValueError(msg)
+
+        async with self._connection.text_turn(check) as end_turn:
+            await self._hold_outgoing_write()
+            check()
             yield end_turn
 
     async def send_text_message(  # noqa: PLR0913

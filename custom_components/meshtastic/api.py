@@ -51,7 +51,7 @@ from .const import (
 from .renumber import canonical_node_num, node_public_key
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Iterable, Mapping, MutableMapping
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, MutableMapping
     from types import TracebackType
 
     from google.protobuf.message import Message
@@ -133,7 +133,7 @@ class MeshtasticApiClientIdentityError(MeshtasticApiClientError):
 
 
 class MeshtasticApiClient:
-    _texts_in_progress = 0
+    _texts_waiting = 0
 
     def __init__(  # noqa: PLR0913
         self,
@@ -415,14 +415,35 @@ class MeshtasticApiClient:
         event_data["message_id"] = message_id
         self._hass.bus.async_fire(EVENT_MESHTASTIC_API_TEXT_MESSAGE_OUT, event_data)
 
-    async def _send_text_message(self, timeout: float, text: str, **kwargs: Any) -> Packet | None:  # noqa: ASYNC109
-        """Send a text, with time on top of ``timeout`` for the turns of the texts still on their way."""
-        timeout += self._texts_in_progress * TEXT_MESSAGE_INTERVAL
-        self._texts_in_progress += 1
+    async def _send_text_message(
+        self,
+        timeout: float,  # noqa: ASYNC109
+        text: str,
+        *,
+        on_message_sent: Callable[[Packet], Awaitable[None]],
+        **kwargs: Any,
+    ) -> Packet | None:
+        """Send a text, with time on top of ``timeout`` for the turns of the texts waiting before it."""
+        timeout += self._texts_waiting * TEXT_MESSAGE_INTERVAL
+        self._texts_waiting += 1
+        waiting = True
+
+        def stop_waiting() -> None:
+            nonlocal waiting
+            if waiting:
+                waiting = False
+                self._texts_waiting -= 1
+
+        async def _on_message_sent(packet: Packet) -> None:
+            stop_waiting()
+            await on_message_sent(packet)
+
         try:
-            return await asyncio.wait_for(self._interface.send_text_message(text, **kwargs), timeout)
+            return await asyncio.wait_for(
+                self._interface.send_text_message(text, on_message_sent=_on_message_sent, **kwargs), timeout
+            )
         finally:
-            self._texts_in_progress -= 1
+            stop_waiting()
 
     async def send_text(  # noqa: PLR0913
         self,
