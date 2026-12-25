@@ -7,13 +7,13 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 
-from custom_components.meshtastic.channel_identity import ChannelIdentity, follow_channels
+from custom_components.meshtastic.channel_identity import ChannelIdentity, channel_identities, follow_channels
 from custom_components.meshtastic.const import (
     CONF_OPTION_FILTER_NODES,
     CONF_OPTION_NOTIFY_PLATFORM,
@@ -23,7 +23,7 @@ from custom_components.meshtastic.const import (
     SERVICE_SEND_TEXT,
 )
 
-from .conftest import GATEWAY_NUM, FakeClient, make_entry
+from .conftest import GATEWAY_NUM, FakeClient, make_entry, make_node
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
@@ -35,6 +35,7 @@ PUBLIC = ("public", "cHVibGljLWtleS0xMjM0NQ==")
 OTHER = ("other", "b3RoZXIta2V5LTEyMzQ1Ng==")
 RENAMED = ("relatives", FAMILY[1])
 NEW_KEY = ("family", OTHER[1])
+SECOND_NUM = 0x33333333
 
 
 def set_channels(client: FakeClient, *channels: tuple[str, str] | None) -> None:
@@ -156,6 +157,112 @@ async def test_a_message_goes_out_on_a_renamed_or_rekeyed_channel(
     await send(hass, "family")
 
     assert sent_slot(fake_client) == 1
+
+
+async def _set_up_second_gateway(hass: HomeAssistant, *, notify_channels: bool) -> FakeClient:
+    client = FakeClient({SECOND_NUM: make_node(SECOND_NUM, "Second")}, SECOND_NUM)
+    set_channels(client, OTHER, MAIN, FAMILY)
+    client.send_text = AsyncMock(return_value=True)
+    entry = make_entry(
+        {
+            CONF_OPTION_FILTER_NODES: [{"id": SECOND_NUM, "name": "Second"}],
+            CONF_OPTION_NOTIFY_PLATFORM: {CONF_OPTION_NOTIFY_PLATFORM_CHANNELS: notify_channels},
+        },
+        unique_id=str(SECOND_NUM),
+    )
+    entry.add_to_hass(hass)
+    with patch("custom_components.meshtastic.MeshtasticApiClient", return_value=client):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    return client
+
+
+@pytest.fixture
+async def second_gateway(hass: HomeAssistant, gateway: MockConfigEntry) -> FakeClient:  # noqa: ARG001
+    return await _set_up_second_gateway(hass, notify_channels=False)
+
+
+@pytest.fixture
+async def second_gateway_with_notify(hass: HomeAssistant, gateway: MockConfigEntry) -> FakeClient:  # noqa: ARG001
+    return await _set_up_second_gateway(hass, notify_channels=True)
+
+
+def second_gateway_entity(hass: HomeAssistant, slot: int) -> str:
+    return next(
+        state.entity_id
+        for state in hass.states.async_all(DOMAIN)
+        if state.attributes.get("node") == SECOND_NUM and state.attributes.get("index") == slot
+    )
+
+
+async def test_a_text_for_a_channel_entity_is_sent_by_the_gateway_of_that_entity(
+    hass: HomeAssistant, fake_client: FakeClient, second_gateway: FakeClient
+) -> None:
+    data = {"channel": second_gateway_entity(hass, 0), "text": "hi"}
+    set_channels(second_gateway, FAMILY, MAIN, OTHER)
+
+    await hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, data, blocking=True)
+
+    fake_client.send_text.assert_not_awaited()
+    assert sent_slot(second_gateway) == 2
+
+
+async def test_a_text_from_another_gateway_goes_out_on_the_same_channel_there(
+    hass: HomeAssistant, fake_client: FakeClient, second_gateway: FakeClient
+) -> None:
+    data = {"from": str(GATEWAY_NUM), "channel": second_gateway_entity(hass, 2), "text": "hi"}
+
+    await hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, data, blocking=True)
+
+    second_gateway.send_text.assert_not_awaited()
+    assert sent_slot(fake_client) == 1
+
+
+async def test_a_text_from_another_gateway_without_the_channel_is_refused(
+    hass: HomeAssistant, fake_client: FakeClient, second_gateway: FakeClient
+) -> None:
+    data = {"from": str(GATEWAY_NUM), "channel": second_gateway_entity(hass, 0), "text": "hi"}
+
+    with pytest.raises(ServiceValidationError) as error:
+        await hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, data, blocking=True)
+
+    assert error.value.translation_key == "channel_not_on_gateway"
+    fake_client.send_text.assert_not_awaited()
+    second_gateway.send_text.assert_not_awaited()
+
+
+@pytest.mark.usefixtures("gateway")
+async def test_a_notification_says_that_the_channel_is_gone(hass: HomeAssistant, fake_client: FakeClient) -> None:
+    set_channels(fake_client, MAIN, OTHER, PUBLIC)
+
+    with pytest.raises(ServiceValidationError) as error:
+        await notify(hass, "family")
+
+    assert error.value.translation_key == "channel_gone"
+
+
+async def test_a_notification_tries_the_next_gateway_when_one_cannot_tell_its_channels(
+    hass: HomeAssistant, fake_client: FakeClient, second_gateway_with_notify: FakeClient
+) -> None:
+    fake_client.async_get_channels = AsyncMock(side_effect=HomeAssistantError)
+
+    await notify(hass, "family")
+
+    fake_client.send_text.assert_not_awaited()
+    assert sent_slot(second_gateway_with_notify) == 2
+
+
+@pytest.mark.parametrize("seen_by_entities", [(MAIN, PUBLIC, FAMILY), (MAIN, None, PUBLIC)])
+async def test_a_notification_follows_its_own_channel_when_the_entities_were_set_up_with_others(
+    hass: HomeAssistant, fake_client: FakeClient, gateway: MockConfigEntry, seen_by_entities: Any
+) -> None:
+    set_channels(fake_client, *seen_by_entities)
+    gateway.runtime_data.channels = channel_identities(await fake_client.async_get_channels())
+    set_channels(fake_client, MAIN, PUBLIC, FAMILY)
+
+    await notify(hass, "family")
+
+    assert sent_slot(fake_client) == 2
 
 
 async def test_a_reload_moves_the_entity_with_its_channel(

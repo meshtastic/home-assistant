@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
     from homeassistant.core import HomeAssistant
 
+    from .api import MeshtasticApiClient
     from .data import MeshtasticConfigEntry
 
 
@@ -67,9 +68,17 @@ def follow_channels(
     return slots
 
 
-async def async_current_channel_index(entry: MeshtasticConfigEntry, index: int) -> int:
-    """Return the slot that now has the channel which was in slot ``index`` when the entities were set up."""
+async def async_current_channel_index(
+    entry: MeshtasticConfigEntry, index: int, identity: ChannelIdentity | None = None
+) -> int:
+    """
+    Return the slot that now has the channel which was in slot ``index`` when the entities were set up.
+
+    ``identity`` is that channel when the caller knows it, as the channels can change while the platforms are set up.
+    """
     known = entry.runtime_data.channels
+    if identity is not None:
+        known = {slot: channel for slot, channel in known.items() if channel != identity} | {index: identity}
     if index not in known:
         return index
     current = channel_identities(await entry.runtime_data.client.async_get_channels())
@@ -79,6 +88,22 @@ async def async_current_channel_index(entry: MeshtasticConfigEntry, index: int) 
             translation_domain=DOMAIN,
             translation_key="channel_gone",
             translation_placeholders={"channel": known[index].name or str(index)},
+        )
+    return slot
+
+
+async def async_same_channel_index(
+    client: MeshtasticApiClient, owner: MeshtasticConfigEntry, index: int, entity_id: str
+) -> int:
+    """Return the slot in which a gateway has the channel an entity of another gateway stands for."""
+    channel = owner.runtime_data.channels.get(index)
+    current = channel_identities(await client.async_get_channels())
+    slot = next((s for s, c in current.items() if c == channel), None)
+    if slot is None:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="channel_not_on_gateway",
+            translation_placeholders={"entity_id": entity_id},
         )
     return slot
 

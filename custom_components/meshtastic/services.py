@@ -32,7 +32,7 @@ from homeassistant.helpers.selector import (
 from .aiomeshtastic import MeshInterface
 from .aiomeshtastic.interface import TelemetryType
 from .api import MeshtasticApiClient
-from .channel_identity import async_current_channel_index
+from .channel_identity import async_current_channel_index, async_same_channel_index
 from .chat import DATA_CHAT, channel_conversation, node_conversation
 from .const import (
     ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_CHANNEL,
@@ -178,6 +178,17 @@ async def async_unregister_gateway(entry: MeshtasticConfigEntry) -> None:
     _service_handlers.pop(entry.entry_id, None)
 
 
+async def _channel_index_on_gateway(
+    client: MeshtasticApiClient, owner: MeshtasticConfigEntry | None, index: int, entity_id: str, *, any_gateway: bool
+) -> int | None:
+    """Return the slot a channel entity's channel has on a gateway, None when the entity's own gateway is to send."""
+    if owner is None:
+        return index
+    if owner.runtime_data.client is client:
+        return await async_current_channel_index(owner, index)
+    return None if any_gateway else await async_same_channel_index(client, owner, index, entity_id)
+
+
 async def _build_default_handler(  # noqa: PLR0915
     hass: HomeAssistant,
     client: MeshtasticApiClient,
@@ -198,7 +209,7 @@ async def _build_default_handler(  # noqa: PLR0915
 
         return next((int(i[1]) for i in device.identifiers if i[0] == DOMAIN), None)
 
-    async def _convert_entity_to_channel_index(entity_id: str) -> int:
+    async def _convert_entity_to_channel_index(entity_id: str, *, any_gateway: bool) -> int | None:
         entity = entity_registry.async_get(entity_id)
         if entity is None:
             raise ServiceValidationError(
@@ -218,8 +229,8 @@ async def _build_default_handler(  # noqa: PLR0915
         attributes = channel_entity.extra_state_attributes
         assert attributes is not None  # noqa: S101 - subscripted on the next line
         index = attributes[STATE_ATTRIBUTE_CHANNEL_INDEX]
-        entry = hass.config_entries.async_get_entry(entity.config_entry_id) if entity.config_entry_id else None
-        return index if entry is None else await async_current_channel_index(entry, index)
+        owner = hass.config_entries.async_get_entry(entity.config_entry_id) if entity.config_entry_id else None
+        return await _channel_index_on_gateway(client, owner, index, entity.entity_id, any_gateway=any_gateway)
 
     async def handle_service_call(call: ServiceCall) -> ServiceResponse | object:  # noqa: PLR0912
         if ATTR_SERVICE_DATA_FROM in call.data:
@@ -248,12 +259,14 @@ async def _build_default_handler(  # noqa: PLR0915
 
             if ATTR_SERVICE_DATA_CHANNEL in call.data:
                 channel = call.data[ATTR_SERVICE_DATA_CHANNEL]
-                if isinstance(channel, int):
-                    channel_index = channel
-                elif channel.isnumeric():
+                channel_index: int | None
+                if isinstance(channel, int) or channel.isnumeric():
                     channel_index = int(channel)
                 else:
-                    channel_index = await _convert_entity_to_channel_index(channel)
+                    any_gateway = ATTR_SERVICE_DATA_FROM not in call.data
+                    channel_index = await _convert_entity_to_channel_index(channel, any_gateway=any_gateway)
+                    if channel_index is None:
+                        return _SERVICE_CANT_HANDLE_RESPONSE
             else:
                 channel_index = None
 
