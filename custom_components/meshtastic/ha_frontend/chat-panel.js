@@ -597,6 +597,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._narrow = narrow;
     if (this._menuButton) this._menuButton.narrow = narrow;
     this._applyLayout();
+    if (this._initialized) this._markReadAtEnd();
   }
 
   set panel(panel) {
@@ -776,9 +777,9 @@ class MeshtasticChatPanel extends HTMLElement {
     }
 
     const isOpen = update.entry_id === this._entryId && update.conversation === this._conversation;
-    if (isOpen && this._isThreadVisible()) this._markRead();
+    const sending = this._sending && update.kind === "message" && message.direction === "out";
     this._renderList();
-    if (isOpen) this._renderMessages({ stickToBottom: true });
+    if (isOpen) this._renderMessages({ stickToBottom: sending });
   }
 
   async _loadHistory(entryId, conversation, before) {
@@ -798,7 +799,8 @@ class MeshtasticChatPanel extends HTMLElement {
   async _reloadOpenConversation() {
     if (!this._entryId || !this._conversation) return;
     await this._loadHistory(this._entryId, this._conversation);
-    this._renderMessages({ stickToBottom: true });
+    this._renderList();
+    this._renderMessages();
   }
 
   // ---------- helpers ----------
@@ -838,22 +840,31 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _isUnread(gateway, conversation) {
     const summary = gateway.conversations[conversation];
-    if (!summary || summary.direction !== "in") return false;
+    if (!summary) return false;
     const lastRead = (this._persisted.lastRead[gateway.entry_id] || {})[conversation] || 0;
-    return summary.ts > lastRead;
+    const loaded = this._messages.get(`${gateway.entry_id}|${conversation}`) || [];
+    return [summary, ...loaded].some((m) => m.direction === "in" && m.ts > lastRead);
   }
 
+  _markReadAtEnd() {
+    const gateway = this._gateway();
+    if (!gateway || !this._isThreadVisible() || !this._isAtEnd(8) || !this._isUnread(gateway, this._conversation)) return;
+    this._markRead();
+    this._renderList();
+  }
+
+  // marks the open conversation as read up to the newest message shown
   _markRead() {
     const gateway = this._gateway();
-    if (!gateway || !this._conversation) return;
-    const summary = gateway.conversations[this._conversation];
+    const shown = this._messages.get(`${this._entryId}|${this._conversation}`) || [];
+    if (!gateway || !shown.length) return;
     const lastRead = (this._persisted.lastRead[gateway.entry_id] = this._persisted.lastRead[gateway.entry_id] || {});
-    lastRead[this._conversation] = summary ? summary.ts : Date.now() / 1000;
+    lastRead[this._conversation] = Math.max(...shown.map((m) => m.ts));
     saveState(this._persisted);
   }
 
   _isThreadVisible() {
-    if (this._mapView) return false;
+    if (this._mapView || !this.isConnected) return false;
     return !this._narrow || (this._showThread && !this._details);
   }
 
@@ -1183,8 +1194,12 @@ class MeshtasticChatPanel extends HTMLElement {
     const gateway = this._gateway();
     if (!gateway) return;
     this._hideTooltip();
+    const { thread, threadAtEnd } = this._mapView || {
+      thread: `${this._entryId}|${this._conversation}`,
+      threadAtEnd: this._isThreadVisible() && this._isAtEnd(),
+    };
     if (this._narrow) this._closeDetails({ render: false });
-    const view = { entryId: gateway.entry_id, data: null, error: null, focus, element: null, markers: new Map() };
+    const view = { entryId: gateway.entry_id, data: null, error: null, focus, element: null, markers: new Map(), thread, threadAtEnd };
     this._mapView = view;
     this._applyLayout();
     this._renderFullMap();
@@ -1198,12 +1213,13 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _closeFullMap({ render = true } = {}) {
     if (!this._mapView) return;
+    const { thread, threadAtEnd } = this._mapView;
     this._mapView = null;
     this._fullMapEl.hidden = true;
     this._fullMapEl.innerHTML = "";
     if (render) {
       this._applyLayout();
-      this._renderThread();
+      this._renderThread({ keepScroll: !threadAtEnd && thread === `${this._entryId}|${this._conversation}` });
     }
   }
 
@@ -1549,6 +1565,7 @@ class MeshtasticChatPanel extends HTMLElement {
       this._applyLayout();
       this._renderDetails();
       this._renderList();
+      this._markReadAtEnd();
     }
   }
 
@@ -2049,6 +2066,8 @@ class MeshtasticChatPanel extends HTMLElement {
       if (quote) this._flashMessage(quote.dataset.id);
     });
 
+    this._messagesEl.addEventListener("scroll", () => this._markReadAtEnd());
+
     this._messagesEl.addEventListener("keydown", (ev) => {
       const quote = ev.target.closest("[data-action=goto]");
       if (quote && (ev.key === "Enter" || ev.key === " ")) {
@@ -2282,7 +2301,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _listItem(gateway, conversation, { avatar, title, badge = "", trailing = "", meta = "", node = null }) {
     const summary = gateway.conversations[conversation];
-    const unread = this._isUnread(gateway, conversation) && conversation !== this._conversation;
+    const unread = this._isUnread(gateway, conversation);
     const preview = summary
       ? `${summary.direction === "out" ? "You: " : ""}${summary.text}`
       : meta;
@@ -2379,9 +2398,9 @@ class MeshtasticChatPanel extends HTMLElement {
     this._messagesEl.innerHTML = html;
   }
 
-  _isAtEnd() {
+  _isAtEnd(tolerance = 80) {
     const scroller = this._messagesEl;
-    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < tolerance;
   }
 
   _renderMessages({ stickToBottom = false } = {}) {
@@ -2458,6 +2477,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
     this._setMessagesHtml(html);
     if (stickToBottom || atBottom) scroller.scrollTop = scroller.scrollHeight;
+    this._markReadAtEnd();
   }
 
   // the quoted message of a reply: who said what, kept with the reply; clicking it jumps to the original
