@@ -18,6 +18,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_component import DATA_INSTANCES
 from homeassistant.helpers.event import async_track_state_change_event
 
+from custom_components.meshtastic.aiomeshtastic.interface import ConnectionState
 from custom_components.meshtastic.aiomeshtastic.protobuf import channel_pb2
 from custom_components.meshtastic.api import MeshtasticApiClient
 from custom_components.meshtastic.const import (
@@ -219,6 +220,26 @@ async def test_a_gateway_corrects_its_routes_once_it_is_connected_again(
     await hass.async_block_till_done()
 
     assert _routes(hass) == routes
+    assert (hass.states.get(_entity_ids(hass)[0]).state != STATE_UNAVAILABLE) is bool(routes)
+
+
+async def test_a_reconnecting_gateway_may_still_report_its_old_channels(
+    hass: HomeAssistant, gateways: list[MockConfigEntry]
+) -> None:
+    first, second, _ = gateways
+    await _setup(hass, [first, second])
+    client = second.runtime_data.client
+    client.connection_state = ConnectionState.RECONNECTING
+    assert await hass.config_entries.async_unload(first.entry_id)
+    await hass.async_block_till_done()
+
+    serve_channels(client, [channel(3, "Alpha", DEFAULT_KEY)])
+    await second.runtime_data.coordinator.async_refresh()
+    assert _routes(hass) == {B_NUM: 1}
+
+    client.connection_state = ConnectionState.CONNECTED
+    await second.runtime_data.coordinator.async_refresh()
+    assert _routes(hass) == {B_NUM: 3}
 
 
 async def test_a_changed_route_is_reported_as_a_state_change(
