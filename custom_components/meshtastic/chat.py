@@ -1042,20 +1042,21 @@ class MeshtasticChat:
                     handed_over.set_exception(e)
                 return
             error = None
-        if not want_ack and sent:
+        is_interrupted = client.is_write_interrupted(message["packet_id"])
+        if is_interrupted or (not want_ack and sent):
             _handed_over()
 
         if not is_sent:
-            message["status"] = MessageStatus.FAILED
-            message["error"] = "Timed out while sending"
+            message.update({"status": MessageStatus.FAILED, "error": "Timed out while sending"})
+        elif is_interrupted:
+            message["status"] = MessageStatus.NO_ACK
         elif not want_ack:
             # no delivery tracking: the message counts as sent once the mesh has taken it
             message["status"] = MessageStatus.SENT
         elif error is None:
             message["status"] = MessageStatus.NO_ACK
         elif error != "NONE":
-            message["status"] = MessageStatus.FAILED
-            message["error"] = error
+            message.update({"status": MessageStatus.FAILED, "error": error})
         elif channel_index is None and ack_from == destination:
             message["status"] = MessageStatus.DELIVERED
         else:

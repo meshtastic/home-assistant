@@ -503,6 +503,25 @@ async def test_a_message_stopped_while_the_radio_takes_it_counts_as_sent(
     assert (stored["status"], stored.get("error")) == (MessageStatus.NO_ACK, None)
 
 
+@pytest.mark.parametrize("want_ack", [True, False])
+async def test_a_timeout_while_the_radio_takes_the_message_counts_as_sent(
+    chat_setup: ChatSetup, *, want_ack: bool
+) -> None:
+    _, chat, client = chat_setup
+
+    async def write_timed_out(*_args: Any, packet_id: int, **_kwargs: Any) -> Any:
+        client.interrupted_writes.add(packet_id)
+        return (None, None) if want_ack else False
+
+    client.send_text_with_ack = write_timed_out
+    client.send_text = write_timed_out
+    await chat.async_send("channel:1", "hello", want_ack=want_ack, raise_on_error=True)
+    await asyncio.sleep(0)
+
+    stored = chat.history("channel:1")[-1]
+    assert (stored["status"], stored.get("error")) == (MessageStatus.NO_ACK, None)
+
+
 async def test_a_connection_lost_after_the_message_was_sent_is_a_missing_acknowledgement(
     hass: HomeAssistant, chat_setup: ChatSetup
 ) -> None:
