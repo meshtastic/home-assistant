@@ -556,7 +556,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._entryId = null;
     this._conversation = null;
     this._messages = new Map(); // `${entryId}|${conversation}` -> message[]
-    this._failedLoads = new Set(); // `${entryId}|${conversation}`, loaded again when opened
+    this._outdated = new Set(); // `${entryId}|${conversation}`, loaded again when opened
     this._filter = "";
     this._menu = null; // the open choices, as "section:kind"
     this._showThread = false;
@@ -745,6 +745,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (update.kind === "cleared") {
       // the history is known to be empty now; an empty list keeps the thread rendered instead of "Loading…"
       this._messages.set(key, []);
+      this._outdated.delete(key);
       if (gateway) delete gateway.conversations[update.conversation];
       this._render();
       return;
@@ -755,7 +756,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (cached) {
       const index = cached.findIndex((m) => m.id === message.id);
       if (index >= 0) cached[index] = message;
-      else cached.push(message);
+      else if (update.kind === "message") cached.push(message);
     }
 
     if (gateway && update.kind === "message") {
@@ -789,11 +790,11 @@ class MeshtasticChatPanel extends HTMLElement {
       const messages = await this._hass.callWS(request);
       if (before && this._messages.get(key) !== shown) return false;
       this._messages.set(key, before ? [...messages, ...shown] : messages);
-      if (!before) this._failedLoads.delete(key);
+      if (!before) this._outdated.delete(key);
       return true;
     } catch (err) {
       if (!before) {
-        this._failedLoads.add(key);
+        this._outdated.add(key);
         if (!this._messages.has(key)) this._messages.set(key, []);
       }
       this._showError(errorText(err));
@@ -805,7 +806,7 @@ class MeshtasticChatPanel extends HTMLElement {
   async _reload() {
     const gateways = this._loadGateways();
     const open = `${this._entryId}|${this._conversation}`;
-    for (const key of [...this._messages.keys()]) if (key !== open) this._messages.delete(key);
+    for (const key of this._messages.keys()) this._outdated.add(key);
     if (!this._entryId || !this._conversation) return;
     await this._loadHistory(this._entryId, this._conversation);
     this._renderMessages({ stickToBottom: true });
@@ -862,7 +863,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const gateway = this._gateway();
     const key = `${this._entryId}|${this._conversation}`;
     const shown = this._messages.get(key) || [];
-    if (!gateway || !shown.length || this._failedLoads.has(key)) return;
+    if (!gateway || !shown.length || this._outdated.has(key)) return;
     const lastRead = (this._persisted.lastRead[gateway.entry_id] = this._persisted.lastRead[gateway.entry_id] || {});
     lastRead[this._conversation] = shown.at(-1).ts;
     saveState(this._persisted);
@@ -972,7 +973,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!this._entryId || !conversation) return;
 
     const key = `${this._entryId}|${conversation}`;
-    if (!this._messages.has(key) || this._failedLoads.has(key)) {
+    if (!this._messages.has(key) || this._outdated.has(key)) {
       await this._loadHistory(this._entryId, conversation);
     }
     if (this._conversation === conversation) {
@@ -1516,7 +1517,10 @@ class MeshtasticChatPanel extends HTMLElement {
       this._persisted.conversation = this._persisted.conversation || {};
       this._persisted.conversation[this._entryId] = result.conversation;
       saveState(this._persisted);
-      if (!this._messages.has(`${this._entryId}|${result.conversation}`)) this._loadHistory(this._entryId, result.conversation).then(() => this._renderMessages({ stickToBottom: true }));
+      const key = `${this._entryId}|${result.conversation}`;
+      if (!this._messages.has(key) || this._outdated.has(key)) {
+        this._loadHistory(this._entryId, result.conversation).then(() => this._renderMessages({ stickToBottom: true }));
+      }
     }
     this._applyLayout();
     this._render();
