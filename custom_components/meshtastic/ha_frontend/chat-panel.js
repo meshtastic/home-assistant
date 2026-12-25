@@ -799,7 +799,7 @@ class MeshtasticChatPanel extends HTMLElement {
   async _reloadOpenConversation() {
     if (!this._entryId || !this._conversation) return;
     await this._loadHistory(this._entryId, this._conversation);
-    this._renderMessages({ stickToBottom: true });
+    this._renderMessages();
   }
 
   // ---------- helpers ----------
@@ -847,7 +847,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _markReadAtEnd() {
     const gateway = this._gateway();
-    if (!gateway || !this._isThreadVisible() || !this._isAtEnd() || !this._isUnread(gateway, this._conversation)) return;
+    if (!gateway || !this._isThreadVisible() || !this._isAtEnd(8) || !this._isUnread(gateway, this._conversation)) return;
     this._markRead();
     this._renderList();
   }
@@ -2392,9 +2392,9 @@ class MeshtasticChatPanel extends HTMLElement {
     this._messagesEl.innerHTML = html;
   }
 
-  _isAtEnd() {
+  _isAtEnd(tolerance = 80) {
     const scroller = this._messagesEl;
-    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < tolerance;
   }
 
   _renderMessages({ stickToBottom = false } = {}) {
