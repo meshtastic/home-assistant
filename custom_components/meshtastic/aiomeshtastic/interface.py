@@ -2361,12 +2361,14 @@ class MeshInterface:
         before = self._channel_identity(index)
 
         def check() -> None:
-            if (known or before is not None) and self._channel_identity(index) != before:
+            if self._channel_identity(index) != before:
                 msg = f"Channel #{index} changed before the message was sent"
                 raise ValueError(msg)
 
         async with self._connection.text_turn(check) as end_turn:
             await self._hold_outgoing_write()
+            if before is None and not known:
+                before = self._channel_identity(index)
             check()
             yield end_turn
 
