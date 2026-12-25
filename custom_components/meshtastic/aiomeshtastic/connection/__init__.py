@@ -495,11 +495,13 @@ class ClientApiConnection:
             self._note_write(to_radio)
 
     async def _write(self, packet: bytes, to_radio: mesh_pb2.ToRadio) -> bool:
+        is_sent = True
         try:
-            return await self._send_packet(packet)
+            is_sent = await self._send_packet(packet)
         finally:
-            if to_radio.packet.decoded.portnum == portnums_pb2.PortNum.TEXT_MESSAGE_APP:
+            if is_sent and to_radio.packet.decoded.portnum == portnums_pb2.PortNum.TEXT_MESSAGE_APP:
                 self._last_text_write = time.monotonic()
+        return is_sent
 
     def _note_write(self, to_radio: mesh_pb2.ToRadio) -> None:
         if self.on_write is not None:

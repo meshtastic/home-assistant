@@ -236,6 +236,47 @@ async def test_a_refused_text_does_not_hold_up_the_next(
     assert radio.texts == [b"2"]
 
 
+@pytest.mark.parametrize("is_changed", [False, True])
+async def test_a_text_started_before_the_channels_are_known_keeps_the_first_channel(
+    radio: TimedRadio, interface: MeshInterface, *, is_changed: bool
+) -> None:
+    channels = interface._connected_node_channels
+    interface._connected_node_ready.clear()
+    interface._connected_node_channels = []
+    waiting = await _start_waiting_text(interface, "1", channel_index=0)
+    _set_free_queue_slots(radio, 0)
+    await settle()
+    interface._connected_node_channels = channels
+    interface._connected_node_ready.set()
+    async with interface._identity_confirmation:
+        interface._identity_confirmation.notify_all()
+    await settle()
+    if is_changed:
+        channels[0].settings.CopyFrom(PUBLIC)
+    _set_free_queue_slots(radio, 16)
+    await asyncio.wait([waiting], timeout=5)
+
+    assert radio.texts == ([] if is_changed else [b"1"])
+    assert isinstance(waiting.exception(), ValueError) is is_changed
+
+
+async def test_a_text_the_radio_did_not_take_does_not_hold_up_the_next(
+    monkeypatch: pytest.MonkeyPatch, radio: TimedRadio, interface: MeshInterface
+) -> None:
+    monkeypatch.setattr(connection, "TEXT_MESSAGE_INTERVAL", 60)
+
+    async def fail(_packet: bytes) -> bool:
+        return False
+
+    with monkeypatch.context() as patch:
+        patch.setattr(radio, "_send_packet", fail)
+        await interface.send_text_message("1")
+
+    await asyncio.wait_for(interface.send_text_message("2"), timeout=5)
+
+    assert radio.texts == [b"2"]
+
+
 async def _hold_write(monkeypatch: pytest.MonkeyPatch, radio: TimedRadio, held: bytes) -> asyncio.Event:
     """Keep the write of a packet with the given payload going until the returned event is set."""
     send_packet = radio._send_packet
