@@ -262,6 +262,7 @@ async def test_connect_seeds_discovery_from_the_node_db(hass: HomeAssistant) -> 
 async def test_only_replayed_text_packets_do_not_refresh_sender_last_heard() -> None:
     """Receipt of replayed text is not contact; every other packet still is."""
     interface = object.__new__(MeshInterface)
+    interface._connected_node_info = None
     old = 1_700_000_000
     interface._node_database = {PEER_NUM: {"num": PEER_NUM, "lastHeard": old, "user": {"id": f"!{PEER_NUM:08x}"}}}
     interface._app_listeners = defaultdict(list)
