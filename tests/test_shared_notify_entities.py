@@ -16,6 +16,7 @@ from homeassistant.config_entries import ConfigEntryDisabler
 from homeassistant.const import STATE_UNAVAILABLE
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_component import DATA_INSTANCES
+from homeassistant.helpers.event import async_track_state_change_event
 
 from custom_components.meshtastic.aiomeshtastic.protobuf import channel_pb2
 from custom_components.meshtastic.api import MeshtasticApiClient
@@ -175,6 +176,66 @@ async def test_a_gateway_that_is_not_connected_takes_over_with_the_channels_it_h
 
     assert _available(hass)
     assert _routes(hass) == {B_NUM: 1}
+
+
+async def test_a_disconnected_gateway_keeps_the_newest_route_it_had(
+    hass: HomeAssistant, gateways: list[MockConfigEntry]
+) -> None:
+    first, second, third = gateways
+    await _setup(hass, gateways)
+    client = second.runtime_data.client
+    serve_channels(client, [channel(1, "Other", DEFAULT_KEY), channel(3, "Alpha", DEFAULT_KEY)])
+    assert await hass.config_entries.async_unload(first.entry_id)
+    await hass.async_block_till_done()
+    client.get_channels = lambda: None
+
+    assert await hass.config_entries.async_unload(third.entry_id)
+    await hass.async_block_till_done()
+
+    assert _routes(hass) == {B_NUM: 3}
+
+
+@pytest.mark.parametrize(
+    ("channels", "routes"),
+    [
+        ([channel(1, "Other", DEFAULT_KEY), channel(3, "Alpha", DEFAULT_KEY)], {B_NUM: 3}),
+        ([channel(1, "Other", DEFAULT_KEY)], {}),
+    ],
+    ids=["moved", "gone"],
+)
+async def test_a_gateway_corrects_its_routes_once_it_is_connected_again(
+    hass: HomeAssistant, gateways: list[MockConfigEntry], channels: list, routes: dict[int, int]
+) -> None:
+    first, second, _ = gateways
+    await _setup(hass, [first, second])
+    client = second.runtime_data.client
+    client.get_channels = lambda: None
+    assert await hass.config_entries.async_unload(first.entry_id)
+    await hass.async_block_till_done()
+    assert _routes(hass) == {B_NUM: 1}
+
+    serve_channels(client, channels)
+    await second.runtime_data.coordinator.async_refresh()
+    await hass.async_block_till_done()
+
+    assert _routes(hass) == routes
+
+
+async def test_a_changed_route_is_reported_as_a_state_change(
+    hass: HomeAssistant, gateways: list[MockConfigEntry]
+) -> None:
+    _, second, third = gateways
+    await _setup(hass, gateways)
+    serve_channels(second.runtime_data.client, [channel(3, "Alpha", DEFAULT_KEY)])
+    reported = []
+    async_track_state_change_event(
+        hass, _entity_ids(hass)[0], lambda event: reported.append(event.data["new_state"].attributes.get("gateways"))
+    )
+
+    assert await hass.config_entries.async_unload(third.entry_id)
+    await hass.async_block_till_done()
+
+    assert reported[-1:] == [{GATEWAY_NUM: 0, B_NUM: 3}]
 
 
 async def test_a_gateway_does_not_take_over_what_its_options_leave_out(
