@@ -810,10 +810,10 @@ class MeshtasticChatPanel extends HTMLElement {
     for (const key of this._messages.keys()) this._outdated.add(key);
     if (!this._entryId || !this._conversation) return;
     await this._loadHistory(this._entryId, this._conversation);
-    this._renderMessages({ stickToBottom: true });
+    this._renderMessages();
     await gateways;
-    if (open !== `${this._entryId}|${this._conversation}` || !this._isThreadVisible()) return;
-    this._markRead();
+    if (open !== `${this._entryId}|${this._conversation}`) return;
+    this._markReadAtEnd();
     this._renderList();
   }
 
@@ -862,19 +862,19 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _markReadAtEnd() {
     const gateway = this._gateway();
-    if (!gateway || !this._isThreadVisible() || !this._isAtEnd() || !this._isUnread(gateway, this._conversation)) return;
+    if (!gateway || !this._isThreadVisible() || !this._isAtEnd(8) || !this._isUnread(gateway, this._conversation)) return;
     this._markRead();
     this._renderList();
   }
 
-  // marks the open conversation as read up to the last message shown
+  // marks the open conversation as read up to the newest message shown
   _markRead() {
     const gateway = this._gateway();
     const key = `${this._entryId}|${this._conversation}`;
     const shown = this._messages.get(key) || [];
     if (!gateway || !shown.length || this._outdated.has(key)) return;
     const lastRead = (this._persisted.lastRead[gateway.entry_id] = this._persisted.lastRead[gateway.entry_id] || {});
-    lastRead[this._conversation] = shown.at(-1).ts;
+    lastRead[this._conversation] = Math.max(...shown.map((m) => m.ts));
     saveState(this._persisted);
   }
 
@@ -2418,9 +2418,9 @@ class MeshtasticChatPanel extends HTMLElement {
     this._messagesEl.innerHTML = html;
   }
 
-  _isAtEnd() {
+  _isAtEnd(tolerance = 80) {
     const scroller = this._messagesEl;
-    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < tolerance;
   }
 
   _renderMessages({ stickToBottom = false } = {}) {
