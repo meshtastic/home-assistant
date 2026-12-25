@@ -810,7 +810,7 @@ class MeshtasticChatPanel extends HTMLElement {
     await this._loadHistory(this._entryId, this._conversation);
     this._renderMessages({ stickToBottom: true });
     await gateways;
-    if (open !== `${this._entryId}|${this._conversation}` || this._failedLoads.has(open) || !this._isThreadVisible()) return;
+    if (open !== `${this._entryId}|${this._conversation}` || !this._isThreadVisible()) return;
     this._markRead();
     this._renderList();
   }
@@ -857,12 +857,14 @@ class MeshtasticChatPanel extends HTMLElement {
     return summary.ts > lastRead;
   }
 
+  // marks the open conversation as read up to the last message shown
   _markRead() {
     const gateway = this._gateway();
-    if (!gateway || !this._conversation) return;
-    const shown = this._messages.get(`${this._entryId}|${this._conversation}`) || [];
+    const key = `${this._entryId}|${this._conversation}`;
+    const shown = this._messages.get(key) || [];
+    if (!gateway || !shown.length || this._failedLoads.has(key)) return;
     const lastRead = (this._persisted.lastRead[gateway.entry_id] = this._persisted.lastRead[gateway.entry_id] || {});
-    lastRead[this._conversation] = shown.length ? shown.at(-1).ts : Date.now() / 1000;
+    lastRead[this._conversation] = shown.at(-1).ts;
     saveState(this._persisted);
   }
 
@@ -974,7 +976,7 @@ class MeshtasticChatPanel extends HTMLElement {
       await this._loadHistory(this._entryId, conversation);
     }
     if (this._conversation === conversation) {
-      if (this._isThreadVisible() && !this._failedLoads.has(key)) this._markRead();
+      if (this._isThreadVisible()) this._markRead();
       this._renderList();
       this._renderMessages({ stickToBottom: true });
       if (showThread && !this._narrow) this._textarea.focus();
@@ -1126,6 +1128,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const scroller = this._messagesEl;
     const previousHeight = scroller.scrollHeight;
     if (!(await this._loadHistory(this._entryId, this._conversation, messages[0].ts))) return;
+    if (key !== `${this._entryId}|${this._conversation}`) return;
     this._renderMessages();
     scroller.scrollTop = scroller.scrollHeight - previousHeight;
   }
