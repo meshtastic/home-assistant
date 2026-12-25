@@ -12,6 +12,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 from homeassistant.components.notify import NotifyEntity, NotifyEntityFeature
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
@@ -575,8 +576,11 @@ class MeshtasticChannelNotify(NotifyEntity):
         raise gone or ServiceValidationError(translation_domain=DOMAIN, translation_key="channel_send_failed")
 
     async def _current_index(self, gateway_node_id: int, channel_index: int) -> int:
-        for entry in self.hass.config_entries.async_loaded_entries(DOMAIN):
-            if entry.runtime_data.channels_gateway_num == gateway_node_id:
+        for entry in self.hass.config_entries.async_entries(DOMAIN):
+            if entry.state not in (ConfigEntryState.LOADED, ConfigEntryState.SETUP_IN_PROGRESS):
+                continue
+            data = getattr(entry, "runtime_data", None)
+            if data is not None and data.channels_gateway_num == gateway_node_id:
                 return await async_current_channel_index(entry, channel_index, self._identities.get(gateway_node_id))
         return channel_index
 

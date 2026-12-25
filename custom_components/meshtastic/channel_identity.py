@@ -92,13 +92,25 @@ async def async_current_channel_index(
     return slot
 
 
+def _slot_of(channel: ChannelIdentity | None, channels: Mapping[int, ChannelIdentity]) -> int | None:
+    return next((slot for slot, other in channels.items() if other == channel), None)
+
+
 async def async_same_channel_index(
     client: MeshtasticApiClient, owner: MeshtasticConfigEntry, index: int, entity_id: str
 ) -> int:
-    """Return the slot in which a gateway has the channel an entity of another gateway stands for."""
-    channel = owner.runtime_data.channels.get(index)
+    """
+    Return the slot in which a gateway has the channel an entity of another gateway stands for.
+
+    The entity's own gateway is only asked when the channel is not found, as it can have a new name or key since then.
+    """
+    known = owner.runtime_data.channels
     current = channel_identities(await client.async_get_channels())
-    slot = next((s for s, c in current.items() if c == channel), None)
+    slot = _slot_of(known.get(index), current)
+    if slot is None and index in known:
+        on_owner = channel_identities(await owner.runtime_data.client.async_get_channels())
+        owner_slot = follow_channels(known, on_owner)[index]
+        slot = None if owner_slot is None else _slot_of(on_owner[owner_slot], current)
     if slot is None:
         raise ServiceValidationError(
             translation_domain=DOMAIN,

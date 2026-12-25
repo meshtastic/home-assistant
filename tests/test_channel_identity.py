@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 
@@ -218,6 +219,30 @@ async def test_a_text_from_another_gateway_goes_out_on_the_same_channel_there(
     assert sent_slot(fake_client) == 1
 
 
+@pytest.mark.parametrize("edited", [RENAMED, NEW_KEY])
+async def test_a_text_from_another_gateway_goes_out_on_the_channel_edited_on_both(
+    hass: HomeAssistant, fake_client: FakeClient, second_gateway: FakeClient, edited: tuple[str, str]
+) -> None:
+    data = {"from": str(GATEWAY_NUM), "channel": second_gateway_entity(hass, 2), "text": "hi"}
+    set_channels(fake_client, MAIN, edited, PUBLIC)
+    set_channels(second_gateway, OTHER, MAIN, edited)
+
+    await hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, data, blocking=True)
+
+    assert sent_slot(fake_client) == 1
+
+
+async def test_a_text_from_another_gateway_does_not_need_the_gateway_of_the_entity(
+    hass: HomeAssistant, fake_client: FakeClient, second_gateway: FakeClient
+) -> None:
+    data = {"from": str(GATEWAY_NUM), "channel": second_gateway_entity(hass, 2), "text": "hi"}
+    second_gateway.async_get_channels = AsyncMock(side_effect=HomeAssistantError)
+
+    await hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, data, blocking=True)
+
+    assert sent_slot(fake_client) == 1
+
+
 async def test_a_text_from_another_gateway_without_the_channel_is_refused(
     hass: HomeAssistant, fake_client: FakeClient, second_gateway: FakeClient
 ) -> None:
@@ -239,6 +264,18 @@ async def test_a_notification_says_that_the_channel_is_gone(hass: HomeAssistant,
         await notify(hass, "family")
 
     assert error.value.translation_key == "channel_gone"
+
+
+async def test_a_notification_follows_its_channel_while_the_gateway_finishes_its_setup(
+    hass: HomeAssistant, fake_client: FakeClient, gateway: MockConfigEntry
+) -> None:
+    gateway.mock_state(hass, ConfigEntryState.SETUP_IN_PROGRESS)
+    set_channels(fake_client, MAIN, PUBLIC, FAMILY)
+
+    await notify(hass, "family")
+
+    gateway.mock_state(hass, ConfigEntryState.LOADED)
+    assert sent_slot(fake_client) == 2
 
 
 async def test_a_notification_tries_the_next_gateway_when_one_cannot_tell_its_channels(
