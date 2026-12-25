@@ -24,6 +24,10 @@ CONF_CONNECTION_SERIAL_PORT = "serial_port"
 CONF_CONNECTION_TCP_HOST = "tcp_host"
 CONF_CONNECTION_TCP_PORT = "tcp_port"
 CONF_GATEWAY_PUBLIC_KEY = "gateway_public_key"
+# the confirmed gateway node number, kept with the entry independently of
+# its unique id: another entry may own the number as its unique id, and a
+# heuristic renumber move must not erase which number was known before it
+CONF_GATEWAY_NODE_NUM = "gateway_node_num"
 
 CONF_OPTION_FILTER_NODES = "nodes"
 CONF_OPTION_NODE = "node"

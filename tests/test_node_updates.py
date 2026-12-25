@@ -68,7 +68,9 @@ async def test_coordinator_updates_add_only_entities_the_platform_lacks(hass: Ho
     entry = SimpleNamespace(
         entry_id="entry",
         async_on_unload=on_unload.append,
-        runtime_data=SimpleNamespace(coordinator=SimpleNamespace(async_add_listener=add_listener)),
+        runtime_data=SimpleNamespace(
+            coordinator=SimpleNamespace(async_add_listener=add_listener), proven_gateway_num=GATEWAY_NUM
+        ),
     )
     platform = SimpleNamespace(domain="sensor", entities={"sensor.a": entity("a")})
     added = []

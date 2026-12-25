@@ -16,6 +16,7 @@ from bleak.exc import BleakDBusError, BleakError, BleakGATTProtocolError
 
 from custom_components.meshtastic.aiomeshtastic.connection import bluetooth
 from custom_components.meshtastic.aiomeshtastic.connection.bluetooth import BluetoothConnection
+from custom_components.meshtastic.aiomeshtastic.connection.errors import ClientApiConnectionInterruptedError
 
 ADDRESS = "AA:BB:CC:DD:EE:FF"
 INSUFFICIENT_AUTHENTICATION = 0x05
@@ -206,3 +207,36 @@ async def test_pairing_that_drops_the_link_reconnects_before_the_retry() -> None
 
     assert client.pairs == 1
     assert reopened.writes == 1
+
+
+async def test_a_write_waiting_for_pairing_is_not_sent_on_a_replaced_link() -> None:
+    client = FakeClient([_proxy_error(INSUFFICIENT_AUTHENTICATION)])
+    replacement = FakeClient([])
+    pairing = asyncio.Event()
+    paired = asyncio.Event()
+
+    async def pair() -> None:
+        pairing.set()
+        await paired.wait()
+
+    async def disconnect() -> None:
+        client.is_connected = False
+
+    async def establish(**_kwargs: Any) -> FakeClient:
+        return replacement
+
+    client.pair = pair  # type: ignore[method-assign]
+    client.disconnect = disconnect  # type: ignore[attr-defined]
+    connection = _connection(client)
+    connection._ble_device_provider = object
+    sends = [asyncio.create_task(connection._send_packet(b"")) for _ in range(2)]
+    await pairing.wait()
+
+    with patch.object(bluetooth, "establish_connection", establish):
+        await connection.reconnect(force=True)
+    paired.set()
+    results = await asyncio.wait_for(asyncio.gather(*sends, return_exceptions=True), timeout=2)
+
+    assert [type(result) for result in results] == [ClientApiConnectionInterruptedError] * 2
+    assert replacement.writes == 0
+    assert await connection._send_packet(b"") is True

@@ -258,7 +258,8 @@ async def test_a_gateway_that_renames_a_channel_it_shares_leaves_no_stale_route(
                 CONF_OPTION_NOTIFY_PLATFORM_CHANNELS: True,
                 CONF_OPTION_NOTIFY_PLATFORM_NODES: "none",
             },
-        }
+        },
+        unique_id=str(B_NUM),
     )
     clients = {entry_a.entry_id: client_a, entry_b.entry_id: client_b}
     entry_a.add_to_hass(hass)

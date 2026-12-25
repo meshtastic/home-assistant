@@ -773,6 +773,9 @@
     }
   },
   "exceptions": {
+    "different_gateway": {
+      "message": "The gateway at this address is a different radio than the one this entry was set up for"
+    },
     "no_gateway_for_request": {
       "message": "No gateway could handle the request"
     },

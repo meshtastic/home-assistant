@@ -21,7 +21,9 @@ from homeassistant.components.http import KEY_HASS, HomeAssistantRequest, HomeAs
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 
+from ..aiomeshtastic import MeshInterface  # noqa: TID252
 from ..aiomeshtastic.connection import ClientApiConnection  # noqa: TID252
+from ..aiomeshtastic.errors import MeshGatewayIdentityError  # noqa: TID252
 from ..aiomeshtastic.protobuf import mesh_pb2  # noqa: TID252
 from ..api import MeshtasticApiClient  # noqa: TID252
 from ..const import (  # noqa: TID252
@@ -176,12 +178,12 @@ class MeshtasticWebApiContext:
             return None
         return entry.runtime_data.client
 
-    def get_connection(self, request: HomeAssistantRequest) -> ClientApiConnection | None:
+    def get_interface(self, request: HomeAssistantRequest) -> MeshInterface | None:
         client = self.get_meshtastic_client(request)
         if client is None:
             return None
 
-        return client._interface._connection  # noqa: SLF001
+        return client._interface  # noqa: SLF001
 
     @staticmethod
     def _session_key(request: HomeAssistantRequest, meshtastic_config_id: str) -> tuple[str, str]:
@@ -391,8 +393,8 @@ class MeshtasticWebApiV1View(HomeAssistantView):
         self._context = context
         self._tokens = tokens
 
-    def get_connection(self, request: HomeAssistantRequest) -> ClientApiConnection | None:
-        return self._context.get_connection(request)
+    def get_interface(self, request: HomeAssistantRequest) -> MeshInterface | None:
+        return self._context.get_interface(request)
 
     @staticmethod
     def _add_protobuf_headers(response: web.Response) -> None:
@@ -436,8 +438,8 @@ class MeshtasticWebApiV1ToRadioView(MeshtasticWebApiV1View):
 
     async def put(self, request: HomeAssistantRequest, config_entry_id: str, token: str) -> web.Response:
         await self._check_access(config_entry_id, token)
-        connection = self.get_connection(request)
-        if connection is None:
+        interface = self.get_interface(request)
+        if interface is None:
             await asyncio.sleep(1)
             raise web.HTTPNotFound(reason="No connection")
 
@@ -458,7 +460,17 @@ class MeshtasticWebApiV1ToRadioView(MeshtasticWebApiV1View):
             self._context.add_session(request, config_id)
             response.set_cookie(SESSION_COOKIE, config_id, path=f"{URL_BASE}/web/{config_entry_id}/{token}")
 
-        await connection.forward(body, to_radio)
+        try:
+            # through the interface, so the write is held while a
+            # reconnecting radio's identity is judged
+            await interface.forward_client_write(body, to_radio)
+        except MeshGatewayIdentityError:
+            # an error, not a 200 for a write the refused radio never got
+            raise web.HTTPBadGateway(
+                text="Gateway identity was refused",
+                content_type="text/plain",
+                headers={"Cache-Control": "no-cache"},
+            ) from None
         self._add_protobuf_headers(response)
         return response
 
