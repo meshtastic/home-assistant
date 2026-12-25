@@ -262,6 +262,20 @@ async def test_an_unknown_from_is_ignored_with_a_single_gateway(
     assert f"Ignoring '{from_id}' as the sender" in caplog.text
 
 
+async def test_the_device_id_of_a_removed_gateway_is_refused_with_a_single_gateway(
+    hass: HomeAssistant, fake_client: FakeClient, entry: MockConfigEntry
+) -> None:
+    fake_client.send_text = AsyncMock(return_value=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    with pytest.raises(ServiceValidationError) as error:
+        await send_text(hass, **{"from": "0a1b2c3d4e5f60718293a4b5c6d7e8f9"})
+
+    assert error.value.translation_key == "device_not_found"
+    fake_client.send_text.assert_not_awaited()
+
+
 @pytest.mark.parametrize("from_id", ["", " "])
 async def test_an_empty_from_is_like_none(hass: HomeAssistant, gateways: tuple[Gateway, Gateway], from_id: str) -> None:
     gateway_a, gateway_b = gateways
