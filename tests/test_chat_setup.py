@@ -59,6 +59,9 @@ class FakeApiClient(FakeClient):
             self.expected_gateway_identity = (node_num, public_key)
             self.gateway_identity_version += 1
 
+    def release_startup_events(self) -> None:
+        return
+
     def set_connection_state(self, state: ConnectionState) -> None:
         self.connection_state = state
         for listener in list(self.state_listeners):

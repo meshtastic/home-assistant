@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
@@ -45,6 +46,8 @@ def bare_client(hass: HomeAssistant) -> MeshtasticApiClient:
     client._config_entry_id = "entry"
     client._interface = MagicMock()
     client._store_forward_seen = {}
+    client._events_released = asyncio.Event()
+    client._events_released.set()
     client.get_own_node = lambda: {"num": GATEWAY_NUM}  # type: ignore[method-assign]
     return client
 
