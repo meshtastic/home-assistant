@@ -597,6 +597,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._narrow = narrow;
     if (this._menuButton) this._menuButton.narrow = narrow;
     this._applyLayout();
+    if (this._initialized) this._markReadAtEnd();
   }
 
   set panel(panel) {
@@ -838,9 +839,10 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _isUnread(gateway, conversation) {
     const summary = gateway.conversations[conversation];
-    if (!summary || summary.direction !== "in") return false;
+    if (!summary) return false;
     const lastRead = (this._persisted.lastRead[gateway.entry_id] || {})[conversation] || 0;
-    return summary.ts > lastRead;
+    const loaded = this._messages.get(`${gateway.entry_id}|${conversation}`) || [];
+    return [summary, ...loaded].some((m) => m.direction === "in" && m.ts > lastRead);
   }
 
   _markReadAtEnd() {
@@ -850,17 +852,18 @@ class MeshtasticChatPanel extends HTMLElement {
     this._renderList();
   }
 
+  // marks the open conversation as read up to the newest message shown
   _markRead() {
     const gateway = this._gateway();
-    if (!gateway || !this._conversation) return;
-    const summary = gateway.conversations[this._conversation];
+    const shown = this._messages.get(`${this._entryId}|${this._conversation}`) || [];
+    if (!gateway || !shown.length) return;
     const lastRead = (this._persisted.lastRead[gateway.entry_id] = this._persisted.lastRead[gateway.entry_id] || {});
-    lastRead[this._conversation] = summary ? summary.ts : Date.now() / 1000;
+    lastRead[this._conversation] = Math.max(...shown.map((m) => m.ts));
     saveState(this._persisted);
   }
 
   _isThreadVisible() {
-    if (this._mapView) return false;
+    if (this._mapView || !this.isConnected) return false;
     return !this._narrow || (this._showThread && !this._details);
   }
 
