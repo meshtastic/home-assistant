@@ -799,6 +799,7 @@ class MeshtasticChatPanel extends HTMLElement {
   async _reloadOpenConversation() {
     if (!this._entryId || !this._conversation) return;
     await this._loadHistory(this._entryId, this._conversation);
+    this._renderList();
     this._renderMessages();
   }
 
@@ -1193,8 +1194,12 @@ class MeshtasticChatPanel extends HTMLElement {
     const gateway = this._gateway();
     if (!gateway) return;
     this._hideTooltip();
+    const { thread, threadAtEnd } = this._mapView || {
+      thread: `${this._entryId}|${this._conversation}`,
+      threadAtEnd: this._isThreadVisible() && this._isAtEnd(),
+    };
     if (this._narrow) this._closeDetails({ render: false });
-    const view = { entryId: gateway.entry_id, data: null, error: null, focus, element: null, markers: new Map() };
+    const view = { entryId: gateway.entry_id, data: null, error: null, focus, element: null, markers: new Map(), thread, threadAtEnd };
     this._mapView = view;
     this._applyLayout();
     this._renderFullMap();
@@ -1208,12 +1213,13 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _closeFullMap({ render = true } = {}) {
     if (!this._mapView) return;
+    const { thread, threadAtEnd } = this._mapView;
     this._mapView = null;
     this._fullMapEl.hidden = true;
     this._fullMapEl.innerHTML = "";
     if (render) {
       this._applyLayout();
-      this._renderThread();
+      this._renderThread({ keepScroll: !threadAtEnd && thread === `${this._entryId}|${this._conversation}` });
     }
   }
 
