@@ -129,4 +129,4 @@ class SerialConnection(StreamingClientTransport, asyncio.Protocol):
         if self._writer is None:
             return False
         self._writer.write(data)
-        return True
+        return not self._writer.is_closing()
