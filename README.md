@@ -359,7 +359,7 @@ To do this, create a new Home Assistant automation that triggers on "Manual Even
 trigger:
   event:
     event_type: meshtastic_api_text_message
-    event_data:
+    data:
       data:
         from: 1127918844
         to:
