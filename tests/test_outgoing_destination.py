@@ -86,3 +86,24 @@ async def test_a_direct_message_on_a_channel_stays_a_direct_message(
     assert chat.history(f"node:{ANNA}")[-1]["status"] == "delivered"
     assert events[-1].data["to"] == {"node": ANNA, "channel": None}
     assert logged == [SimpleNamespace(text="hello", destination=ANNA, channel=1)]
+
+
+async def test_a_message_to_the_broadcast_address_goes_to_the_primary_channel(
+    hass: HomeAssistant,
+    chat_setup: ChatSetup,  # noqa: F811
+) -> None:
+    _, chat, client = chat_setup
+    client.ack = (GATEWAY_NUM, "NONE")
+    logged: list[int | None] = []
+    log_sent_message = chat._log_sent_message
+    chat._log_sent_message = lambda message, destination, channel: (
+        logged.append(channel),
+        log_sent_message(message, destination, channel),
+    )
+    events = async_capture_events(hass, "meshtastic_chat_message_sent")
+
+    await chat.async_send(f"node:{MeshInterface.BROADCAST_NUM}", "hello")
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert [event.data["to"] for event in events] == [{"node": None, "channel": 0}]
+    assert logged == [0]

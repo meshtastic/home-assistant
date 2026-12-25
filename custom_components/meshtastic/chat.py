@@ -939,6 +939,8 @@ class MeshtasticChat:
             channel_index = target
         else:
             destination = target
+            if destination == MeshInterface.BROADCAST_NUM:
+                channel_index = channel_index or 0
 
         gateway_id = self.gateway_id or 0
         long_name, short_name, user_id = self._node_names(gateway_id)
