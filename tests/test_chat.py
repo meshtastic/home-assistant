@@ -896,6 +896,28 @@ async def test_set_channel(chat_setup: ChatSetup) -> None:
         await chat.async_set_channel(8)
 
 
+async def test_a_replaced_channel_gets_another_fingerprint(hass: HomeAssistant) -> None:
+    """The panel keeps unsent text per slot and must not offer it to the channel that takes the slot next."""
+    chat = await async_setup_chat(hass, _make_entry(hass, FakeClient()))
+
+    async def fingerprint() -> str:
+        return next(c["fingerprint"] for c in (await chat.async_targets())["channels"] if c["index"] == 3)
+
+    await chat.async_set_channel(3, name="Hikers", key=base64.b64encode(b"k" * 16).decode())
+    first = await fingerprint()
+
+    await chat.async_set_channel(3, uplink_enabled=True, position_precision=13)
+    assert await fingerprint() == first
+
+    await chat.async_set_channel(3, role="DISABLED")
+    await chat.async_set_channel(3, name="Hikers", key=base64.b64encode(b"q" * 16).decode())
+    second = await fingerprint()
+    assert second != first
+
+    await chat.async_set_channel(3, name="Climbers")
+    assert await fingerprint() not in (first, second)
+
+
 @pytest.mark.parametrize(
     ("level", "admin_allowed", "user_allowed"),
     [("off", False, False), ("admin", True, False), ("all", True, True)],
