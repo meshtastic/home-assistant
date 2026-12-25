@@ -141,6 +141,33 @@ async def test_hops_of_a_packet_during_a_reconnect_are_kept(radio: FakeRadio, in
     assert interface.nodes()[PEER_NUM]["hopsAway"] == 3
 
 
+async def test_a_full_node_record_clears_the_mqtt_mark(radio: FakeRadio, interface: MeshInterface) -> None:
+    updates = collect_node_updates(interface)
+    radio.receive(text(via_mqtt=True))
+    await settle()
+    assert interface.nodes()[PEER_NUM]["viaMqtt"] is True
+
+    radio.receive(node_packet(PEER_NUM, "Peer"))
+    radio.receive(text(encrypted=b"x"))
+    await settle()
+
+    assert interface.nodes()[PEER_NUM]["viaMqtt"] is False
+    assert updates[-1][1]["viaMqtt"] is False
+
+
+async def test_a_reconnect_clears_the_mqtt_mark(radio: FakeRadio, interface: MeshInterface) -> None:
+    radio.receive(text(via_mqtt=True))
+    await settle()
+    updates = collect_node_updates(interface)
+    radio.config_stream_packets = [[MY_INFO, node_packet(GATEWAY_NUM, "Gateway"), node_packet(PEER_NUM, "Peer")]]
+
+    await interface._reconnect_while_running(force=True)
+    await settle()
+
+    assert interface.nodes()[PEER_NUM]["viaMqtt"] is False
+    assert updates[-1][1]["viaMqtt"] is False
+
+
 async def test_the_mqtt_mark_reaches_home_assistant_and_is_cleared_there(
     hass: HomeAssistant, radio: FakeRadio, coordinator: MeshtasticDataUpdateCoordinator
 ) -> None:

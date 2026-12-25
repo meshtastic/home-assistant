@@ -1581,6 +1581,8 @@ class MeshInterface:
         try:
             node_info_dict = json_format.MessageToDict(packet.node_info)
             db_node = self._get_or_create_node(packet.node_info.num)
+            if "viaMqtt" in db_node:
+                node_info_dict.setdefault("viaMqtt", False)
             db_node.update(node_info_dict)
         except Exception:
             self._logger.warning("Failed to process node info", exc_info=True)
