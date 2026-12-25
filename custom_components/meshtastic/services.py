@@ -197,13 +197,13 @@ def _is_sender(hass: HomeAssistant, gateway_node: Mapping[str, Any], from_id: st
     """
     Return whether ``from_id`` names this gateway.
 
-    A text that is no id at all is ignored with a single gateway, as there is no other one it could mean.
+    A text that is no known id is ignored with a single gateway, as there is no other one it could mean.
     """
     if from_id.startswith("!"):
         return (gateway_node.get("user") or {}).get("id") == from_id
     if from_id.isnumeric():
         return int(from_id) == gateway_node["num"]
-    if from_id.isalnum():
+    if from_id.isalnum() and dr.async_get(hass).async_get(from_id) is not None:
         return _convert_device_id_to_node_id(hass, from_id) == gateway_node["num"]
 
     entity = er.async_get(hass).async_get(from_id)
@@ -217,7 +217,12 @@ def _is_sender(hass: HomeAssistant, gateway_node: Mapping[str, Any], from_id: st
 
 
 def _selected_entry_ids(hass: HomeAssistant, call: ServiceCall) -> set[str | None] | None:
-    """Return the config entries the channel entity, or else the target device, belongs to; None selects nothing."""
+    """
+    Return the config entries the channel entity, or else the target device, belongs to; None selects nothing.
+
+    A device keeps its entry while another radio, not confirmed to be its gateway, is loaded there. Such an entry
+    is not selected.
+    """
     channel = str(call.data.get(ATTR_SERVICE_DATA_CHANNEL, ""))
     if channel and not channel.isnumeric():
         entity = er.async_get(hass).async_get(channel)
@@ -233,7 +238,11 @@ def _selected_entry_ids(hass: HomeAssistant, call: ServiceCall) -> set[str | Non
     if not isinstance(device, dr.DeviceEntry):
         return None
     devices = registry.async_get_devices_for_composite_device_id(to) if device.is_composite_device else [device]
-    entry_ids: set[str | None] = {entry.entry_id for entry in hass.config_entries.async_entries(DOMAIN)}
+    entry_ids: set[str | None] = {
+        entry.entry_id
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        if (data := getattr(entry, "runtime_data", None)) is None or data.proven_gateway_num is not None
+    }
     return entry_ids & {d.config_entry_id for d in devices if d.via_device_id is not None} or None
 
 

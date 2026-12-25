@@ -125,6 +125,32 @@ async def test_a_device_selects_its_own_gateway(hass: HomeAssistant, gateways: t
     assert gateway_b.client.send_text.await_args.kwargs["destination_id"] == PEER_B_NUM
 
 
+async def test_a_device_does_not_select_an_unconfirmed_gateway(
+    hass: HomeAssistant, gateways: tuple[Gateway, Gateway]
+) -> None:
+    gateway_a, gateway_b = gateways
+    gateway_b.entry.runtime_data.proven_gateway_num = None
+
+    await send_text(hass, to=gateway_b.device_id(hass, PEER_B_NUM))
+
+    gateway_a.client.send_text.assert_awaited_once()
+    gateway_b.client.send_text.assert_not_awaited()
+
+
+async def test_a_device_of_an_unloaded_gateway_is_refused(
+    hass: HomeAssistant, gateways: tuple[Gateway, Gateway]
+) -> None:
+    gateway_a, gateway_b = gateways
+    peer_id = gateway_b.device_id(hass, PEER_B_NUM)
+    assert await hass.config_entries.async_unload(gateway_b.entry.entry_id)
+
+    with pytest.raises(ServiceValidationError) as error:
+        await send_text(hass, to=peer_id)
+
+    assert error.value.translation_key == "no_gateway_for_request"
+    gateway_a.client.send_text.assert_not_awaited()
+
+
 @pytest.mark.parametrize(
     ("action", "method", "data"),
     [
@@ -203,7 +229,7 @@ async def test_a_channel_entity_of_another_gateway_than_from_is_refused(
     gateway_b.client.send_text.assert_not_awaited()
 
 
-@pytest.mark.parametrize("from_id", ["sensor.gateway_b", "Gateway B"])
+@pytest.mark.parametrize("from_id", ["sensor.gateway_b", "Gateway B", "Bravo"])
 async def test_an_unknown_from_is_refused(hass: HomeAssistant, gateways: tuple[Gateway, Gateway], from_id: str) -> None:
     gateway_a, gateway_b = gateways
 
@@ -215,21 +241,20 @@ async def test_an_unknown_from_is_refused(hass: HomeAssistant, gateways: tuple[G
     gateway_b.client.send_text.assert_not_awaited()
 
 
-@pytest.mark.parametrize("is_entity", [True, False])
+@pytest.mark.parametrize("from_id", [None, "Gateway B", "Bravo"])
 async def test_an_unknown_from_is_ignored_with_a_single_gateway(
     hass: HomeAssistant,
     fake_client: FakeClient,
     entry: MockConfigEntry,
     caplog: pytest.LogCaptureFixture,
-    *,
-    is_entity: bool,
+    from_id: str | None,
 ) -> None:
     fake_client.send_text = AsyncMock(return_value=True)
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
 
     peer = dr.async_get(hass).async_get_device_by_identifier((DOMAIN, str(PEER_NUM)), entry.entry_id)
-    from_id = er.async_entries_for_device(er.async_get(hass), peer.id)[0].entity_id if is_entity else "Gateway B"
+    from_id = from_id or er.async_entries_for_device(er.async_get(hass), peer.id)[0].entity_id
 
     await send_text(hass, **{"from": from_id})
 
