@@ -2361,7 +2361,7 @@ class MeshInterface:
         before = self._channel_identity(index)
 
         def check() -> None:
-            if known and self._channel_identity(index) != before:
+            if (known or before is not None) and self._channel_identity(index) != before:
                 msg = f"Channel #{index} changed before the message was sent"
                 raise ValueError(msg)
 
