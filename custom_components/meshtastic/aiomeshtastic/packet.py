@@ -189,3 +189,8 @@ class DatabaseNodeInfoPacket(FullNodeInfoPacket):
             json_format.ParseDict(database["user"], from_radio.node_info.user)
 
         super().__init__(from_radio)
+        self._marks = {name: database[name] for name in node_info_defaults() if name in database}
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return the stored node as a dict; a node that was only announced has no marks yet."""
+        return {**self._marks, **Packet.as_dict(self)}

@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from custom_components.meshtastic.aiomeshtastic import MeshInterface
+from custom_components.meshtastic.aiomeshtastic.packet import DatabaseNodeInfoPacket
 from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2
 
 from .conftest import GATEWAY_NUM, PEER_NUM
@@ -137,9 +138,17 @@ async def test_home_assistant_clears_the_marks_after_a_reconnect(
     assert {mark for mark in MARKS.values() if coordinator.data[PEER_NUM].get(mark)} == {"isMuted"}
 
 
+@pytest.mark.parametrize("rebooted", [False, True], ids=["known", "after a reboot"])
 async def test_an_announcement_over_the_air_keeps_the_marks(
-    hass: HomeAssistant, radio: FakeRadio, coordinator: MeshtasticDataUpdateCoordinator
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    radio: FakeRadio,
+    coordinator: MeshtasticDataUpdateCoordinator,
+    *,
+    rebooted: bool,
 ) -> None:
+    if rebooted:
+        entry.runtime_data.client._interface._node_database.pop(PEER_NUM)
     announcement = mesh_pb2.FromRadio()
     setattr(announcement.packet, "from", PEER_NUM)
     announcement.packet.decoded.portnum = portnums_pb2.PortNum.NODEINFO_APP
@@ -151,3 +160,16 @@ async def test_an_announcement_over_the_air_keeps_the_marks(
     node = coordinator.data[PEER_NUM]
     assert node["user"]["longName"] == "Renamed"
     assert all(node[mark] for mark in MARKS.values())
+    assert node["channel"] == 2
+
+
+@pytest.mark.parametrize("extra", [{}, {"snr": "malformed"}], ids=["whole", "partly unreadable"])
+def test_a_stored_node_reports_only_the_marks_it_has(extra: dict) -> None:
+    user = {"id": "!22222222", "longName": "Peer"}
+    announced = DatabaseNodeInfoPacket({"num": PEER_NUM, "user": user, **extra})
+    assert announced.as_dict() == {"num": PEER_NUM, "user": user}
+
+    recorded = DatabaseNodeInfoPacket(
+        {"num": PEER_NUM, "user": user, "isFavorite": True, "isMuted": False, "channel": 0, **extra}
+    )
+    assert recorded.as_dict() == {"num": PEER_NUM, "user": user, "isFavorite": True, "isMuted": False, "channel": 0}

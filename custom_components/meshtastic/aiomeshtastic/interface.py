@@ -47,7 +47,7 @@ from .connection import (
 )
 from .const import LOGGER, UNDEFINED
 from .errors import MeshGatewayIdentityError, MeshInterfaceRequestError, MeshRoutingError, MeshtasticError
-from .packet import DatabaseNodeInfoPacket, FullNodeInfoPacket, Packet, node_info_defaults
+from .packet import DatabaseNodeInfoPacket, FullNodeInfoPacket, Packet
 from .protobuf import (
     admin_pb2,
     channel_pb2,
@@ -1579,10 +1579,9 @@ class MeshInterface:
         if not packet.HasField("node_info"):
             return None
         try:
-            node_info_dict = json_format.MessageToDict(packet.node_info)
+            node_info_dict = FullNodeInfoPacket(packet).as_dict()
             db_node = self._get_or_create_node(packet.node_info.num)
-            cleared = {name: value for name, value in node_info_defaults().items() if name in db_node}
-            db_node.update({**cleared, **node_info_dict})
+            db_node.update(node_info_dict)
         except Exception:
             self._logger.warning("Failed to process node info", exc_info=True)
             return None
