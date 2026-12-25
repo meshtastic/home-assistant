@@ -1487,8 +1487,8 @@ class MeshtasticChatPanel extends HTMLElement {
       this._showError(errorText(err));
       return;
     }
-    details.busy = null;
     await this._loadGateways();
+    details.busy = null;
     if (this._details !== details) return;
     if (result.role === "DISABLED") {
       this._closeDetails({ render: false });
