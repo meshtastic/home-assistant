@@ -765,13 +765,14 @@ data:
 Every message sent through the chat (from the panel or the action) fires a `meshtastic_chat_message_sent` event once
 its delivery is settled, with the target, the text, the applied name prefix, the `sent_by` label and the status.
 Together with the `meshtastic_api_text_message` event for received messages this is all that is needed to mirror a
-channel to another chat:
+channel to another chat. Channel numbers are per gateway, so filter on the node number of the gateway as well:
 
 ```yaml
 triggers:
   - trigger: event
     event_type: meshtastic_chat_message_sent
     event_data:
+      gateway: 3771721320
       to:
         channel: 1
 actions:
