@@ -779,20 +779,25 @@ class MeshtasticChatPanel extends HTMLElement {
     if (isOpen) this._renderMessages({ stickToBottom: true });
   }
 
+  // older messages are only added to the list they were requested for; returns whether the messages were loaded
   async _loadHistory(entryId, conversation, before) {
     const key = `${entryId}|${conversation}`;
+    const shown = this._messages.get(key);
     const request = { type: "meshtastic/chat/history", entry_id: entryId, conversation, limit: HISTORY_LIMIT };
     if (before) request.before = before;
     try {
       const messages = await this._hass.callWS(request);
-      if (before && !this._messages.has(key)) return;
-      const existing = before ? this._messages.get(key) || [] : [];
-      this._messages.set(key, [...messages, ...existing]);
+      if (before && this._messages.get(key) !== shown) return false;
+      this._messages.set(key, before ? [...messages, ...shown] : messages);
       if (!before) this._failedLoads.delete(key);
+      return true;
     } catch (err) {
-      if (!before) this._failedLoads.add(key);
-      if (!before || this._messages.has(key)) this._messages.set(key, this._messages.get(key) || []);
+      if (!before) {
+        this._failedLoads.add(key);
+        if (!this._messages.has(key)) this._messages.set(key, []);
+      }
       this._showError(errorText(err));
+      return false;
     }
   }
 
@@ -855,14 +860,14 @@ class MeshtasticChatPanel extends HTMLElement {
   _markRead() {
     const gateway = this._gateway();
     if (!gateway || !this._conversation) return;
-    const summary = gateway.conversations[this._conversation];
+    const shown = this._messages.get(`${this._entryId}|${this._conversation}`) || [];
     const lastRead = (this._persisted.lastRead[gateway.entry_id] = this._persisted.lastRead[gateway.entry_id] || {});
-    lastRead[this._conversation] = summary ? summary.ts : Date.now() / 1000;
+    lastRead[this._conversation] = shown.length ? shown.at(-1).ts : Date.now() / 1000;
     saveState(this._persisted);
   }
 
   _isThreadVisible() {
-    if (this._mapView) return false;
+    if (this._mapView || !this.isConnected) return false;
     return !this._narrow || (this._showThread && !this._details);
   }
 
@@ -1120,7 +1125,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!messages.length) return;
     const scroller = this._messagesEl;
     const previousHeight = scroller.scrollHeight;
-    await this._loadHistory(this._entryId, this._conversation, messages[0].ts);
+    if (!(await this._loadHistory(this._entryId, this._conversation, messages[0].ts))) return;
     this._renderMessages();
     scroller.scrollTop = scroller.scrollHeight - previousHeight;
   }
