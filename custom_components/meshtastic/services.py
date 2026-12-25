@@ -3,6 +3,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+import re
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, cast
@@ -116,6 +117,7 @@ SERVICE_REQUEST_POSITION_SCHEMA = SERVICE_BASE_REQUEST_SCHEMA.extend({})
 SERVICE_REQUEST_TRACEROUTE_SCHEMA = SERVICE_BASE_REQUEST_SCHEMA.extend({})
 
 _SERVICE_CANT_HANDLE_RESPONSE = object()
+_DEVICE_ID = re.compile(r"[0-9a-f]{32}")
 _ServiceHandler = Callable[[ServiceCall], Awaitable[ServiceResponse | object]]
 _ServiceImplementation = Callable[[ServiceCall, int, int | None], Awaitable[Mapping[str, Any] | None]]
 _service_handlers: dict[str, dict[str, _ServiceHandler]] = defaultdict(dict)
@@ -197,13 +199,14 @@ def _is_sender(hass: HomeAssistant, gateway_node: Mapping[str, Any], from_id: st
     """
     Return whether ``from_id`` names this gateway.
 
-    A text that is no known id is ignored with a single gateway, as there is no other one it could mean.
+    A text that is no id is ignored with a single gateway, as there is no other one it could mean. The id of a
+    device that no longer exists may be that of a removed gateway, so it is refused.
     """
     if from_id.startswith("!"):
         return (gateway_node.get("user") or {}).get("id") == from_id
     if from_id.isnumeric():
         return int(from_id) == gateway_node["num"]
-    if from_id.isalnum() and dr.async_get(hass).async_get(from_id) is not None:
+    if _DEVICE_ID.fullmatch(from_id) or dr.async_get(hass).async_get(from_id) is not None:
         return _convert_device_id_to_node_id(hass, from_id) == gateway_node["num"]
 
     entity = er.async_get(hass).async_get(from_id)
