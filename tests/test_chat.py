@@ -1166,9 +1166,7 @@ async def test_message_without_acknowledgement_uses_the_hop_limit_of_the_radio(c
             sent.append(to_radio.packet)
             return True
 
-    connection = Connection.__new__(Connection)
-    connection._current_packet_id = None
-    interface = MeshInterface(connection=connection)
+    interface = MeshInterface(connection=Connection())
     interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY)
     interface._connected_node_local_config.lora.hop_limit = configured
 

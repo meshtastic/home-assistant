@@ -2345,20 +2345,34 @@ class MeshInterface:
 
     def _channel_identity(self, index: int) -> tuple[str, bytes] | None:
         for channel in self._connected_node_channels or []:
-            if channel.index == index:
+            if channel.index == index and channel.role != channel_pb2.Channel.Role.DISABLED:
                 return self.channel_id(channel), channel.settings.psk
         return None
 
-    async def _wait_for_current_channels(self, index: int) -> None:
-        """Hold while a reconnect confirms the gateway, and refuse a slot that got another channel."""
-        reconnecting = self._reconnect_active.is_set()
-        before = self._channel_identity(index)
-        await self._hold_outgoing_write()
-        if reconnecting and self._channel_identity(index) != before:
-            msg = f"Channel #{index} changed during the reconnect"
-            raise ValueError(msg)
+    @contextlib.asynccontextmanager
+    async def _text_turn(self, index: int) -> AsyncIterator[Callable[[], None]]:
+        """
+        Wait for the turn of a text and hold while a reconnect confirms the gateway.
 
-    async def send_text_message(  # noqa: PLR0912, PLR0913
+        Refuses the text when its slot got another channel meanwhile. The turn ends as for the connection's
+        ``text_turn``.
+        """
+        known = self._connected_node_ready.is_set()
+        before = self._channel_identity(index)
+
+        def check() -> None:
+            if self._channel_identity(index) != before:
+                msg = f"Channel #{index} changed before the message was sent"
+                raise ValueError(msg)
+
+        async with self._connection.text_turn(check) as end_turn:
+            await self._hold_outgoing_write()
+            if before is None and not known:
+                before = self._channel_identity(index)
+            check()
+            yield end_turn
+
+    async def send_text_message(  # noqa: PLR0913
         self,
         text: str,
         destination: MeshNode | MeshChannel | int | str | None = None,
@@ -2396,47 +2410,45 @@ class MeshInterface:
         else:
             to_node = self.BROADCAST_NUM
 
-        await self._wait_for_current_channels(channel_index or 0)
-        if channel_index is not None:
-            assert self._connected_node_channels is not None  # noqa: S101  # len() below would raise on None
-            if len(self._connected_node_channels) <= channel_index:
-                msg = "Unavailable channel index"
-                raise ValueError(msg)
-
-            channel = self._connected_node_channels[channel_index]
-            if channel.role == channel_pb2.Channel.Role.DISABLED:
-                msg = f"Channel #{channel_index} is disabled"
-                raise ValueError(msg)
-
         # 0 is the protobuf default for "not a reply", so it can't be the message a reaction refers to
         if is_reaction and not reply_id:
             msg = "reply_id is required when sending a reaction"
             raise ValueError(msg)
 
-        out_callback: Callable[[Packet], Awaitable[None]] | None
-        if on_message_sent is not None:
+        async with self._text_turn(channel_index or 0) as end_turn:
 
             async def out_callback(packet: Packet) -> None:
-                await on_message_sent(packet)
-        else:
-            out_callback = None
+                end_turn()
+                if on_message_sent is not None:
+                    await on_message_sent(packet)
 
-        assert self._connected_node_info is not None  # noqa: S101  # dereferenced in the call below
-        return await self._connection.send_mesh_packet(
-            channel_index=channel_index,
-            to_node=to_node,
-            from_node=self._connected_node_info.my_node_num,
-            message=text.encode("utf-8"),
-            port_num=portnums_pb2.PortNum.TEXT_MESSAGE_APP,
-            priority=priority or (MeshPacket.Priority.RELIABLE if want_ack else MeshPacket.Priority.DEFAULT),
-            want_response=False,
-            ack=want_ack,
-            hop_limit=min(self._connected_node_local_config.lora.hop_limit, self.MAX_HOP_LIMIT),
-            packet_id=packet_id,
-            reply_id=reply_id,
-            emoji=is_reaction,
-            out_callback=out_callback,
-        )
+            if channel_index is not None:
+                assert self._connected_node_channels is not None  # noqa: S101  # len() below would raise on None
+                if len(self._connected_node_channels) <= channel_index:
+                    msg = "Unavailable channel index"
+                    raise ValueError(msg)
+
+                channel = self._connected_node_channels[channel_index]
+                if channel.role == channel_pb2.Channel.Role.DISABLED:
+                    msg = f"Channel #{channel_index} is disabled"
+                    raise ValueError(msg)
+
+            assert self._connected_node_info is not None  # noqa: S101  # dereferenced in the call below
+            return await self._connection.send_mesh_packet(
+                channel_index=channel_index,
+                to_node=to_node,
+                from_node=self._connected_node_info.my_node_num,
+                message=text.encode("utf-8"),
+                port_num=portnums_pb2.PortNum.TEXT_MESSAGE_APP,
+                priority=priority or (MeshPacket.Priority.RELIABLE if want_ack else MeshPacket.Priority.DEFAULT),
+                want_response=False,
+                ack=want_ack,
+                hop_limit=min(self._connected_node_local_config.lora.hop_limit, self.MAX_HOP_LIMIT),
+                packet_id=packet_id,
+                reply_id=reply_id,
+                emoji=is_reaction,
+                out_callback=out_callback,
+            )
 
     def generate_packet_id(self) -> int:
         return self._connection.generate_packet_id()
