@@ -556,6 +556,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._entryId = null;
     this._conversation = null;
     this._messages = new Map(); // `${entryId}|${conversation}` -> message[]
+    this._failedLoads = new Set(); // `${entryId}|${conversation}`, loaded again when opened
     this._filter = "";
     this._menu = null; // the open choices, as "section:kind"
     this._showThread = false;
@@ -610,8 +611,7 @@ class MeshtasticChatPanel extends HTMLElement {
   connectedCallback() {
     if (this._hass && this._initialized && !this._unsubscribe) {
       this._subscribe();
-      this._loadGateways();
-      this._reloadConversations();
+      this._reload();
     }
     this._addReadyListener();
     this._startRefresh();
@@ -630,10 +630,7 @@ class MeshtasticChatPanel extends HTMLElement {
   // reload after the websocket reconnected; registered only while the element is in the document
   _addReadyListener() {
     if (this._onReady || !this._hass || !this._initialized) return;
-    this._onReady = () => {
-      this._loadGateways();
-      this._reloadConversations();
-    };
+    this._onReady = () => this._reload();
     this._hass.connection.addEventListener("ready", this._onReady);
   }
 
@@ -791,19 +788,26 @@ class MeshtasticChatPanel extends HTMLElement {
       if (before && !this._messages.has(key)) return;
       const existing = before ? this._messages.get(key) || [] : [];
       this._messages.set(key, [...messages, ...existing]);
+      if (!before) this._failedLoads.delete(key);
     } catch (err) {
+      if (!before) this._failedLoads.add(key);
       if (!before || this._messages.has(key)) this._messages.set(key, this._messages.get(key) || []);
       this._showError(errorText(err));
     }
   }
 
-  // reload the open conversation; the others are loaded again when they are opened
-  async _reloadConversations() {
+  // reload the gateways and the open conversation; the others are loaded again when they are opened
+  async _reload() {
+    const gateways = this._loadGateways();
     const open = `${this._entryId}|${this._conversation}`;
     for (const key of [...this._messages.keys()]) if (key !== open) this._messages.delete(key);
     if (!this._entryId || !this._conversation) return;
     await this._loadHistory(this._entryId, this._conversation);
     this._renderMessages({ stickToBottom: true });
+    await gateways;
+    if (open !== `${this._entryId}|${this._conversation}` || this._failedLoads.has(open) || !this._isThreadVisible()) return;
+    this._markRead();
+    this._renderList();
   }
 
   // ---------- helpers ----------
@@ -961,11 +965,11 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!this._entryId || !conversation) return;
 
     const key = `${this._entryId}|${conversation}`;
-    if (!this._messages.has(key)) {
+    if (!this._messages.has(key) || this._failedLoads.has(key)) {
       await this._loadHistory(this._entryId, conversation);
     }
     if (this._conversation === conversation) {
-      if (this._isThreadVisible()) this._markRead();
+      if (this._isThreadVisible() && !this._failedLoads.has(key)) this._markRead();
       this._renderList();
       this._renderMessages({ stickToBottom: true });
       if (showThread && !this._narrow) this._textarea.focus();
