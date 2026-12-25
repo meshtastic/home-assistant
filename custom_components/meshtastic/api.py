@@ -423,8 +423,12 @@ class MeshtasticApiClient:
         on_message_sent: Callable[[Packet], Awaitable[None]],
         **kwargs: Any,
     ) -> Packet | None:
-        """Send a text, with time on top of ``timeout`` for the turns of the texts waiting before it."""
-        timeout += self._texts_waiting * TEXT_MESSAGE_INTERVAL
+        """
+        Send a text, with time on top of ``timeout`` for the turns of the texts waiting before it.
+
+        Once the text is sent, ``timeout`` starts again for the acknowledgement.
+        """
+        limit = asyncio.timeout(timeout + self._texts_waiting * TEXT_MESSAGE_INTERVAL)
         self._texts_waiting += 1
         waiting = True
 
@@ -436,12 +440,13 @@ class MeshtasticApiClient:
 
         async def _on_message_sent(packet: Packet) -> None:
             stop_waiting()
+            if not limit.expired():
+                limit.reschedule(asyncio.get_running_loop().time() + timeout)
             await on_message_sent(packet)
 
         try:
-            return await asyncio.wait_for(
-                self._interface.send_text_message(text, on_message_sent=_on_message_sent, **kwargs), timeout
-            )
+            async with limit:
+                return await self._interface.send_text_message(text, on_message_sent=_on_message_sent, **kwargs)
         finally:
             stop_waiting()
 

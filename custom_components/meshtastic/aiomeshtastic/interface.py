@@ -2345,7 +2345,7 @@ class MeshInterface:
 
     def _channel_identity(self, index: int) -> tuple[str, bytes] | None:
         for channel in self._connected_node_channels or []:
-            if channel.index == index:
+            if channel.index == index and channel.role != channel_pb2.Channel.Role.DISABLED:
                 return self.channel_id(channel), channel.settings.psk
         return None
 

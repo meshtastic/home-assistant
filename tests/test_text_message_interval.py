@@ -18,7 +18,7 @@ from custom_components.meshtastic import api
 from custom_components.meshtastic.aiomeshtastic import MeshInterface, connection
 from custom_components.meshtastic.aiomeshtastic.errors import MeshtasticError
 from custom_components.meshtastic.aiomeshtastic.packet import Packet
-from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2, telemetry_pb2
+from custom_components.meshtastic.aiomeshtastic.protobuf import channel_pb2, mesh_pb2, portnums_pb2, telemetry_pb2
 from custom_components.meshtastic.api import MeshtasticApiClient
 
 from .conftest import PEER_NUM
@@ -111,10 +111,11 @@ async def test_the_next_text_does_not_wait_for_the_acknowledgement(radio: TimedR
     await _cancel(unacknowledged)
 
 
+@pytest.mark.parametrize("is_queue_full", [False, True])
 async def test_packets_are_received_while_a_text_waits(
-    monkeypatch: pytest.MonkeyPatch, radio: TimedRadio, interface: MeshInterface
+    monkeypatch: pytest.MonkeyPatch, radio: TimedRadio, interface: MeshInterface, *, is_queue_full: bool
 ) -> None:
-    monkeypatch.setattr(connection, "TEXT_MESSAGE_INTERVAL", 60)
+    monkeypatch.setattr(connection, "TEXT_MESSAGE_INTERVAL", 0 if is_queue_full else 60)
     received = []
 
     async def on_telemetry(_node: Any, packet: Any) -> None:
@@ -122,6 +123,9 @@ async def test_packets_are_received_while_a_text_waits(
 
     interface.add_packet_app_listener(portnums_pb2.PortNum.TELEMETRY_APP, on_telemetry)
     await interface.send_text_message("1")
+    if is_queue_full:
+        _set_free_queue_slots(radio, 0)
+        await settle()
     waiting = await _start_waiting_text(interface, "2", want_ack=True)
     sent = 2 * LISTENER_QUEUE_SIZE
     for number in range(sent):
@@ -185,6 +189,62 @@ async def test_a_text_that_waited_for_the_queue_is_not_sent_on_another_channel(
     with pytest.raises((ValueError, MeshtasticError)):
         await asyncio.wait_for(waiting, timeout=5)
     assert radio.texts == []
+
+
+async def test_a_text_is_not_sent_on_a_slot_disabled_meanwhile(radio: TimedRadio, interface: MeshInterface) -> None:
+    _set_free_queue_slots(radio, 0)
+    await settle()
+    waiting = await _start_waiting_text(interface, "1", channel_index=0)
+    interface._connected_node_channels[0].role = channel_pb2.Channel.Role.DISABLED
+    _set_free_queue_slots(radio, 16)
+
+    with pytest.raises(ValueError, match="Channel #0 changed"):
+        await asyncio.wait_for(waiting, timeout=5)
+    assert radio.texts == []
+
+
+async def _hold_write(monkeypatch: pytest.MonkeyPatch, radio: TimedRadio, held: bytes) -> asyncio.Event:
+    """Keep the write of a packet with the given payload going until the returned event is set."""
+    send_packet = radio._send_packet
+    release = asyncio.Event()
+
+    async def _send_packet(packet: bytes) -> bool:
+        if mesh_pb2.ToRadio.FromString(packet).packet.decoded.payload == held:
+            await release.wait()
+        return await send_packet(packet)
+
+    monkeypatch.setattr(radio, "_send_packet", _send_packet)
+    return release
+
+
+async def test_a_text_that_waited_for_another_write_keeps_the_gap(
+    monkeypatch: pytest.MonkeyPatch, radio: TimedRadio, interface: MeshInterface
+) -> None:
+    release = await _hold_write(monkeypatch, radio, b"1")
+    forwarded = asyncio.create_task(_forward_text(interface, b"1"))
+    await settle()
+    waiting = await _start_waiting_text(interface, "2")
+    release.set()
+    await asyncio.wait_for(asyncio.gather(forwarded, waiting), timeout=5)
+
+    assert radio.texts == [b"1", b"2"]
+    assert radio.sent_at[1] - radio.sent_at[0] >= INTERVAL * 0.9
+
+
+async def test_a_text_that_waited_for_another_write_is_not_sent_on_another_channel(
+    monkeypatch: pytest.MonkeyPatch, radio: TimedRadio, interface: MeshInterface
+) -> None:
+    release = await _hold_write(monkeypatch, radio, b"other")
+    other = asyncio.create_task(radio.send_mesh_packet(5, b"other"))
+    await settle()
+    waiting = await _start_waiting_text(interface, "secret", channel_index=0)
+    interface._connected_node_channels[0].settings.CopyFrom(PUBLIC)
+    release.set()
+
+    with pytest.raises(ValueError, match="Channel #0 changed"):
+        await asyncio.wait_for(waiting, timeout=5)
+    await other
+    assert radio.texts == [b"other"]
 
 
 @pytest.mark.parametrize(("settings", "sent"), [(FAMILY, [b"1", b"2"]), (PUBLIC, [b"1"])], ids=["same", "other"])
@@ -253,3 +313,16 @@ async def test_a_text_that_is_sent_does_not_give_the_next_one_more_time(monkeypa
 
     assert await asyncio.wait_for(client.send_text_with_ack("2", PEER_NUM, ack_timeout=0.05), 5) == (None, None)
     await _cancel(unacknowledged)
+
+
+async def test_the_time_for_the_acknowledgement_starts_when_the_text_is_sent() -> None:
+    async def send_text_message(*_args: Any, on_message_sent: Any, **_kwargs: Any) -> Any:
+        await asyncio.sleep(INTERVAL * 0.7)
+        await on_message_sent(Packet(mesh_pb2.ToRadio()))
+        await asyncio.sleep(INTERVAL * 0.7)
+        return SimpleNamespace(app_payload=None, from_id=PEER_NUM)
+
+    client = MeshtasticApiClient.__new__(MeshtasticApiClient)
+    client._interface = SimpleNamespace(send_text_message=send_text_message)
+
+    assert await client.send_text_with_ack("1", PEER_NUM, ack_timeout=INTERVAL) == (PEER_NUM, "NONE")
