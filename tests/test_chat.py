@@ -918,6 +918,16 @@ async def test_a_replaced_channel_gets_another_fingerprint(hass: HomeAssistant) 
     assert await fingerprint() not in (first, second)
 
 
+async def test_the_same_channel_on_two_gateways_gets_different_fingerprints(hass: HomeAssistant) -> None:
+    """Chat users must not learn from it that private channels with the same name share a key."""
+    fingerprints = set()
+    for _ in range(2):
+        chat = await async_setup_chat(hass, _make_entry(hass, FakeClient()))
+        fingerprints.add((await chat.async_targets())["channels"][1]["fingerprint"])
+
+    assert len(fingerprints) == 2
+
+
 @pytest.mark.parametrize(
     ("level", "admin_allowed", "user_allowed"),
     [("off", False, False), ("admin", True, False), ("all", True, True)],

@@ -1094,8 +1094,7 @@ class MeshtasticChatPanel extends HTMLElement {
     textarea.setRangeText(emoji, start, end, "end");
     this._rememberEmoji(emoji);
     textarea.focus();
-    this._autoGrow();
-    this._updateComposer();
+    this._onDraftEdited();
   }
 
   async _clearConversation() {
@@ -1614,11 +1613,18 @@ class MeshtasticChatPanel extends HTMLElement {
       this._setDraft(draft ? draft.text : "");
     }
     const channel = info && info.fingerprint;
-    if (!channel) return;
+    if (!channel || this._gateway().targets_loaded === false) return;
     // the slot can have gone to another channel since the text was put away
     if (this._draftRestored && this._draftChannel && this._draftChannel !== channel) this._setDraft("");
-    this._draftChannel = channel;
     this._draftRestored = false;
+    if (!this._draftChannel || !this._textarea.value) this._draftChannel = channel;
+  }
+
+  _onDraftEdited() {
+    const info = this._conversationInfo(this._gateway(), this._conversation);
+    if (info && info.fingerprint) this._draftChannel = info.fingerprint;
+    this._autoGrow();
+    this._updateComposer();
   }
 
   _setDraft(text) {
@@ -2120,10 +2126,7 @@ class MeshtasticChatPanel extends HTMLElement {
       }
     });
 
-    this._textarea.addEventListener("input", () => {
-      this._autoGrow();
-      this._updateComposer();
-    });
+    this._textarea.addEventListener("input", () => this._onDraftEdited());
   }
 
   _applyLayout() {
