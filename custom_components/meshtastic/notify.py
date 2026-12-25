@@ -20,6 +20,7 @@ from homeassistant.helpers import entity_platform
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
 
+from .aiomeshtastic.interface import ConnectionState
 from .api import (
     ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID,
     ATTR_EVENT_MESHTASTIC_API_DATA,
@@ -518,6 +519,7 @@ async def _add_channel_entities(
 
     _add_or_update_entities(_create_entities(channels, channel_ids))
 
+    client = config_entry.runtime_data.client
     latest = (channels, channel_ids)
     refresh_pending = False
 
@@ -529,8 +531,8 @@ async def _add_channel_entities(
         Without waiting for it: entities that still belong to a disabled gateway get disabled right after its unload.
         """
         nonlocal latest, refresh_pending
-        current = config_entry.runtime_data.client.get_channels()
-        refresh_pending = current is None
+        current = client.get_channels()
+        refresh_pending = current is None or client.connection_state != ConnectionState.CONNECTED
         latest = current or latest
         entities = _create_entities(*latest)
         unique_ids = {e.unique_id for e in entities}
@@ -541,7 +543,7 @@ async def _add_channel_entities(
 
     @callback
     def _refresh_when_connected() -> None:
-        if refresh_pending and config_entry.runtime_data.client.get_channels() is not None:
+        if refresh_pending and client.connection_state == ConnectionState.CONNECTED and client.get_channels():
             _refresh_entities()
 
     config_entry.async_on_unload(config_entry.runtime_data.coordinator.async_add_listener(_refresh_when_connected))
@@ -667,6 +669,10 @@ class MeshtasticChannelNotify(NotifyEntity):
         self._attr_extra_state_attributes = {"gateways": gateways}
         if self.hass is not None:
             self.async_write_ha_state()
+
+    @property
+    def available(self) -> bool:
+        return bool(self.gateways)
 
     @property
     def gateways(self) -> Mapping[int, int]:
