@@ -74,6 +74,7 @@ class ClientApiConnection:
         self._queue_status: mesh_pb2.QueueStatus | None = None
         self._queue_status_update = asyncio.Event()
         self._link = 0
+        self._write_turn = asyncio.Lock()
         self._text_turn = asyncio.Lock()
         self._last_text_write = -math.inf
         self._check_text: Callable[[], None] | None = None
@@ -142,14 +143,21 @@ class ClientApiConnection:
     ) -> None:
         await self.disconnect()
 
-    async def listen(self, on_start: Coroutine | None = None) -> AsyncGenerator[mesh_pb2.FromRadio, None]:
+    async def listen(
+        self, on_start: Coroutine | None = None, queue_size: int = 16
+    ) -> AsyncGenerator[mesh_pb2.FromRadio, None]:
+        """
+        Yield the received packets, after running ``on_start``.
+
+        Once ``queue_size`` packets wait to be taken, nothing more is received; 0 sets no limit.
+        """
         if not self.is_connected:
             if on_start is not None:
                 on_start.close()
             raise ClientApiNotConnectedError
 
         async with self._ensure_processing_packets():
-            with ClientApiConnectionPacketStreamListener() as listener:
+            with ClientApiConnectionPacketStreamListener(queue_size) as listener:
                 self._packet_stream_listeners.append(listener)
                 try:
                     if on_start is not None:
@@ -207,6 +215,7 @@ class ClientApiConnection:
     def _start_new_link(self) -> None:
         """Forget the packets counted on the previous link, and end the sends still waiting on it."""
         self._link += 1
+        self._write_turn = asyncio.Lock()
         if self._queue_status is not None:
             maxlen = self._queue_status.maxlen
             self._queue_status = mesh_pb2.QueueStatus(free=maxlen, maxlen=maxlen)
@@ -393,7 +402,7 @@ class ClientApiConnection:
                 except Exception:
                     self._logger.debug("Out callback failed", exc_info=True)
 
-        async for from_radio in self.listen(on_start=on_start()):
+        async for from_radio in self.listen(on_start=on_start(), queue_size=0):
             packet: Packet[Any] = Packet(from_radio)
             if packet.data is None or packet.data.request_id != to_radio.packet.id:
                 continue
@@ -477,8 +486,11 @@ class ClientApiConnection:
 
     async def forward(self, packet: bytes, to_radio: mesh_pb2.ToRadio) -> bool:
         """Send another client's ToRadio (the web client's or a proxy client's) to the radio as received."""
+        link = self._link
         try:
-            return await self._send_packet(packet)
+            async with self._write_turn:
+                self._require_link(link)
+                return await self._send_packet(packet)
         finally:
             self._note_write(to_radio)
 
@@ -493,9 +505,12 @@ class ClientApiConnection:
 
     async def _send_queued(self, to_radio: mesh_pb2.ToRadio) -> bool:
         packet: bytes = to_radio.SerializeToString()
+        link = self._link
 
         if not to_radio.HasField("packet"):
-            return await self._send_packet(packet)
+            async with self._write_turn:
+                self._require_link(link)
+                return await self._send_packet(packet)
         self._logger.debug(
             "Sending packet (id=0x%x fr=0x%x to=0x%x)",
             to_radio.packet.id,
@@ -503,23 +518,21 @@ class ClientApiConnection:
             to_radio.packet.to,
         )
         is_text = to_radio.packet.decoded.portnum == portnums_pb2.PortNum.TEXT_MESSAGE_APP
-        link = self._link
         while True:
-            if self._queue_status is not None and self._queue_status.free == 0:
+            async with self._write_turn:
+                self._require_link(link)
+                is_queue_full = self._queue_status is not None and self._queue_status.free == 0
+                wait = self._text_gap() if is_text else 0
+                if not is_queue_full and wait <= 0:
+                    if is_text and self._check_text is not None:
+                        self._check_text()
+                    if self._queue_status is not None:
+                        self._queue_status.free -= 1
+                    return await self._send_packet(packet)
+            if is_queue_full:
                 await self._wait_for_queue_update()
-            elif is_text and (wait := self._text_gap()) > 0:
-                await asyncio.sleep(wait)
             else:
-                break
-            self._require_link(link)
-
-        if is_text and self._check_text is not None:
-            self._check_text()
-        if self._queue_status is None:
-            self._logger.debug("No queue state available, sending directly")
-        else:
-            self._queue_status.free -= 1
-        return await self._send_packet(packet)
+                await asyncio.sleep(wait)
 
     async def _wait_for_queue_update(self) -> None:
         self._logger.debug("Queue is full, waiting")
