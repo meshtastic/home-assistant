@@ -14,6 +14,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 
+from custom_components.meshtastic.aiomeshtastic.interface import ConnectionState
 from custom_components.meshtastic.channel_identity import ChannelIdentity, channel_identities, follow_channels
 from custom_components.meshtastic.const import (
     CONF_OPTION_FILTER_NODES,
@@ -226,6 +227,43 @@ async def test_a_text_from_another_gateway_goes_out_on_the_channel_edited_on_bot
     data = {"from": str(GATEWAY_NUM), "channel": second_gateway_entity(hass, 2), "text": "hi"}
     set_channels(fake_client, MAIN, edited, PUBLIC)
     set_channels(second_gateway, OTHER, MAIN, edited)
+
+    await hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, data, blocking=True)
+
+    assert sent_slot(fake_client) == 1
+
+
+async def test_a_text_from_another_gateway_does_not_go_out_on_a_channel_that_was_replaced(
+    hass: HomeAssistant, fake_client: FakeClient, second_gateway: FakeClient
+) -> None:
+    data = {"from": str(GATEWAY_NUM), "channel": second_gateway_entity(hass, 2), "text": "hi"}
+    set_channels(fake_client, MAIN, FAMILY, NEW_KEY)
+    set_channels(second_gateway, OTHER, MAIN, NEW_KEY)
+
+    await hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, data, blocking=True)
+
+    assert sent_slot(fake_client) == 2
+
+
+async def test_a_text_from_another_gateway_is_refused_when_the_channel_is_gone_from_its_own(
+    hass: HomeAssistant, fake_client: FakeClient, second_gateway: FakeClient
+) -> None:
+    data = {"from": str(GATEWAY_NUM), "channel": second_gateway_entity(hass, 2), "text": "hi"}
+    set_channels(second_gateway, OTHER, MAIN, PUBLIC)
+
+    with pytest.raises(ServiceValidationError) as error:
+        await hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, data, blocking=True)
+
+    assert error.value.translation_key == "channel_gone"
+    fake_client.send_text.assert_not_awaited()
+
+
+async def test_a_text_from_another_gateway_does_not_wait_for_a_disconnected_one(
+    hass: HomeAssistant, fake_client: FakeClient, second_gateway: FakeClient
+) -> None:
+    data = {"from": str(GATEWAY_NUM), "channel": second_gateway_entity(hass, 2), "text": "hi"}
+    second_gateway.connection_state = ConnectionState.RECONNECTING
+    second_gateway.async_get_channels = AsyncMock(side_effect=AssertionError)
 
     await hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, data, blocking=True)
 

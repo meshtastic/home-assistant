@@ -11,10 +11,11 @@ import hashlib
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from homeassistant.core import callback
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 
-from .const import DOMAIN, ENTITY_OPTION_CHANNEL
+from .aiomeshtastic.interface import ConnectionState
+from .const import DOMAIN, ENTITY_OPTION_CHANNEL, LOGGER
 from .entity import GatewayChannelEntity
 
 if TYPE_CHECKING:
@@ -81,7 +82,10 @@ async def async_current_channel_index(
         known = {slot: channel for slot, channel in known.items() if channel != identity} | {index: identity}
     if index not in known:
         return index
-    current = channel_identities(await entry.runtime_data.client.async_get_channels())
+    return _slot_now(index, known, channel_identities(await entry.runtime_data.client.async_get_channels()))
+
+
+def _slot_now(index: int, known: Mapping[int, ChannelIdentity], current: Mapping[int, ChannelIdentity]) -> int:
     slot = follow_channels(known, current)[index]
     if slot is None:
         raise ServiceValidationError(
@@ -92,25 +96,26 @@ async def async_current_channel_index(
     return slot
 
 
-def _slot_of(channel: ChannelIdentity | None, channels: Mapping[int, ChannelIdentity]) -> int | None:
-    return next((slot for slot, other in channels.items() if other == channel), None)
-
-
 async def async_same_channel_index(
     client: MeshtasticApiClient, owner: MeshtasticConfigEntry, index: int, entity_id: str
 ) -> int:
     """
     Return the slot in which a gateway has the channel an entity of another gateway stands for.
 
-    The entity's own gateway is only asked when the channel is not found, as it can have a new name or key since then.
+    The entity's own gateway tells which channel that is now. When it cannot, the channel it had at setup counts.
     """
     known = owner.runtime_data.channels
+    channel = known.get(index)
+    owner_client = owner.runtime_data.client
+    if channel is not None and owner_client.connection_state == ConnectionState.CONNECTED:
+        try:
+            on_owner = channel_identities(await owner_client.async_get_channels())
+        except HomeAssistantError as e:
+            LOGGER.debug("Using the channel known from setup for %s: %s", entity_id, e)
+        else:
+            channel = on_owner[_slot_now(index, known, on_owner)]
     current = channel_identities(await client.async_get_channels())
-    slot = _slot_of(known.get(index), current)
-    if slot is None and index in known:
-        on_owner = channel_identities(await owner.runtime_data.client.async_get_channels())
-        owner_slot = follow_channels(known, on_owner)[index]
-        slot = None if owner_slot is None else _slot_of(on_owner[owner_slot], current)
+    slot = next((s for s, c in current.items() if c == channel), None)
     if slot is None:
         raise ServiceValidationError(
             translation_domain=DOMAIN,
