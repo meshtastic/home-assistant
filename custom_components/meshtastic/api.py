@@ -440,8 +440,11 @@ class MeshtasticApiClient:
         fixes the id of the new packet.
 
         Returns False when the radio did not take the message in time. Raises MeshtasticApiNoAckError when the
-        requested acknowledgement did not come or reports an error.
+        requested acknowledgement did not come or reports an error. A message that the radio may have taken counts
+        as sent.
         """
+        if packet_id is None:
+            packet_id = self.new_packet_id()
         handed_over = False
         ack_timeout = CHAT_ACK_TIMEOUT if want_ack else SEND_TEXT_TIMEOUT
 
@@ -474,10 +477,11 @@ class MeshtasticApiClient:
                 timeout=ack_timeout,
             )
         except TimeoutError as e:
-            if handed_over and want_ack:
+            is_sent = handed_over or self.is_write_interrupted(packet_id)
+            if is_sent and want_ack:
                 msg = f"nothing arrived within {ack_timeout} seconds"
                 raise MeshtasticApiNoAckError(msg) from e
-            return False
+            return is_sent
         except Exception as e:
             if handed_over:
                 msg = "the connection to the radio ended"

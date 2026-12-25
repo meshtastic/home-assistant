@@ -50,7 +50,9 @@ def routing_reply(error: mesh_pb2.Routing.Error.ValueType) -> Packet:
 
 def api_client(**send: Any) -> MeshtasticApiClient:
     client = MeshtasticApiClient.__new__(MeshtasticApiClient)
-    client._interface = SimpleNamespace(send_text_message=AsyncMock(**send))
+    client._interface = SimpleNamespace(
+        send_text_message=AsyncMock(**send), generate_packet_id=lambda: 7, is_write_interrupted=lambda _: False
+    )
     return client
 
 
@@ -131,6 +133,31 @@ async def test_a_message_the_radio_never_took_is_not_sent(monkeypatch: pytest.Mo
     monkeypatch.setattr(api, "CHAT_ACK_TIMEOUT", 0.05)
 
     assert await api_client(side_effect=wait_for_the_radio).send_text("hi", want_ack=True) is False
+
+
+@pytest.mark.parametrize("packet_id", [None, 5])
+async def test_a_message_the_radio_may_have_taken_is_not_reported_as_unsent(
+    monkeypatch: pytest.MonkeyPatch, packet_id: int | None
+) -> None:
+    """Otherwise a channel's notify entity sends it again through the next gateway."""
+    interrupted = set()
+
+    async def write_until_cancelled(*_args: Any, packet_id: int, **_kwargs: Any) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            interrupted.add(packet_id)
+            raise
+
+    monkeypatch.setattr(api, "CHAT_ACK_TIMEOUT", 0.05)
+    monkeypatch.setattr(api, "SEND_TEXT_TIMEOUT", 0.05)
+    client = api_client(side_effect=write_until_cancelled)
+    client._interface.is_write_interrupted = interrupted.__contains__
+
+    with pytest.raises(MeshtasticApiNoAckError):
+        await client.send_text("hi", want_ack=True, packet_id=packet_id)
+
+    assert await client.send_text("hi", want_ack=False, packet_id=packet_id) is True
 
 
 async def test_a_text_without_ack_only_reports_whether_it_was_sent() -> None:
