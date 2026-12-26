@@ -1016,7 +1016,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         already_selected_node_ids = [el["id"] for el in current_filter_node_option]
 
         if user_input is not None:
-            updated_filter_node_option = deepcopy(current_filter_node_option)
+            saved_nodes = {el["id"]: el for el in self.config_entry.options.get(CONF_OPTION_FILTER_NODES, [])}
+            updated_filter_node_option = [deepcopy(saved_nodes.get(el["id"], el)) for el in current_filter_node_option]
 
             removed_node_ids = [
                 node_id

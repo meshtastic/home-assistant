@@ -66,7 +66,7 @@ async def test_a_port_in_use_keeps_all_edits(hass: HomeAssistant, gateway: MockC
     flow_id = (await options.async_init(gateway.entry_id))["flow_id"]
 
     with (
-        patch("custom_components.meshtastic.config_flow.validate_tcp_proxy_port", AsyncMock(side_effect=[False, True])),
+        patch("custom_components.meshtastic.config_flow._is_local_port_in_use", lambda port: port == 4999),
         patch.object(hass.config_entries, "async_reload", AsyncMock()),
     ):
         result = await options.async_configure(
@@ -87,6 +87,33 @@ async def test_a_port_in_use_keeps_all_edits(hass: HomeAssistant, gateway: MockC
         "nodes": [GATEWAY_NUM, PEER_NUM],
         "tcp_proxy": proxy,
     }
+
+
+@pytest.mark.parametrize("retry", ["port in use", "add another node"])
+async def test_a_node_key_learned_while_the_form_is_open_is_kept(
+    hass: HomeAssistant, gateway: MockConfigEntry, retry: str
+) -> None:
+    options = hass.config_entries.options
+    flow_id = (await options.async_init(gateway.entry_id))["flow_id"]
+    first = {"nodes": [str(GATEWAY_NUM)], "node": str(PEER_NUM), **SECTIONS}
+    if retry == "add another node":
+        first["add_another_node"] = True
+
+    with (
+        patch("custom_components.meshtastic.config_flow._is_local_port_in_use", lambda port: port == 4999),
+        patch.object(hass.config_entries, "async_reload", AsyncMock()),
+    ):
+        values = shown(await options.async_configure(flow_id, first))
+        learned = {"id": GATEWAY_NUM, "name": "Gateway", "public_key": "a2V5"}
+        hass.config_entries.async_update_entry(gateway, options={**gateway.options, "nodes": [learned]})
+
+        proxy = {**SECTIONS["tcp_proxy"], "port": 5000}
+        result = await options.async_configure(flow_id, {**values, "tcp_proxy": proxy})
+        await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert gateway.options["nodes"][0] == learned
+    assert [node["id"] for node in gateway.options["nodes"]] == [GATEWAY_NUM, PEER_NUM]
 
 
 async def test_overlapping_submissions_save_the_one_that_was_checked(
