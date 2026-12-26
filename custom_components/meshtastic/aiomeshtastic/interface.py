@@ -1821,11 +1821,18 @@ class MeshInterface:
 
     @staticmethod
     def _reception_of(packet: mesh_pb2.MeshPacket) -> dict[str, Any]:
-        """Return how a packet reached the gateway, by the rules of NodeDB::updateFrom and getHopsAway in firmware."""
-        if not packet.HasField("decoded"):
+        """
+        Return how a packet reached the gateway, by the rules of NodeDB::updateFrom and getHopsAway in firmware.
+
+        History that firmware 2.8 replays after connecting is marked as LoRa but has no RSSI. Its hops are limited to
+        the gateway's own hop limit, so it says nothing about the reception.
+        """
+        measured = packet.HasField("rx_rssi")
+        replayed = packet.transport_mechanism == mesh_pb2.MeshPacket.TransportMechanism.TRANSPORT_LORA and not measured
+        if replayed or not packet.HasField("decoded"):
             return {}
         reception: dict[str, Any] = {"viaMqtt": packet.via_mqtt}
-        if packet.rx_snr:
+        if measured:
             reception["snr"] = packet.rx_snr
         hops_known = packet.hop_start or packet.decoded.HasField("bitfield")
         if hops_known and packet.hop_start >= packet.hop_limit:

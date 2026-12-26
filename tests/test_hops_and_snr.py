@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from custom_components.meshtastic.coordinator import MeshtasticDataUpdateCoordinator
 
 NOW = int(time.time())
+LORA = mesh_pb2.MeshPacket.TransportMechanism.TRANSPORT_LORA
 MY_INFO = mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM))
 
 
@@ -106,10 +107,34 @@ async def test_snr_is_kept_when_a_packet_has_none(radio: FakeRadio, interface: M
     assert interface.nodes()[PEER_NUM]["snr"] == 5.5
     assert interface.nodes()[PEER_NUM]["viaMqtt"] is True
 
-    radio.receive(text(rx_snr=-2.25))
+    radio.receive(text(rx_snr=-2.25, rx_rssi=-90))
     await settle()
     assert interface.nodes()[PEER_NUM]["snr"] == -2.25
     assert interface.nodes()[PEER_NUM]["viaMqtt"] is False
+
+
+async def test_an_snr_of_zero_is_a_reading(radio: FakeRadio, interface: MeshInterface) -> None:
+    updates = collect_node_updates(interface)
+
+    radio.receive(text(rx_snr=0, rx_rssi=-90, transport_mechanism=LORA))
+    await settle()
+
+    assert interface.nodes()[PEER_NUM]["snr"] == 0
+    assert updates[-1][1]["snr"] == 0
+
+
+@pytest.mark.parametrize("rx_time", [NOW, 0], ids=["time known", "time unknown"])
+async def test_history_replayed_after_connecting_changes_no_reception_values(
+    radio: FakeRadio, interface: MeshInterface, rx_time: int
+) -> None:
+    radio.receive(text(hop_start=7, hop_limit=2, rx_snr=-2.25, rx_rssi=-90, via_mqtt=True, transport_mechanism=LORA))
+    await settle()
+
+    radio.receive(text(rx_time=rx_time, hop_start=3, hop_limit=0, rx_snr=1.5, transport_mechanism=LORA))
+    await settle()
+
+    node = interface.nodes()[PEER_NUM]
+    assert (node["hopsAway"], node["snr"], node["viaMqtt"]) == (5, -2.25, True)
 
 
 async def test_hops_follow_a_packet_the_gateway_could_not_timestamp(radio: FakeRadio, interface: MeshInterface) -> None:
@@ -185,3 +210,15 @@ async def test_the_mqtt_mark_reaches_home_assistant_and_is_cleared_there(
     assert coordinator.data[PEER_NUM]["viaMqtt"] is False
     assert coordinator.data[PEER_NUM]["hopsAway"] == 0
     assert coordinator.data[PEER_NUM]["snr"] == 5.5
+
+
+async def test_an_snr_of_zero_reaches_home_assistant(
+    hass: HomeAssistant, radio: FakeRadio, coordinator: MeshtasticDataUpdateCoordinator
+) -> None:
+    assert coordinator.data[PEER_NUM]["snr"] == 5.5
+
+    radio.receive(text(rx_snr=0, rx_rssi=-90, transport_mechanism=LORA))
+    await settle()
+    await hass.async_block_till_done()
+
+    assert coordinator.data[PEER_NUM]["snr"] == 0

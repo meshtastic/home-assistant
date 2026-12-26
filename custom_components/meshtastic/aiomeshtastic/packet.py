@@ -189,3 +189,8 @@ class DatabaseNodeInfoPacket(FullNodeInfoPacket):
             json_format.ParseDict(database["user"], from_radio.node_info.user)
 
         super().__init__(from_radio)
+        self._known_snr = {"snr": database["snr"]} if "snr" in database else {}
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return the record as a dict that keeps an SNR of 0 dB, which protobuf leaves out."""
+        return {**self._known_snr, **super().as_dict()}
