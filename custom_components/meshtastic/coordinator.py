@@ -279,7 +279,7 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
 
     def _keep_placeholder_user(self, node_id: int, node: MutableMapping[str, Any]) -> None:
         """Keep a made-up user recognizable: its event leaves out the hwModel UNSET that tells it from a real one."""
-        stored = self.config_entry.runtime_data.client.get_nodes_view().get(node_id, {}).get("user", {})
+        stored = self.config_entry.runtime_data.client.get_node_view(node_id).get("user", {})
         if is_placeholder_user(stored):
             node["user"] = dict(stored)
 
