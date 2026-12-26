@@ -162,16 +162,16 @@ async def test_a_message_goes_out_on_a_renamed_or_rekeyed_channel(
     assert sent_slot(fake_client) == 1
 
 
-async def _set_up_second_gateway(hass: HomeAssistant, *, notify_channels: bool) -> FakeClient:
-    client = FakeClient({SECOND_NUM: make_node(SECOND_NUM, "Second")}, SECOND_NUM)
+async def _set_up_second_gateway(hass: HomeAssistant, *, notify_channels: bool, num: int = SECOND_NUM) -> FakeClient:
+    client = FakeClient({num: make_node(num, "Second")}, num)
     set_channels(client, OTHER, MAIN, FAMILY)
     client.send_text = AsyncMock(return_value=True)
     entry = make_entry(
         {
-            CONF_OPTION_FILTER_NODES: [{"id": SECOND_NUM, "name": "Second"}],
+            CONF_OPTION_FILTER_NODES: [{"id": num, "name": "Second"}],
             CONF_OPTION_NOTIFY_PLATFORM: {CONF_OPTION_NOTIFY_PLATFORM_CHANNELS: notify_channels},
         },
-        unique_id=str(SECOND_NUM),
+        unique_id=str(num),
     )
     entry.add_to_hass(hass)
     with patch("custom_components.meshtastic.MeshtasticApiClient", return_value=client):
@@ -202,6 +202,25 @@ def second_gateway_entity(hass: HomeAssistant, slot: int) -> str:
         for state in hass.states.async_all(DOMAIN)
         if state.attributes.get("node") == SECOND_NUM and state.attributes.get("index") == slot
     )
+
+
+@pytest.mark.usefixtures("gateway")
+async def test_a_broadcast_is_sent_by_the_gateway_of_the_entity_when_two_have_the_same_number(
+    hass: HomeAssistant, fake_client: FakeClient
+) -> None:
+    second = await _set_up_second_gateway(hass, notify_channels=False, num=GATEWAY_NUM)
+    entity_id = next(
+        entity.entity_id
+        for entity in er.async_entries_for_config_entry(er.async_get(hass), second.entry.entry_id)
+        if (state := hass.states.get(entity.entity_id)) and state.attributes.get("index") == 2
+    )
+    set_channels(fake_client, MAIN, PUBLIC, FAMILY)
+    data = {"channel": entity_id, "message": "hi", "ack": False}
+
+    await hass.services.async_call(DOMAIN, SERVICE_BROADCAST_CHANNEL_MESSAGE, data, blocking=True)
+
+    fake_client.send_text.assert_not_awaited()
+    assert sent_slot(second) == 2
 
 
 async def test_a_text_for_a_channel_entity_is_sent_by_the_gateway_of_that_entity(

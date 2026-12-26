@@ -57,7 +57,6 @@ from .const import (
     SERVICE_SEND_DIRECT_MESSAGE,
     SERVICE_SEND_TEXT,
     STATE_ATTRIBUTE_CHANNEL_INDEX,
-    STATE_ATTRIBUTE_CHANNEL_NODE,
 )
 from .data import DATA_COMPONENT, MeshtasticConfigEntry
 
@@ -337,7 +336,6 @@ async def _setup_service_broadcast_channel_message_handler(
     hass: HomeAssistant, entry: MeshtasticConfigEntry, client: MeshtasticApiClient
 ) -> None:
     entity_registry = er.async_get(hass)
-    gateway_node = await client.async_get_own_node()
 
     async def handle_service_call(call: ServiceCall) -> ServiceResponse | object:
         channel = call.data[ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_CHANNEL]
@@ -357,12 +355,11 @@ async def _setup_service_broadcast_channel_message_handler(
                 translation_placeholders={"entity_id": entity_entry.entity_id},
             )
 
-        attributes = channel_entity.extra_state_attributes
-        assert attributes is not None  # noqa: S101 - subscripted on the next line
-        gateway_node_id = attributes[STATE_ATTRIBUTE_CHANNEL_NODE]
-        if gateway_node_id != gateway_node["num"]:
+        if entity_entry.config_entry_id != entry.entry_id:
             return _SERVICE_CANT_HANDLE_RESPONSE
 
+        attributes = channel_entity.extra_state_attributes
+        assert attributes is not None  # noqa: S101 - subscripted below
         text = call.data[ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_MESSAGE]
         channel_index = await async_current_channel_index(entry, attributes[STATE_ATTRIBUTE_CHANNEL_INDEX])
 
