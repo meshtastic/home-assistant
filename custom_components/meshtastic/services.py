@@ -234,9 +234,11 @@ def _selected_entry_ids(hass: HomeAssistant, call: ServiceCall) -> set[str | Non
     """
     Return the config entries the channel entity, or else the target device, belongs to; None selects nothing.
 
-    A device keeps its entry while another radio, not confirmed to be its gateway, is loaded there. Such an entry
-    is not selected.
+    ``from`` wins over both, so they select nothing when it is set. A device keeps its entry while another radio, not
+    confirmed to be its gateway, is loaded there. Such an entry is not selected.
     """
+    if _from_id(call):
+        return None
     channel = str(call.data.get(ATTR_SERVICE_DATA_CHANNEL, ""))
     if channel and not channel.isnumeric():
         entity = er.async_get(hass).async_get(channel)
@@ -245,7 +247,7 @@ def _selected_entry_ids(hass: HomeAssistant, call: ServiceCall) -> set[str | Non
         return {entity.config_entry_id}
 
     to = str(call.data.get(ATTR_SERVICE_DATA_TO, ""))
-    if _from_id(call) or to.isnumeric() or not to.isalnum():
+    if to.isnumeric() or not to.isalnum():
         return None
     registry = dr.async_get(hass)
     device = registry.async_get(to)

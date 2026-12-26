@@ -216,17 +216,28 @@ async def test_a_gateway_id_from_before_the_split_does_not_select_that_gateway(
     gateway_b.client.send_text.assert_not_awaited()
 
 
-async def test_a_channel_entity_of_another_gateway_than_from_is_refused(
+async def test_from_wins_over_the_gateway_of_the_channel_entity(
     hass: HomeAssistant, gateways: tuple[Gateway, Gateway]
 ) -> None:
     gateway_a, gateway_b = gateways
+    gateway_a.client.async_get_channels = gateway_b.client.async_get_channels
 
-    with pytest.raises(ServiceValidationError) as error:
-        await send_text(hass, channel=gateway_b.channel_entity_id(hass), **{"from": str(GATEWAY_NUM)})
+    await send_text(hass, channel=gateway_b.channel_entity_id(hass), **{"from": str(GATEWAY_NUM)})
 
-    assert error.value.translation_key == "no_gateway_for_request"
-    gateway_a.client.send_text.assert_not_awaited()
+    gateway_a.client.send_text.assert_awaited_once()
     gateway_b.client.send_text.assert_not_awaited()
+
+
+@pytest.mark.parametrize("from_id", ["", " "])
+async def test_a_blank_from_leaves_the_channel_entity_to_its_gateway(
+    hass: HomeAssistant, gateways: tuple[Gateway, Gateway], from_id: str
+) -> None:
+    gateway_a, gateway_b = gateways
+
+    await send_text(hass, channel=gateway_b.channel_entity_id(hass), **{"from": from_id})
+
+    gateway_a.client.send_text.assert_not_awaited()
+    gateway_b.client.send_text.assert_awaited_once()
 
 
 @pytest.mark.parametrize("from_id", ["sensor.gateway_b", "Gateway B", "Bravo"])
