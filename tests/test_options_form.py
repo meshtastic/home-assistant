@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -16,6 +16,8 @@ from homeassistant.data_entry_flow import FlowResultType
 from .conftest import GATEWAY_NUM, PEER_KEY, PEER_NUM, make_entry, make_node
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from homeassistant.core import HomeAssistant
     from pytest_homeassistant.common import MockConfigEntry
 
@@ -348,34 +350,154 @@ async def test_a_selected_number_can_be_replaced_by_the_new_number_of_the_same_n
     assert [node["id"] for node in gateway.options["nodes"]] == [GATEWAY_NUM, PEER_NUM]
 
 
+@pytest.fixture
+async def replaced(hass: HomeAssistant, gateway: MockConfigEntry) -> AsyncIterator[ReplacedNode]:
+    """Open the form on a selected node whose number another node has taken, and remove it."""
+    client = gateway.runtime_data.client
+    nodes = {**(await client.async_get_all_nodes()), 0x0BADCAFE: make_node(0x0BADCAFE, "Unselected")}
+    with (
+        patch.object(client, "async_get_all_nodes", AsyncMock(return_value=nodes)),
+        patch.object(hass.config_entries, "async_reload", AsyncMock()),
+    ):
+        replaced = ReplacedNode(hass, gateway, nodes)
+        replaced.save(replaced.old)
+        replaced.flow_id = (await hass.config_entries.options.async_init(gateway.entry_id))["flow_id"]
+        await replaced.submit(add_another_node=True)
+        yield replaced
+
+
+class ReplacedNode:
+    """An options form in which a selected node was removed."""
+
+    old: ClassVar[dict[str, Any]] = {"id": PEER_NUM, "name": "Replaced", "public_key": "b3RoZXI="}
+    new: ClassVar[dict[str, Any]] = {"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY}
+
+    def __init__(self, hass: HomeAssistant, entry: MockConfigEntry, nodes: dict[int, dict[str, Any]]) -> None:
+        self.hass, self.entry, self.nodes = hass, entry, nodes
+        self.gateway_node = entry.options["nodes"][0]
+        self.flow_id = ""
+
+    def save(self, *nodes: dict[str, Any]) -> None:
+        options = {**self.entry.options, "nodes": [self.gateway_node, *nodes]}
+        self.hass.config_entries.async_update_entry(self.entry, options=options)
+
+    async def submit(self, *selected: int, port: int = 5000, **fields: Any) -> Any:
+        proxy = {**SECTIONS["tcp_proxy"], "port": port}
+        submission = {"nodes": [str(num) for num in (GATEWAY_NUM, *selected)], **SECTIONS, "tcp_proxy": proxy, **fields}
+        with patch("custom_components.meshtastic.config_flow._is_local_port_in_use", lambda port: port == 4999):
+            result = await self.hass.config_entries.options.async_configure(self.flow_id, submission)
+            await self.hass.async_block_till_done()
+        return result
+
+    @property
+    def saved(self) -> list[dict[str, Any]]:
+        assert self.entry.options["nodes"][0] == self.gateway_node
+        return self.entry.options["nodes"][1:]
+
+
 @pytest.mark.parametrize("submissions", [1, 2], ids=["saved at once", "shown again first"])
-async def test_a_number_removed_and_picked_again_gets_the_key_of_the_node_picked(
-    hass: HomeAssistant, gateway: MockConfigEntry, submissions: int
+@pytest.mark.parametrize("key", [PEER_KEY, None], ids=["key", "no key"])
+async def test_a_number_removed_and_picked_again_gets_the_identity_of_the_node_picked(
+    replaced: ReplacedNode, key: str | None, submissions: int
+) -> None:
+    replaced.nodes[PEER_NUM] = make_node(PEER_NUM, "Peer", key)
+    if submissions == 1:
+        result = await replaced.submit(node=str(PEER_NUM))
+    else:
+        await replaced.submit(node=str(PEER_NUM), port=4999)
+        result = await replaced.submit(PEER_NUM)
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert replaced.saved == [{"id": PEER_NUM, "name": "Peer"} | ({"public_key": key} if key else {})]
+
+
+@pytest.mark.parametrize("change", ["moved", "removed"])
+@pytest.mark.parametrize("picked", ["in an earlier step", "in the last submission"])
+async def test_a_number_picked_again_stays_when_its_old_node_moves_or_goes(
+    replaced: ReplacedNode, picked: str, change: str
+) -> None:
+    moved = [{**replaced.old, "id": 0x0BADF00D}] if change == "moved" else []
+    if picked == "in an earlier step":
+        await replaced.submit(node=str(PEER_NUM), port=4999)
+        replaced.save(*moved)
+        result = await replaced.submit(PEER_NUM)
+    else:
+        replaced.save(*moved)
+        result = await replaced.submit(node=str(PEER_NUM))
+
+    assert result["errors"] == {"base": "nodes_changed"}
+    assert shown(result)["nodes"] == [str(GATEWAY_NUM), str(PEER_NUM)]
+
+    result = await replaced.submit(PEER_NUM)
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert replaced.saved == [replaced.new]
+
+
+async def test_a_node_picked_again_stays_selected_when_it_moves(replaced: ReplacedNode) -> None:
+    replaced.nodes[PEER_NUM] = make_node(PEER_NUM, "Peer", replaced.old["public_key"])
+    await replaced.submit(node=str(PEER_NUM), port=4999)
+    moved = {**replaced.old, "id": 0x0BADF00D}
+    replaced.nodes[moved["id"]] = {**replaced.nodes.pop(PEER_NUM), "num": moved["id"]}
+    replaced.save(moved)
+
+    result = await replaced.submit(PEER_NUM)
+
+    assert result["errors"] == {"base": "nodes_changed"}
+    assert shown(result)["nodes"] == [str(GATEWAY_NUM), str(moved["id"])]
+    assert (await replaced.submit(moved["id"]))["type"] is FlowResultType.CREATE_ENTRY
+    assert replaced.saved == [moved]
+
+
+@pytest.mark.parametrize("gone", ["forgotten", "replaced"])
+async def test_a_number_picked_again_that_the_radio_no_longer_has_is_not_saved(
+    replaced: ReplacedNode, gone: str
+) -> None:
+    await replaced.submit(node=str(PEER_NUM), port=4999)
+    del replaced.nodes[PEER_NUM]
+    if gone == "replaced":
+        replaced.nodes[PEER_NUM] = make_node(PEER_NUM, "Third", "dGhpcmQ=")
+
+    result = await replaced.submit(PEER_NUM)
+
+    assert result["errors"] == {"base": "invalid_node"}
+    assert shown(result)["nodes"] == [str(GATEWAY_NUM)]
+    assert (await replaced.submit())["type"] is FlowResultType.CREATE_ENTRY
+    assert replaced.saved == []
+
+
+@pytest.mark.parametrize("forgotten", [True, False], ids=["forgotten", "listed"])
+async def test_a_picked_node_that_another_form_saved_is_kept_as_saved(
+    hass: HomeAssistant, gateway: MockConfigEntry, *, forgotten: bool
 ) -> None:
     options = hass.config_entries.options
     client = gateway.runtime_data.client
-    nodes = {**(await client.async_get_all_nodes()), 0x0BADCAFE: make_node(0x0BADCAFE, "Unselected")}
-    gateway_node = gateway.options["nodes"][0]
-    replaced = {"id": PEER_NUM, "name": "Replaced", "public_key": "b3RoZXI="}
+    nodes = {**(await client.async_get_all_nodes()), PEER_NUM: make_node(PEER_NUM, "Peer")}
+    saved = [gateway.options["nodes"][0], {"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY}]
     free = {**SECTIONS, "tcp_proxy": {**SECTIONS["tcp_proxy"], "enable": False}}
-    another = {**free, "add_another_node": True}
 
     with (
         patch.object(client, "async_get_all_nodes", AsyncMock(return_value=nodes)),
         patch.object(hass.config_entries, "async_reload", AsyncMock()),
     ):
-        hass.config_entries.async_update_entry(gateway, options={**gateway.options, "nodes": [gateway_node, replaced]})
         flow_id = (await options.async_init(gateway.entry_id))["flow_id"]
-        await options.async_configure(flow_id, {"nodes": [str(GATEWAY_NUM)], **another})
-        picked = {"nodes": [str(GATEWAY_NUM)], "node": str(PEER_NUM)}
-        if submissions == 2:
-            picked = {"nodes": shown(await options.async_configure(flow_id, {**picked, **another}))["nodes"]}
+        picked = {"nodes": [str(GATEWAY_NUM)], "node": str(PEER_NUM), "add_another_node": True, **free}
+        values = shown(await options.async_configure(flow_id, picked))
+        hass.config_entries.async_update_entry(gateway, options={**gateway.options, "nodes": saved})
+        if forgotten:
+            del nodes[PEER_NUM]
 
-        result = await options.async_configure(flow_id, {**picked, **free})
+        result = await options.async_configure(flow_id, values)
+
+        assert result["errors"] == {"base": "nodes_changed"}
+        values = shown(result)
+        assert values["nodes"] == [str(GATEWAY_NUM), str(PEER_NUM)]
+
+        result = await options.async_configure(flow_id, values)
         await hass.async_block_till_done()
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert gateway.options["nodes"] == [gateway_node, {"id": PEER_NUM, "name": "Peer", "public_key": PEER_KEY}]
+    assert gateway.options["nodes"] == saved
 
 
 async def test_a_picked_node_the_radio_forgets_during_the_port_check_is_saved(
