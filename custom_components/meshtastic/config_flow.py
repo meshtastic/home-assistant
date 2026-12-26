@@ -1142,7 +1142,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     _build_meshtastic_web_schema(webclient_options), {"collapsed": True}
                 ),
                 vol.Required(CONF_OPTION_TCP_PROXY): data_entry_flow.section(
-                    _build_meshtastic_tcp_schema(tcp_proxy_options), {"collapsed": "tcp_proxy" in errors}
+                    _build_meshtastic_tcp_schema(tcp_proxy_options), {"collapsed": "tcp_proxy" not in errors}
                 ),
                 vol.Required(CONF_OPTION_CHAT): data_entry_flow.section(
                     _build_chat_schema(chat_options), {"collapsed": True}

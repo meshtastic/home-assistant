@@ -76,6 +76,8 @@ async def test_a_port_in_use_keeps_all_edits(hass: HomeAssistant, gateway: MockC
         )
 
         assert result["errors"] == {"base": "option_invalid", "tcp_proxy": "port_in_use"}
+        collapsed = {str(k): v.options["collapsed"] for k, v in result["data_schema"].schema.items() if k in SECTIONS}
+        assert collapsed == {"notify_platform": True, "web_client": True, "tcp_proxy": False, "chat": True}
         values = shown(result)
         assert values == {"nodes": [str(GATEWAY_NUM), str(PEER_NUM)], **SECTIONS}
 
