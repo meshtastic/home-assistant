@@ -176,6 +176,7 @@ class MeshRadio(FakeRadio):
         my_info.my_info.my_node_num = GATEWAY_NUM
         self.config_stream_packets = [[my_info, node_packet(GATEWAY_NUM, "Gateway"), node_packet(PEER_NUM, "Peer")]]
         self.acks: list[tuple[int, mesh_pb2.Routing.Error.ValueType]] = []
+        self.answer: bytes | None = None
 
     async def _send_packet(self, packet: bytes) -> bool:
         to_radio = mesh_pb2.ToRadio.FromString(packet)
@@ -188,6 +189,13 @@ class MeshRadio(FakeRadio):
             ack.packet.decoded.payload = mesh_pb2.Routing(error_reason=error).SerializeToString()
             ack.packet.decoded.request_id = to_radio.packet.id
             self.receive(ack)
+        if self.answer is not None:
+            answer = mesh_pb2.FromRadio()
+            setattr(answer.packet, "from", OTHER_NUM)
+            answer.packet.decoded.portnum = portnums_pb2.PortNum.TEXT_MESSAGE_APP
+            answer.packet.decoded.payload = self.answer
+            answer.packet.decoded.request_id = to_radio.packet.id
+            self.receive(answer)
         return True
 
 
@@ -220,6 +228,16 @@ async def test_a_direct_message_confirmed_by_its_recipient_is_sent(mesh_radio: M
     mesh_radio.acks = acks
 
     assert await mesh_radio.client.send_text("hi", PEER_NUM, want_ack=True) is True
+
+
+async def test_an_answer_does_not_turn_a_repeat_into_an_acknowledgement(mesh_radio: MeshRadio) -> None:
+    mesh_radio.acks = [(GATEWAY_NUM, NONE)]
+    mesh_radio.answer = b"auto reply"
+
+    with pytest.raises(MeshtasticApiNoAckError) as error:
+        await mesh_radio.client.send_text("hi", PEER_NUM, want_ack=True)
+
+    assert "the recipient did not confirm" in error.value.translation_placeholders["error"]
 
 
 async def test_an_error_after_a_repeat_ends_the_wait(mesh_radio: MeshRadio) -> None:

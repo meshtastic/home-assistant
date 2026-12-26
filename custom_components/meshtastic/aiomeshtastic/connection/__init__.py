@@ -424,15 +424,14 @@ class ClientApiConnection:
 
             if packet.data.portnum == portnums_pb2.PortNum.ROUTING_APP:
                 self._logger.debug("Received routing ACK: %s", packet.app_payload)
-                ack_packet = packet
+                is_error = packet.app_payload.error_reason != mesh_pb2.Routing.Error.NONE
+                if is_error or ack_from in (None, packet.from_id):
+                    ack_packet = packet
                 if ack_callback is not None:
                     try:
-                        await ack_callback(ack_packet)
+                        await ack_callback(packet)
                     except Exception:
                         self._logger.debug("Ack callback failed", exc_info=True)
-                is_error = packet.app_payload.error_reason != mesh_pb2.Routing.Error.NONE
-                if ack_from not in (None, packet.from_id) and not is_error:
-                    continue
             else:
                 self._logger.debug("Received response")
                 response_packet = packet
@@ -442,10 +441,11 @@ class ClientApiConnection:
                     except Exception:
                         self._logger.debug("Response callback failed", exc_info=True)
 
-            if want_response and response_packet is None:
+            awaited_packet = response_packet if want_response else ack_packet
+            if awaited_packet is None and (want_response or ack_from is not None):
                 continue
 
-            return response_packet if want_response else ack_packet
+            return awaited_packet
 
         return None
 
