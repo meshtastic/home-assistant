@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import math
 import secrets
 import time
@@ -164,6 +165,16 @@ def _is_public_channel(psk: str | None) -> bool:
     # no key, or a one byte "well known" key (e.g. the default AQ==) means anyone can read the channel
     length = _psk_bytes(psk)
     return length is not None and length <= 1
+
+
+def _channel_fingerprint(entry_id: str, index: int, settings: Mapping[str, Any]) -> str:
+    """Tell a channel from another one in the same slot by its name and key, without giving away the key."""
+    digest = hashlib.blake2b(f"{entry_id}:{index}".encode(), digest_size=16)
+    digest.update(b"\0")
+    digest.update((settings.get("psk") or "").encode())
+    digest.update(b"\0")
+    digest.update((settings.get("name") or "").encode())
+    return digest.hexdigest()
 
 
 def precision_to_meters(precision_bits: int | None) -> int | None:
@@ -510,6 +521,7 @@ class MeshtasticChat:
                     "name": _channel_name(channel),
                     "primary": role == CHAT_CHANNEL_ROLE_PRIMARY,
                     "public": _is_public_channel(channel.get("settings", {}).get("psk")),
+                    "fingerprint": _channel_fingerprint(self.entry.entry_id, index, channel.get("settings", {})),
                     "conversation": channel_conversation(index),
                 }
             )

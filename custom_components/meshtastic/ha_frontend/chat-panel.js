@@ -577,6 +577,10 @@ class MeshtasticChatPanel extends HTMLElement {
     this._mapStates = null;
     this._mapView = null; // { data, focus, filter, element } while the full map is shown
     this._tooltipTimer = null;
+    this._drafts = new Map(); // `${entryId}|${conversation}` -> { text, channel, notice } that is not sent yet
+    this._draftKey = null; // the conversation that the text box belongs to
+    this._draftChannel = null; // the fingerprint of the channel that the text was written for
+    this._draftNotice = ""; // why the text was removed, shown until another one is typed
     this._reply = null; // { entryId, conversation, id, name, text } while a message is being answered
   }
 
@@ -994,9 +998,14 @@ class MeshtasticChatPanel extends HTMLElement {
         cached.push(message);
         if (stillOpen) this._renderMessages({ stickToBottom: true });
       }
-      if (stillOpen && this._textarea.value === draft) {
-        this._textarea.value = "";
-        this._autoGrow();
+      const draftKey = `${gateway.entry_id}|${conversation}`;
+      if (draftKey === this._draftKey) {
+        if (this._textarea.value === draft) {
+          this._textarea.value = "";
+          this._autoGrow();
+        }
+      } else if ((this._drafts.get(draftKey) || {}).text === draft) {
+        this._drafts.delete(draftKey);
       }
       if (this._reply === reply) this._cancelReply();
     } catch (err) {
@@ -1593,10 +1602,39 @@ class MeshtasticChatPanel extends HTMLElement {
     }, 8000);
   }
 
+  // keep the text box of each conversation apart, so a message can't end up in another one
+  _showDraft(info) {
+    const key = `${this._entryId}|${this._conversation}`;
+    if (key !== this._draftKey) {
+      if (this._draftKey) {
+        const left = { text: this._textarea.value, channel: this._draftChannel, notice: this._draftNotice };
+        this._drafts.set(this._draftKey, left);
+      }
+      const draft = this._drafts.get(key);
+      this._draftKey = key;
+      this._draftNotice = draft ? draft.notice : "";
+      this._draftChannel = draft ? draft.channel : null;
+      this._setDraft(draft ? draft.text : "");
+    }
+    const channel = info && info.fingerprint;
+    if (!channel || this._gateway().targets_loaded === false) return;
+    if (this._draftChannel && this._draftChannel !== channel && this._textarea.value) {
+      this._setDraft("");
+      this._draftNotice = "Another channel is in this slot now, or its name or key changed. The unsent text was removed.";
+    }
+    this._draftChannel = channel;
+  }
+
+  _setDraft(text) {
+    this._textarea.value = text;
+    this._autoGrow();
+  }
+
   _autoGrow() {
     const textarea = this._textarea;
     textarea.style.height = "auto";
-    textarea.style.height = `${Math.min(textarea.scrollHeight, 160)}px`;
+    // a hidden text box has no height; it is measured again when it is shown
+    if (textarea.scrollHeight) textarea.style.height = `${Math.min(textarea.scrollHeight, 160)}px`;
   }
 
   // ---------- tooltip ----------
@@ -1816,6 +1854,7 @@ class MeshtasticChatPanel extends HTMLElement {
           <div class="messages" role="log" aria-live="polite"></div>
           <div class="error" role="alert" hidden></div>
           <p class="offline" role="status" hidden></p>
+          <p class="draft-notice" role="status" hidden></p>
           <div class="reply-bar" hidden>
             <ha-icon icon="mdi:reply"></ha-icon>
             <div class="reply-bar-text"><span class="reply-bar-name"></span><span class="reply-bar-snippet"></span></div>
@@ -1871,6 +1910,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._detailsErrorEl = null;
     this._tooltipEl = root.querySelector(".tooltip");
     this._offlineEl = root.querySelector(".offline");
+    this._draftNoticeEl = root.querySelector(".draft-notice");
     this._replyEl = root.querySelector(".reply-bar");
     this._emojiEl = root.querySelector(".emoji-picker");
     this._emojiAllEl = root.querySelector(".emoji-all");
@@ -2098,6 +2138,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._layoutEl.classList.toggle("show-thread", !!this._showThread);
     this._layoutEl.classList.toggle("show-details", !!this._details);
     this._layoutEl.classList.toggle("show-map", !!this._mapView);
+    this._autoGrow();
   }
 
   _render({ keepScroll = false } = {}) {
@@ -2316,6 +2357,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!this._headerEl) return;
     const gateway = this._gateway();
     const info = this._conversationInfo(gateway, this._conversation);
+    this._showDraft(info);
 
     if (!gateway || !info) {
       this._headerEl.innerHTML = "";
@@ -2481,6 +2523,9 @@ class MeshtasticChatPanel extends HTMLElement {
     const max = gateway ? gateway.max_bytes : 200;
     const tooLong = length > max;
 
+    if (text) this._draftNotice = "";
+    this._draftNoticeEl.hidden = !this._draftNotice;
+    this._draftNoticeEl.textContent = this._draftNotice;
     this._offlineEl.hidden = !notice;
     this._offlineEl.textContent = notice;
     const clearButton = this._headerEl.querySelector("[data-action=clear]");
