@@ -585,7 +585,7 @@ textarea {
 .empty { padding: 8px 16px; margin: 0; color: var(--secondary-text-color); font-size: 14px; }
 .empty.center { text-align: center; padding: 48px 16px; }
 .empty.warning { color: var(--warning-color, #ffa600); }
-.offline { margin: 0; padding: 8px 16px; font-size: 14px; text-align: center; color: var(--warning-color, #ffa600); }
+.offline, .draft-notice { margin: 0; padding: 8px 16px; font-size: 14px; text-align: center; color: var(--warning-color, #ffa600); }
 .layout:not(.narrow) .offline { display: none; }
 .details .empty { padding: 24px 0; }
 

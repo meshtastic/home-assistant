@@ -577,7 +577,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._mapStates = null;
     this._mapView = null; // { data, focus, filter, element } while the full map is shown
     this._tooltipTimer = null;
-    this._drafts = new Map(); // `${entryId}|${conversation}` -> { text, channel } that is not sent yet
+    this._drafts = new Map(); // `${entryId}|${conversation}` -> { text, channel, notice } that is not sent yet
     this._draftKey = null; // the conversation that the text box belongs to
     this._draftChannel = null; // the fingerprint of the channel that the text was written for
     this._draftNotice = ""; // why the text was removed, shown until another one is typed
@@ -1606,10 +1606,13 @@ class MeshtasticChatPanel extends HTMLElement {
   _showDraft(info) {
     const key = `${this._entryId}|${this._conversation}`;
     if (key !== this._draftKey) {
-      if (this._draftKey) this._drafts.set(this._draftKey, { text: this._textarea.value, channel: this._draftChannel });
+      if (this._draftKey) {
+        const left = { text: this._textarea.value, channel: this._draftChannel, notice: this._draftNotice };
+        this._drafts.set(this._draftKey, left);
+      }
       const draft = this._drafts.get(key);
       this._draftKey = key;
-      this._draftNotice = "";
+      this._draftNotice = draft ? draft.notice : "";
       this._draftChannel = draft ? draft.channel : null;
       this._setDraft(draft ? draft.text : "");
     }
@@ -1851,6 +1854,7 @@ class MeshtasticChatPanel extends HTMLElement {
           <div class="messages" role="log" aria-live="polite"></div>
           <div class="error" role="alert" hidden></div>
           <p class="offline" role="status" hidden></p>
+          <p class="draft-notice" role="status" hidden></p>
           <div class="reply-bar" hidden>
             <ha-icon icon="mdi:reply"></ha-icon>
             <div class="reply-bar-text"><span class="reply-bar-name"></span><span class="reply-bar-snippet"></span></div>
@@ -1906,6 +1910,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._detailsErrorEl = null;
     this._tooltipEl = root.querySelector(".tooltip");
     this._offlineEl = root.querySelector(".offline");
+    this._draftNoticeEl = root.querySelector(".draft-notice");
     this._replyEl = root.querySelector(".reply-bar");
     this._emojiEl = root.querySelector(".emoji-picker");
     this._emojiAllEl = root.querySelector(".emoji-all");
@@ -2519,8 +2524,10 @@ class MeshtasticChatPanel extends HTMLElement {
     const tooLong = length > max;
 
     if (text) this._draftNotice = "";
-    this._offlineEl.hidden = !notice && !this._draftNotice;
-    this._offlineEl.textContent = notice || this._draftNotice;
+    this._draftNoticeEl.hidden = !this._draftNotice;
+    this._draftNoticeEl.textContent = this._draftNotice;
+    this._offlineEl.hidden = !notice;
+    this._offlineEl.textContent = notice;
     const clearButton = this._headerEl.querySelector("[data-action=clear]");
     if (clearButton) clearButton.disabled = this._isUnconfirmedChannel(gateway, this._conversation);
     this._textarea.disabled = !enabled;
