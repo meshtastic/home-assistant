@@ -400,10 +400,14 @@ async def _setup_service_send_text_handler(
         if chat is not None and reply_id is None and not is_reaction:
             # Mesh Chat is enabled for this gateway: keep the message in the chat history and, when asked for,
             # track its delivery
-            if to in (MeshInterface.BROADCAST_ADDR, MeshInterface.BROADCAST_NUM):
+            if to == MeshInterface.BROADCAST_ADDR:
+                node_id = MeshInterface.BROADCAST_NUM
+            else:
+                node_id = int(to[1:], 16) if isinstance(to, str) else int(to)
+            if node_id == MeshInterface.BROADCAST_NUM:
                 conversation = channel_conversation(channel_index or 0)
             else:
-                conversation = node_conversation(int(to[1:], 16) if isinstance(to, str) else int(to))
+                conversation = node_conversation(node_id)
             try:
                 await chat.async_send(
                     conversation,
