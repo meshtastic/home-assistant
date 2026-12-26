@@ -580,6 +580,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._drafts = new Map(); // `${entryId}|${conversation}` -> { text, channel } that is not sent yet
     this._draftKey = null; // the conversation that the text box belongs to
     this._draftChannel = null; // the fingerprint of the channel that the text was written for
+    this._draftNotice = ""; // why the text was removed, shown until another one is typed
     this._reply = null; // { entryId, conversation, id, name, text } while a message is being answered
   }
 
@@ -1608,6 +1609,7 @@ class MeshtasticChatPanel extends HTMLElement {
       if (this._draftKey) this._drafts.set(this._draftKey, { text: this._textarea.value, channel: this._draftChannel });
       const draft = this._drafts.get(key);
       this._draftKey = key;
+      this._draftNotice = "";
       this._draftChannel = draft ? draft.channel : null;
       this._setDraft(draft ? draft.text : "");
     }
@@ -1615,7 +1617,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!channel || this._gateway().targets_loaded === false) return;
     if (this._draftChannel && this._draftChannel !== channel && this._textarea.value) {
       this._setDraft("");
-      this._showError("Another channel is in this slot now, or its name or key changed. The unsent text was removed.");
+      this._draftNotice = "Another channel is in this slot now, or its name or key changed. The unsent text was removed.";
     }
     this._draftChannel = channel;
   }
@@ -2516,8 +2518,9 @@ class MeshtasticChatPanel extends HTMLElement {
     const max = gateway ? gateway.max_bytes : 200;
     const tooLong = length > max;
 
-    this._offlineEl.hidden = !notice;
-    this._offlineEl.textContent = notice;
+    if (text) this._draftNotice = "";
+    this._offlineEl.hidden = !notice && !this._draftNotice;
+    this._offlineEl.textContent = notice || this._draftNotice;
     const clearButton = this._headerEl.querySelector("[data-action=clear]");
     if (clearButton) clearButton.disabled = this._isUnconfirmedChannel(gateway, this._conversation);
     this._textarea.disabled = !enabled;
