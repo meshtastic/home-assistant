@@ -134,7 +134,9 @@ attributes reach the recorder, backups and every API client.
 
 A channel entity stands for one channel, identified by its name and key. Messages sent through it follow the channel when
 it moves to another slot on the radio, and fail when the channel is gone. They are sent by the gateway the entity
-belongs to, unless you choose another one, which then needs to have the same channel. A renamed channel or one with a
+belongs to, unless you choose another one, which then needs to have the same channel. Between gateways the name and key
+in effect count: a secondary channel without a key uses that of the primary channel, and a channel without a name is
+named after the modem preset. A renamed channel or one with a
 new key keeps its entity as long as it stays in its slot and only one of the two changes. Without a name, only the
 primary channel can get a new key. The entity's attributes, its logbook and the messages it receives change with the
 channel after a reload or restart of the integration. When the channel is gone by then and another one has its slot, the

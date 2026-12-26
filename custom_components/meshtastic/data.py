@@ -43,6 +43,7 @@ class MeshtasticData:
     # which channel each slot had when the entities were set up, and the gateway number they were set up with;
     # gateway_node moves on when the gateway is renumbered on a reconnect
     channels: Mapping[int, ChannelIdentity] = field(default_factory=dict)
+    channels_on_air: Mapping[int, ChannelIdentity] = field(default_factory=dict)
     channels_gateway_num: int | None = None
 
 

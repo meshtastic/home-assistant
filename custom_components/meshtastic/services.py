@@ -178,6 +178,10 @@ async def async_unregister_gateway(entry: MeshtasticConfigEntry) -> None:
     _service_handlers.pop(entry.entry_id, None)
 
 
+def _from_id(call: ServiceCall) -> str:
+    return str(call.data.get(ATTR_SERVICE_DATA_FROM, "")).strip()
+
+
 async def _channel_index_on_gateway(
     client: MeshtasticApiClient, owner: MeshtasticConfigEntry | None, index: int, entity_id: str, *, any_gateway: bool
 ) -> int | None:
@@ -233,8 +237,7 @@ async def _build_default_handler(  # noqa: PLR0915
         return await _channel_index_on_gateway(client, owner, index, entity.entity_id, any_gateway=any_gateway)
 
     async def handle_service_call(call: ServiceCall) -> ServiceResponse | object:  # noqa: PLR0912
-        if ATTR_SERVICE_DATA_FROM in call.data:
-            from_id = call.data[ATTR_SERVICE_DATA_FROM]
+        if from_id := _from_id(call):
             if from_id.startswith("!"):
                 if (gateway_node.get("user") or {}).get("id") != from_id:
                     return _SERVICE_CANT_HANDLE_RESPONSE
@@ -263,8 +266,7 @@ async def _build_default_handler(  # noqa: PLR0915
                 if isinstance(channel, int) or channel.isnumeric():
                     channel_index = int(channel)
                 else:
-                    any_gateway = ATTR_SERVICE_DATA_FROM not in call.data
-                    channel_index = await _convert_entity_to_channel_index(channel, any_gateway=any_gateway)
+                    channel_index = await _convert_entity_to_channel_index(channel, any_gateway=not from_id)
                     if channel_index is None:
                         return _SERVICE_CANT_HANDLE_RESPONSE
             else:

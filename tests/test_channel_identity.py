@@ -37,6 +37,7 @@ PUBLIC = ("public", "cHVibGljLWtleS0xMjM0NQ==")
 OTHER = ("other", "b3RoZXIta2V5LTEyMzQ1Ng==")
 RENAMED = ("relatives", FAMILY[1])
 NEW_KEY = ("family", OTHER[1])
+KEYLESS = ("family", "")
 SECOND_NUM = 0x33333333
 
 
@@ -176,12 +177,18 @@ async def _set_up_second_gateway(hass: HomeAssistant, *, notify_channels: bool) 
     with patch("custom_components.meshtastic.MeshtasticApiClient", return_value=client):
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
+    client.entry = entry
     return client
 
 
 @pytest.fixture
 async def second_gateway(hass: HomeAssistant, gateway: MockConfigEntry) -> FakeClient:  # noqa: ARG001
     return await _set_up_second_gateway(hass, notify_channels=False)
+
+
+async def reload_second_gateway(hass: HomeAssistant, client: FakeClient) -> None:
+    with patch("custom_components.meshtastic.MeshtasticApiClient", return_value=client):
+        await reload(hass, client.entry)
 
 
 @pytest.fixture
@@ -292,6 +299,107 @@ async def test_a_text_from_another_gateway_without_the_channel_is_refused(
     assert error.value.translation_key == "channel_not_on_gateway"
     fake_client.send_text.assert_not_awaited()
     second_gateway.send_text.assert_not_awaited()
+
+
+DEFAULT_KEY = ("family", "AQ==")
+DEFAULT_KEY_IN_FULL = ("family", "1PG7OiApB1nwvP+rz05pAQ==")
+UNNAMED = ("", FAMILY[1])
+
+
+@pytest.mark.parametrize(
+    ("on_gateway", "on_second", "slot"),
+    [
+        ((MAIN, KEYLESS), (MAIN, KEYLESS), 1),
+        ((OTHER, KEYLESS), (MAIN, KEYLESS), None),
+        ((DEFAULT_KEY, KEYLESS), (MAIN, KEYLESS), None),
+        ((OTHER, ("family", MAIN[1])), (MAIN, KEYLESS), 1),
+        ((MAIN, KEYLESS), (OTHER, ("family", MAIN[1])), 1),
+        ((OTHER, ("family", "AA==")), (MAIN, KEYLESS), None),
+        ((MAIN, DEFAULT_KEY_IN_FULL), (OTHER, DEFAULT_KEY), 1),
+        ((MAIN, ("family", "Ag==")), (OTHER, DEFAULT_KEY), None),
+        ((MAIN, ("family", "c2hvcnQ=")), (OTHER, ("family", "c2hvcnQAAAAAAAAAAAAAAA==")), 1),
+    ],
+    ids=[
+        "same-primary",
+        "other-primary",
+        "default-primary",
+        "own-key-is-that-of-the-primary",
+        "own-key-is-that-of-the-other-primary",
+        "encryption-off",
+        "default-key-in-full",
+        "other-default-key",
+        "short-key",
+    ],
+)
+async def test_a_text_from_another_gateway_goes_out_under_the_same_key(  # noqa: PLR0913
+    hass: HomeAssistant,
+    fake_client: FakeClient,
+    second_gateway: FakeClient,
+    on_gateway: tuple[tuple[str, str], ...],
+    on_second: tuple[tuple[str, str], ...],
+    slot: int | None,
+) -> None:
+    set_channels(fake_client, *on_gateway)
+    set_channels(second_gateway, *on_second)
+    await reload_second_gateway(hass, second_gateway)
+    data = {"from": str(GATEWAY_NUM), "channel": second_gateway_entity(hass, 1), "text": "hi"}
+
+    if slot is None:
+        with pytest.raises(ServiceValidationError) as error:
+            await hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, data, blocking=True)
+        assert error.value.translation_key == "channel_not_on_gateway"
+        fake_client.send_text.assert_not_awaited()
+    else:
+        await hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, data, blocking=True)
+        assert sent_slot(fake_client) == slot
+
+
+async def test_a_disconnected_gateway_counts_with_the_key_its_channel_had(
+    hass: HomeAssistant, fake_client: FakeClient, second_gateway: FakeClient
+) -> None:
+    set_channels(fake_client, OTHER, KEYLESS)
+    set_channels(second_gateway, MAIN, KEYLESS)
+    await reload_second_gateway(hass, second_gateway)
+    second_gateway.connection_state = ConnectionState.RECONNECTING
+    data = {"from": str(GATEWAY_NUM), "channel": second_gateway_entity(hass, 1), "text": "hi"}
+
+    with pytest.raises(ServiceValidationError) as error:
+        await hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, data, blocking=True)
+
+    assert error.value.translation_key == "channel_not_on_gateway"
+    fake_client.send_text.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("preset", "is_sent"), [("LongFast", True), ("ShortFast", False)])
+async def test_an_unnamed_channel_is_named_after_the_modem_preset(
+    hass: HomeAssistant, fake_client: FakeClient, second_gateway: FakeClient, preset: str, *, is_sent: bool
+) -> None:
+    set_channels(fake_client, MAIN, UNNAMED)
+    set_channels(second_gateway, OTHER, UNNAMED)
+    fake_client.async_get_channel_ids = AsyncMock(return_value={0: "main", 1: "LongFast"})
+    second_gateway.async_get_channel_ids = AsyncMock(return_value={0: "other", 1: preset})
+    await reload_second_gateway(hass, second_gateway)
+    data = {"from": str(GATEWAY_NUM), "channel": second_gateway_entity(hass, 1), "text": "hi"}
+
+    if is_sent:
+        await hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, data, blocking=True)
+        assert sent_slot(fake_client) == 1
+    else:
+        with pytest.raises(ServiceValidationError):
+            await hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, data, blocking=True)
+        fake_client.send_text.assert_not_awaited()
+
+
+@pytest.mark.parametrize("from_id", ["", " "])
+async def test_a_blank_from_leaves_a_text_to_the_gateway_of_the_channel_entity(
+    hass: HomeAssistant, fake_client: FakeClient, second_gateway: FakeClient, from_id: str
+) -> None:
+    data = {"from": from_id, "channel": second_gateway_entity(hass, 2), "text": "hi"}
+
+    await hass.services.async_call(DOMAIN, SERVICE_SEND_TEXT, data, blocking=True)
+
+    fake_client.send_text.assert_not_awaited()
+    assert sent_slot(second_gateway) == 2
 
 
 @pytest.mark.usefixtures("gateway")

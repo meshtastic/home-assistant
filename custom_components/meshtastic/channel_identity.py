@@ -27,21 +27,61 @@ if TYPE_CHECKING:
     from .data import MeshtasticConfigEntry
 
 
+_DEFAULT_KEY = bytes.fromhex("d4f1bb3a20290759f0bcffabcf4e6901")
+_AES128_BYTES = 16
+_AES256_BYTES = 32
+
+
 class ChannelIdentity(NamedTuple):
     name: str
     key: str  # a digest, as identities are kept in the entity registry
 
+    @classmethod
+    def of(cls, name: str, key: bytes) -> ChannelIdentity:
+        return cls(name, hashlib.blake2b(key, key=b"channel_identity", digest_size=16).hexdigest())
+
+
+def _psk(channel: Mapping[str, Any]) -> bytes:
+    return base64.b64decode(channel["settings"].get("psk", ""))
+
+
+def _expanded_key(psk: bytes) -> bytes:
+    """Return the key firmware makes of a stored one: a single byte stands for a default key or none, 0 fills up."""
+    if len(psk) == 1:
+        return _DEFAULT_KEY[:-1] + bytes([(_DEFAULT_KEY[-1] + psk[0] - 1) % 256]) if psk[0] else b""
+    if not psk or len(psk) == _AES128_BYTES:
+        return psk
+    return psk.ljust(_AES128_BYTES if len(psk) < _AES128_BYTES else _AES256_BYTES, b"\0")
+
+
+async def async_channels_on_air(
+    client: MeshtasticApiClient, channels: Iterable[Mapping[str, Any]]
+) -> dict[int, ChannelIdentity]:
+    """
+    Return each enabled channel by slot with the name and key firmware uses for it, to compare it between gateways.
+
+    By the rules of ``Channels::getName`` and ``Channels::getKey``: a channel without a name is named after the modem
+    preset, and a secondary one without a key uses that of the primary channel.
+    """
+    names = await client.async_get_channel_ids()
+    enabled = [channel for channel in channels if channel["role"] != "DISABLED"]
+    primary_psk = next((_psk(channel) for channel in enabled if channel["role"] == "PRIMARY"), b"")
+    return {
+        channel["index"]: ChannelIdentity.of(
+            channel["settings"].get("name") or names.get(channel["index"], ""),
+            _expanded_key(_psk(channel) or primary_psk),
+        )
+        for channel in enabled
+    }
+
 
 def channel_identities(channels: Iterable[Mapping[str, Any]]) -> dict[int, ChannelIdentity]:
     """Return the identity of each enabled channel by slot."""
-    identities = {}
-    for channel in channels:
-        if channel["role"] == "DISABLED":
-            continue
-        settings = channel["settings"]
-        digest = hashlib.blake2b(base64.b64decode(settings.get("psk", "")), key=b"channel_identity", digest_size=16)
-        identities[channel["index"]] = ChannelIdentity(settings.get("name", ""), digest.hexdigest())
-    return identities
+    return {
+        channel["index"]: ChannelIdentity.of(channel["settings"].get("name", ""), _psk(channel))
+        for channel in channels
+        if channel["role"] != "DISABLED"
+    }
 
 
 def follow_channels(
@@ -105,16 +145,17 @@ async def async_same_channel_index(
     The entity's own gateway tells which channel that is now. When it cannot, the channel it had at setup counts.
     """
     known = owner.runtime_data.channels
-    channel = known.get(index)
+    channel = owner.runtime_data.channels_on_air.get(index)
     owner_client = owner.runtime_data.client
-    if channel is not None and owner_client.connection_state == ConnectionState.CONNECTED:
+    if index in known and owner_client.connection_state == ConnectionState.CONNECTED:
         try:
-            on_owner = channel_identities(await owner_client.async_get_channels())
+            on_owner = await owner_client.async_get_channels()
+            on_air = await async_channels_on_air(owner_client, on_owner)
         except HomeAssistantError as e:
             LOGGER.debug("Using the channel known from setup for %s: %s", entity_id, e)
         else:
-            channel = on_owner[_slot_now(index, known, on_owner)]
-    current = channel_identities(await client.async_get_channels())
+            channel = on_air[_slot_now(index, known, channel_identities(on_owner))]
+    current = await async_channels_on_air(client, await client.async_get_channels())
     slot = next((s for s, c in current.items() if c == channel), None)
     if slot is None:
         raise ServiceValidationError(
