@@ -110,7 +110,7 @@ async def test_a_direct_message_has_the_lock_in_the_logbook_on_any_channel(
     assert [(event.data["entity_id"], event.data["pki"]) for event in events] == [(entity.entity_id, True)]
 
 
-async def test_a_message_to_the_broadcast_address_goes_to_the_primary_channel(
+async def test_a_message_sent_from_a_broadcast_conversation_stays_there(
     hass: HomeAssistant,
     chat_setup: ChatSetup,  # noqa: F811
 ) -> None:
@@ -123,40 +123,41 @@ async def test_a_message_to_the_broadcast_address_goes_to_the_primary_channel(
         log_sent_message(message, destination, channel),
     )
     events = async_capture_events(hass, "meshtastic_chat_message_sent")
+    broadcast = f"node:{MeshInterface.BROADCAST_NUM}"
 
-    await chat.async_send(f"node:{MeshInterface.BROADCAST_NUM}", "hello")
+    question = await chat.async_send(broadcast, "question")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    answer = await chat.async_send(broadcast, "answer", reply_to=question["id"])
     await hass.async_block_till_done(wait_background_tasks=True)
 
-    assert [event.data["to"] for event in events] == [{"node": None, "channel": 0}]
-    assert logged == [0]
-    assert [message["text"] for message in chat.history("channel:0")] == ["hello"]
-    assert not chat.history(f"node:{MeshInterface.BROADCAST_NUM}")
+    assert [event.data["to"] for event in events] == [{"node": None, "channel": 0}] * 2
+    assert logged == [0, 0]
+    assert answer["reply_to"] == question["packet_id"]
+    assert [(message["text"], message["status"]) for message in chat.history(broadcast)] == [
+        ("question", "sent"),
+        ("answer", "sent"),
+    ]
+    assert not chat.history("channel:0")
 
 
-async def test_messages_stored_under_the_broadcast_address_move_to_the_primary_channel(
+async def test_loading_keeps_every_stored_message_where_it_is(
     hass: HomeAssistant,
     chat_setup: ChatSetup,  # noqa: F811
 ) -> None:
-    entry, chat, client = chat_setup
-    client.ack = (GATEWAY_NUM, "NONE")
-    for text in ("first", "second", "third"):
-        await chat.async_send("channel:0", text)
-        await hass.async_block_till_done(wait_background_tasks=True)
-    first, second, third = chat._conversations["channel:0"]
+    entry, chat, _ = chat_setup
+    await chat.async_send("channel:0", "hello")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    message = chat._conversations["channel:0"][0]
     broadcast = f"node:{MeshInterface.BROADCAST_NUM}"
-    second["to"] = MeshInterface.BROADCAST_NUM
-    chat._conversations = {"channel:0": [first, third], broadcast: [second]}
+    size = chat._history_size
+    chat._conversations = {
+        conversation: [{**message, "id": f"{conversation} {number}", "ts": number} for number in range(size)]
+        for conversation in ("channel:0", broadcast)
+    }
 
     chat = await async_setup_chat(hass, entry)
 
-    assert [(message["text"], message["to"]) for message in chat.history("channel:0")] == [
-        ("first", None),
-        ("second", None),
-        ("third", None),
-    ]
-    assert list(chat.summaries()) == ["channel:0"]
-
-    answer = await chat.async_send(broadcast, "answer", reply_to=second["id"])
-    await hass.async_block_till_done(wait_background_tasks=True)
-    assert answer["reply_to"] == second["packet_id"]
-    assert chat.history("channel:0")[-1]["text"] == "answer"
+    assert {conversation: summary["count"] for conversation, summary in chat.summaries().items()} == {
+        "channel:0": size,
+        broadcast: size,
+    }

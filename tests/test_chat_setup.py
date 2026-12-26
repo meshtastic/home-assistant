@@ -243,6 +243,14 @@ async def test_send_text_action_is_kept_in_chat_history(hass: HomeAssistant) -> 
     await hass.async_block_till_done()
     assert chat.history("channel:0")[-1]["text"] == "primary"
 
+    # the broadcast address can also be written as a user id
+    await hass.services.async_call(
+        DOMAIN, "send_text", {"text": "everyone", "to": "!ffffffff", "channel": "1", "ack": True}, blocking=True
+    )
+    await hass.async_block_till_done()
+    assert client.sent[-1] == {"text": "everyone", "to": BROADCAST, "channel": 1, "timeout": 60}
+    assert chat.history("channel:1")[-1]["text"] == "everyone"
+
     # without ack (the default of the action) the message is sent once, without delivery tracking
     await hass.services.async_call(
         DOMAIN, "send_text", {"text": "fire and forget", "to": str(ANNA), "channel": "2", "ack": False}, blocking=True

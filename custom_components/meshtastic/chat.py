@@ -318,7 +318,6 @@ class MeshtasticChat:
         data = await self._store.async_load()
         if data:
             self._conversations = {k: list(v) for k, v in data.get("conversations", {}).items()}
-            self._move_broadcasts_to_primary_channel()
             # messages that were still in flight when Home Assistant stopped will never be acknowledged
             for messages in self._conversations.values():
                 for message in messages:
@@ -329,15 +328,6 @@ class MeshtasticChat:
         self._unsubscribe_coordinator = self.entry.runtime_data.coordinator.async_add_listener(
             self._on_coordinator_update
         )
-
-    def _move_broadcasts_to_primary_channel(self) -> None:
-        """Move messages that were kept under the broadcast address into the channel they went to."""
-        broadcasts = self._conversations.pop(node_conversation(MeshInterface.BROADCAST_NUM), None)
-        if not broadcasts:
-            return
-        primary = channel_conversation(0)
-        messages = [*self._conversations.get(primary, []), *({**message, "to": None} for message in broadcasts)]
-        self._conversations[primary] = sorted(messages, key=lambda message: message["ts"])[-self._history_size :]
 
     async def async_unload(self) -> None:
         if self._unsubscribe:
@@ -928,9 +918,6 @@ class MeshtasticChat:
         The failed message stays in the history.
         """
         kind, target = parse_conversation(conversation)
-        if kind == CONVERSATION_NODE and target == MeshInterface.BROADCAST_NUM:
-            kind, target = CONVERSATION_CHANNEL, channel_index or 0
-            conversation = channel_conversation(target)
         prefix = self.prefix_for(user)
         full_text = self.compose(text, user)
         if not full_text:
@@ -952,6 +939,8 @@ class MeshtasticChat:
             channel_index = target
         else:
             destination = target
+            if destination == MeshInterface.BROADCAST_NUM:
+                channel_index = channel_index or 0
 
         gateway_id = self.gateway_id or 0
         long_name, short_name, user_id = self._node_names(gateway_id)
