@@ -30,6 +30,7 @@ from .api import (
 )
 from .channel_identity import ChannelIdentity, async_current_channel_index, channel_identities
 from .const import (
+    ATTR_SERVICE_DATA_ACCEPT_REPEAT,
     ATTR_SERVICE_DATA_ACK,
     ATTR_SERVICE_DATA_CHANNEL,
     ATTR_SERVICE_DATA_FROM,
@@ -577,6 +578,7 @@ class MeshtasticNodeNotify(NotifyEntity):
             ATTR_SERVICE_SEND_TEXT_DATA_TEXT: message,
             ATTR_SERVICE_DATA_TO: str(self._node_id),
             ATTR_SERVICE_DATA_ACK: True,
+            ATTR_SERVICE_DATA_ACCEPT_REPEAT: True,
         }
 
         try:

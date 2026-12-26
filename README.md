@@ -169,10 +169,13 @@ For nodes selected as part of the configuration, device triggers and device acti
 Prefer using device actions and triggers in your automation over using (service) actions.
 
 With `ack: true`, the `send_direct_message`, `broadcast_channel_message` and `send_text` actions fail when no
-acknowledgement arrives within 60 seconds or the radio reports an error. For a channel, the acknowledgement means that
-another node repeated the message. Use `ack: false`, or `continue_on_error: true` on the action, if the automation
-should go on regardless. While [Mesh Chat](#automations-and-other-chats) is enabled, `send_text` does not wait for the
-acknowledgement and the chat shows it instead, except for replies and reactions, which the chat does not record.
+acknowledgement arrives within 60 seconds or the radio reports an error. A direct message has to be acknowledged by its
+recipient; it is not enough that another node repeated it. The message may have arrived even if the action fails, because
+the acknowledgement can get lost on the way back, so sending it again can make it show up twice. For a channel, the
+acknowledgement means that another node repeated the message. Use `ack: false`, or `continue_on_error: true` on the
+action, if the automation should go on regardless. While [Mesh Chat](#automations-and-other-chats) is enabled, `send_text`
+does not wait for the acknowledgement and the chat shows it instead, except for replies and reactions, which the chat
+does not record.
 Device actions and `notify` entities never fail because of a missing acknowledgement.
 
 #### Triggers

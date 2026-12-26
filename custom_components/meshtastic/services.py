@@ -38,6 +38,7 @@ from .chat import DATA_CHAT, channel_conversation, node_conversation
 from .const import (
     ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_CHANNEL,
     ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_MESSAGE,
+    ATTR_SERVICE_DATA_ACCEPT_REPEAT,
     ATTR_SERVICE_DATA_ACK,
     ATTR_SERVICE_DATA_CHANNEL,
     ATTR_SERVICE_DATA_FROM,
@@ -72,6 +73,7 @@ SERVICE_SEND_TEXT_SCHEMA = vol.Schema(
         vol.Optional(ATTR_SERVICE_DATA_FROM): cv.string,
         vol.Optional(ATTR_SERVICE_DATA_CHANNEL): cv.string,
         vol.Required(ATTR_SERVICE_DATA_ACK, default=False): cv.boolean,
+        vol.Optional(ATTR_SERVICE_DATA_ACCEPT_REPEAT, default=False): cv.boolean,
         vol.Optional(ATTR_SERVICE_SEND_TEXT_DATA_SENT_BY): vol.All(cv.string, vol.Length(max=CHAT_SENT_BY_MAX_LENGTH)),
         vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): _REPLY_ID_SCHEMA,
         vol.Optional(ATTR_SERVICE_DATA_IS_REACTION, default=False): cv.boolean,
@@ -83,6 +85,7 @@ SERVICE_SEND_DIRECT_MESSAGE_SCHEMA = vol.Schema(
         vol.Required(ATTR_SERVICE_DATA_TO): cv.string,
         vol.Required(ATTR_SERVICE_SEND_DIRECT_MESSAGE_DATA_MESSAGE): cv.string,
         vol.Required(ATTR_SERVICE_DATA_ACK, default=True): cv.boolean,
+        vol.Optional(ATTR_SERVICE_DATA_ACCEPT_REPEAT, default=False): cv.boolean,
         vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): _REPLY_ID_SCHEMA,
         vol.Optional(ATTR_SERVICE_DATA_IS_REACTION, default=False): cv.boolean,
     }
@@ -383,6 +386,7 @@ async def _setup_service_send_direct_message_handler(
             want_ack=call.data[ATTR_SERVICE_DATA_ACK],
             reply_id=call.data.get(ATTR_SERVICE_DATA_REPLY_ID, None),
             is_reaction=call.data.get(ATTR_SERVICE_DATA_IS_REACTION, False),
+            accept_repeat=call.data[ATTR_SERVICE_DATA_ACCEPT_REPEAT],
         )
         _require_sent(sent=sent)
         return None
@@ -508,6 +512,7 @@ async def _setup_service_send_text_handler(
             want_ack=call.data[ATTR_SERVICE_DATA_ACK],
             reply_id=call.data.get(ATTR_SERVICE_DATA_REPLY_ID, None),
             is_reaction=call.data.get(ATTR_SERVICE_DATA_IS_REACTION, False),
+            accept_repeat=call.data[ATTR_SERVICE_DATA_ACCEPT_REPEAT],
         )
         _require_sent(sent=sent)
 

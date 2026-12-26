@@ -341,8 +341,15 @@ class ClientApiConnection:
         packet_id: int | None = None,
         out_callback: Callable[[Packet], Awaitable[None]] | None = None,
         ack_callback: Callable[[Packet[mesh_pb2.Routing]], Awaitable[None]] | None = None,
+        ack_from: int | None = None,
         response_callback: Callable[[Packet], Awaitable[None]] | None = None,
     ) -> Packet | None:
+        """
+        Send a packet, and with ``ack`` or ``want_response`` wait for the answer to it.
+
+        With ``ack_from`` only that node can acknowledge it. The radio also acknowledges a packet itself, once it
+        hears another node repeat it. An error ends the wait whoever reports it.
+        """
         mesh_packet = mesh_pb2.MeshPacket()
         if channel_index is not None:
             mesh_packet.channel = channel_index
@@ -381,16 +388,18 @@ class ClientApiConnection:
             want_response=want_response,
             out_callback=out_callback,
             ack_callback=ack_callback,
+            ack_from=ack_from,
             response_callback=response_callback,
         )
 
-    async def _send_await_response(
+    async def _send_await_response(  # noqa: PLR0913
         self,
         to_radio: mesh_pb2.ToRadio,
         *,
         want_response: bool = False,
         out_callback: Callable[[Packet], Awaitable[None]] | None = None,
         ack_callback: Callable[[Packet[mesh_pb2.Routing]], Awaitable[None]] | None = None,
+        ack_from: int | None = None,
         response_callback: Callable[[Packet], Awaitable[None]] | None = None,
     ) -> Packet | None:
         ack_packet = None
@@ -421,6 +430,9 @@ class ClientApiConnection:
                         await ack_callback(ack_packet)
                     except Exception:
                         self._logger.debug("Ack callback failed", exc_info=True)
+                is_error = packet.app_payload.error_reason != mesh_pb2.Routing.Error.NONE
+                if ack_from not in (None, packet.from_id) and not is_error:
+                    continue
             else:
                 self._logger.debug("Received response")
                 response_packet = packet
@@ -433,11 +445,7 @@ class ClientApiConnection:
             if want_response and response_packet is None:
                 continue
 
-            if want_response:
-                if response_packet is None:
-                    continue
-                return response_packet
-            return ack_packet
+            return response_packet if want_response else ack_packet
 
         return None
 

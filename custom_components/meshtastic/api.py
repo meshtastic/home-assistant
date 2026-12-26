@@ -487,12 +487,16 @@ class MeshtasticApiClient:
         packet_id: int | None = None,
         reply_id: int | None = None,
         is_reaction: bool = False,
+        accept_repeat: bool = False,
     ) -> bool:
         """
         Send a text message, and with ``want_ack`` wait for its acknowledgement.
 
         ``reply_id`` marks it as the answer to the packet with that id, ``packet_id`` (see ``new_packet_id``)
         fixes the id of the new packet.
+
+        A direct message has to be acknowledged by its recipient, unless ``accept_repeat`` says that it is enough
+        when another node repeats it, as for a channel message.
 
         Returns False when the radio did not take the message in time. Raises MeshtasticApiNoAckError when the
         requested acknowledgement did not come or reports an error. A message that the radio may have taken counts
@@ -501,6 +505,7 @@ class MeshtasticApiClient:
         if packet_id is None:
             packet_id = self.new_packet_id()
         handed_over = False
+        is_repeated = False
         ack_timeout = CHAT_ACK_TIMEOUT if want_ack else SEND_TEXT_TIMEOUT
 
         async def _on_message_sent(packet: Packet) -> None:
@@ -517,6 +522,10 @@ class MeshtasticApiClient:
                 is_reaction=is_reaction,
             )
 
+        async def _on_ack(_: Packet[mesh_pb2.Routing]) -> None:
+            nonlocal is_repeated
+            is_repeated = True
+
         try:
             ack_packet = await self._send_text_message(
                 ack_timeout,
@@ -528,11 +537,18 @@ class MeshtasticApiClient:
                 reply_id=reply_id,
                 is_reaction=is_reaction,
                 on_message_sent=_on_message_sent,
+                on_ack=_on_ack,
+                ack_from_recipient=not accept_repeat,
             )
         except TimeoutError as e:
             is_sent = handed_over or self.is_write_interrupted(packet_id)
             if is_sent and want_ack:
-                msg = f"nothing arrived within {ack_timeout} seconds"
+                msg = (
+                    f"another node repeated it, but the recipient did not confirm it within {ack_timeout} seconds. "
+                    "It may still have arrived"
+                    if is_repeated
+                    else f"nothing arrived within {ack_timeout} seconds"
+                )
                 raise MeshtasticApiNoAckError(msg) from e
             return is_sent
         except Exception as e:

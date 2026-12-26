@@ -2642,12 +2642,16 @@ class MeshInterface:
         reply_id: int | None = None,
         is_reaction: bool = False,
         on_message_sent: Callable[[Packet], Awaitable[None]] | None = None,
+        on_ack: Callable[[Packet[mesh_pb2.Routing]], Awaitable[None]] | None = None,
+        ack_from_recipient: bool = False,
     ) -> Packet | None:
         """
         Send a text message.
 
         ``reply_id`` is the id of the packet it answers; ``packet_id`` lets the caller choose the id of the new
-        packet (see ``generate_packet_id``) to refer to it before it is acknowledged.
+        packet (see ``generate_packet_id``) to refer to it before it is acknowledged. ``ack_from_recipient`` waits
+        for the recipient of a direct message to acknowledge it; ``on_ack`` is called for every acknowledgement,
+        also for one that only shows that another node repeated the message.
         """
         if isinstance(destination, MeshNode):
             to_node = destination.id
@@ -2691,11 +2695,13 @@ class MeshInterface:
                     msg = f"Channel #{channel_index} is disabled"
                     raise ValueError(msg)
 
-            assert self._connected_node_info is not None  # noqa: S101  # dereferenced in the call below
+            assert self._connected_node_info is not None  # noqa: S101  # dereferenced on the next line
+            own_node = self._connected_node_info.my_node_num
+            has_recipient = to_node not in (self.BROADCAST_NUM, own_node)
             return await self._connection.send_mesh_packet(
                 channel_index=channel_index,
                 to_node=to_node,
-                from_node=self._connected_node_info.my_node_num,
+                from_node=own_node,
                 message=text.encode("utf-8"),
                 port_num=portnums_pb2.PortNum.TEXT_MESSAGE_APP,
                 priority=priority or (MeshPacket.Priority.RELIABLE if want_ack else MeshPacket.Priority.DEFAULT),
@@ -2706,6 +2712,8 @@ class MeshInterface:
                 reply_id=reply_id,
                 emoji=is_reaction,
                 out_callback=out_callback,
+                ack_callback=on_ack,
+                ack_from=to_node if ack_from_recipient and has_recipient else None,
             )
 
     def is_write_interrupted(self, packet_id: int) -> bool:

@@ -17,6 +17,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.meshtastic import api
+from custom_components.meshtastic.aiomeshtastic import MeshInterface
 from custom_components.meshtastic.aiomeshtastic.errors import MeshtasticError
 from custom_components.meshtastic.aiomeshtastic.packet import Packet
 from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2
@@ -32,9 +33,11 @@ from custom_components.meshtastic.entity import GatewayChannelEntity
 from custom_components.meshtastic.notify import MeshtasticChannelNotify, MeshtasticNodeNotify
 
 from .conftest import GATEWAY_NUM, PEER_NUM, FakeClient
-from .test_interface_reboot import FakeRadio
+from .test_interface_reboot import FakeRadio, node_packet
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from homeassistant.core import HomeAssistant, ServiceCall
     from pytest_homeassistant.common import MockConfigEntry
 
@@ -160,6 +163,102 @@ async def test_a_message_the_radio_may_have_taken_is_not_reported_as_unsent(
     assert await client.send_text("hi", want_ack=False, packet_id=packet_id) is True
 
 
+OTHER_NUM = 0x33333333
+NONE = mesh_pb2.Routing.Error.NONE
+
+
+class MeshRadio(FakeRadio):
+    """Radio on a mesh: it passes on the prepared acknowledgements of a text, each a sender and an error."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        my_info = mesh_pb2.FromRadio()
+        my_info.my_info.my_node_num = GATEWAY_NUM
+        self.config_stream_packets = [[my_info, node_packet(GATEWAY_NUM, "Gateway"), node_packet(PEER_NUM, "Peer")]]
+        self.acks: list[tuple[int, mesh_pb2.Routing.Error.ValueType]] = []
+
+    async def _send_packet(self, packet: bytes) -> bool:
+        to_radio = mesh_pb2.ToRadio.FromString(packet)
+        if not to_radio.HasField("packet"):
+            return await super()._send_packet(packet)
+        for sender, error in self.acks:
+            ack = mesh_pb2.FromRadio()
+            setattr(ack.packet, "from", sender)
+            ack.packet.decoded.portnum = portnums_pb2.PortNum.ROUTING_APP
+            ack.packet.decoded.payload = mesh_pb2.Routing(error_reason=error).SerializeToString()
+            ack.packet.decoded.request_id = to_radio.packet.id
+            self.receive(ack)
+        return True
+
+
+@pytest.fixture
+async def mesh_radio(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[MeshRadio]:
+    monkeypatch.setattr(api, "CHAT_ACK_TIMEOUT", 0.2)
+    radio = MeshRadio()
+    interface = MeshInterface(connection=radio, enable_mqtt_proxy=False)
+    await interface.start()
+    await asyncio.wait_for(interface.connected_node_ready(), 2)
+    radio.client = MeshtasticApiClient.__new__(MeshtasticApiClient)
+    radio.client._interface = interface
+    radio.client._publish_event_text_message_out = AsyncMock()
+    yield radio
+    await interface.stop()
+
+
+@pytest.mark.parametrize("sender", [GATEWAY_NUM, OTHER_NUM])
+async def test_a_repeated_direct_message_waits_for_its_recipient(mesh_radio: MeshRadio, sender: int) -> None:
+    mesh_radio.acks = [(sender, NONE)]
+
+    with pytest.raises(MeshtasticApiNoAckError) as error:
+        await mesh_radio.client.send_text("hi", PEER_NUM, want_ack=True)
+
+    assert "the recipient did not confirm" in error.value.translation_placeholders["error"]
+
+
+@pytest.mark.parametrize("acks", [[(PEER_NUM, NONE)], [(GATEWAY_NUM, NONE), (PEER_NUM, NONE)]])
+async def test_a_direct_message_confirmed_by_its_recipient_is_sent(mesh_radio: MeshRadio, acks: Any) -> None:
+    mesh_radio.acks = acks
+
+    assert await mesh_radio.client.send_text("hi", PEER_NUM, want_ack=True) is True
+
+
+async def test_an_error_after_a_repeat_ends_the_wait(mesh_radio: MeshRadio) -> None:
+    mesh_radio.acks = [(GATEWAY_NUM, NONE), (GATEWAY_NUM, mesh_pb2.Routing.Error.MAX_RETRANSMIT)]
+
+    with pytest.raises(MeshtasticApiNoAckError) as error:
+        await mesh_radio.client.send_text("hi", PEER_NUM, want_ack=True)
+
+    assert "MAX_RETRANSMIT" in error.value.translation_placeholders["error"]
+
+
+async def test_nothing_heard_does_not_claim_a_repeat(mesh_radio: MeshRadio) -> None:
+    with pytest.raises(MeshtasticApiNoAckError) as error:
+        await mesh_radio.client.send_text("hi", PEER_NUM, want_ack=True)
+
+    assert error.value.translation_placeholders["error"] == "nothing arrived within 0.2 seconds"
+
+
+@pytest.mark.parametrize("destination", [MeshInterface.BROADCAST_ADDR, MeshInterface.BROADCAST_NUM, GATEWAY_NUM])
+async def test_a_message_without_another_recipient_needs_no_other_acknowledgement(
+    mesh_radio: MeshRadio, destination: int | str
+) -> None:
+    mesh_radio.acks = [(GATEWAY_NUM, NONE)]
+
+    assert await mesh_radio.client.send_text("hi", destination, want_ack=True) is True
+
+
+async def test_a_repeat_is_enough_for_a_sender_that_accepts_it(mesh_radio: MeshRadio) -> None:
+    mesh_radio.acks = [(GATEWAY_NUM, NONE)]
+
+    assert await mesh_radio.client.send_text("hi", PEER_NUM, want_ack=True, accept_repeat=True) is True
+
+
+async def test_mesh_chat_still_learns_of_a_repeat(mesh_radio: MeshRadio) -> None:
+    mesh_radio.acks = [(GATEWAY_NUM, NONE), (PEER_NUM, NONE)]
+
+    assert await mesh_radio.client.send_text_with_ack("hi", PEER_NUM) == (GATEWAY_NUM, "NONE")
+
+
 async def test_a_text_without_ack_only_reports_whether_it_was_sent() -> None:
     assert await api_client(return_value=None).send_text("hi") is True
     assert await api_client(side_effect=TimeoutError).send_text("hi") is False
@@ -207,6 +306,33 @@ async def test_a_send_action_fails_when_the_radio_took_no_message(
     assert error.value.translation_key == "message_not_sent"
 
 
+@pytest.mark.parametrize("action", [SERVICE_SEND_TEXT, SERVICE_SEND_DIRECT_MESSAGE])
+async def test_a_send_action_does_not_accept_a_repeat(
+    hass: HomeAssistant, fake_client: FakeClient, entry: MockConfigEntry, action: str
+) -> None:
+    fake_client.send_text = AsyncMock(return_value=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+
+    await call_send_action(hass, entry, action, ack=True)
+
+    assert fake_client.send_text.await_args.kwargs["accept_repeat"] is False
+
+
+async def test_a_node_notify_entity_accepts_a_repeat(
+    hass: HomeAssistant, fake_client: FakeClient, entry: MockConfigEntry
+) -> None:
+    fake_client.send_text = AsyncMock(return_value=True)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    node = MeshtasticNodeNotify(node_id=PEER_NUM, entity_name="Peer")
+    node.hass = hass
+
+    await node.async_send_message("hi")
+
+    assert fake_client.send_text.await_args.kwargs["accept_repeat"] is True
+
+
 async def test_a_device_action_does_not_depend_on_the_acknowledgement(
     hass: HomeAssistant, fake_client: FakeClient, entry: MockConfigEntry
 ) -> None:
@@ -221,6 +347,7 @@ async def test_a_device_action_does_not_depend_on_the_acknowledgement(
     )
 
     fake_client.send_text.assert_awaited_once()
+    assert fake_client.send_text.await_args.kwargs["accept_repeat"] is True
 
 
 async def test_notify_entities_do_not_depend_on_the_acknowledgement_or_send_twice(hass: HomeAssistant) -> None:

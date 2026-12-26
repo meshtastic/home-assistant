@@ -18,6 +18,7 @@ from homeassistant.helpers.typing import ConfigType, TemplateVarsType, VolDictTy
 from .aiomeshtastic.interface import TelemetryType
 from .api import MeshtasticApiNoAckError
 from .const import (
+    ATTR_SERVICE_DATA_ACCEPT_REPEAT,
     ATTR_SERVICE_DATA_ACK,
     ATTR_SERVICE_DATA_TO,
     ATTR_SERVICE_REQUEST_TELEMETRY_DATA_TYPE,
@@ -107,6 +108,7 @@ async def async_call_action_from_config(
             ATTR_SERVICE_SEND_DIRECT_MESSAGE_DATA_MESSAGE: rendered_message,
             ATTR_SERVICE_DATA_TO: config[CONF_DEVICE_ID],
             ATTR_SERVICE_DATA_ACK: True,
+            ATTR_SERVICE_DATA_ACCEPT_REPEAT: True,
         }
 
         try:

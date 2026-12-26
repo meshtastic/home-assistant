@@ -130,6 +130,7 @@ class FakeClient:
         packet_id: int | None = None,
         reply_id: int | None = None,
         is_reaction: bool = False,  # noqa: ARG002
+        accept_repeat: bool = False,  # noqa: ARG002
     ) -> bool:
         self.sent.append({"text": text, "to": destination_id, "channel": channel_index, "ack": want_ack})
         self.sent_ids.append((packet_id, reply_id))
