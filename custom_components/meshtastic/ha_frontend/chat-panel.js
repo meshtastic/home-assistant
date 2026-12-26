@@ -572,6 +572,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._loadError = null;
     this._onReady = null;
     this._details = null; // { kind: "node" | "channel", id, data, error, loading, busy, results }
+    this._creating = new Map(); // entry_id -> the details of the new channel that the gateway is still creating
     this._telemetryType = TELEMETRY_TYPES[0][0];
     this._mapCard = null;
     this._mapStates = null;
@@ -1152,9 +1153,8 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!gateway || !gateway.can_manage_channels || !free.length) return;
     const open = this._details;
     const isOpen = open && open.kind === "new-channel" && open.entryId === gateway.entry_id;
-    if (isOpen && open.busy) return;
     this._hideTooltip();
-    this._details = {
+    this._details = this._creating.get(gateway.entry_id) || {
       kind: "new-channel",
       id: isOpen && free.includes(open.id) ? open.id : free[0],
       entryId: gateway.entry_id,
@@ -1447,7 +1447,12 @@ class MeshtasticChatPanel extends HTMLElement {
           .join("\n")}\n\nThe gateway applies them immediately.`;
     // eslint-disable-next-line no-alert
     if (!window.confirm(prompt)) return;
-    await this._applyChannel(message, details, creating ? "Creating…" : "Saving…");
+    if (creating) this._creating.set(gateway.entry_id, details);
+    try {
+      await this._applyChannel(message, details, creating ? "Creating…" : "Saving…");
+    } finally {
+      if (creating) this._creating.delete(gateway.entry_id);
+    }
   }
 
   async _disableChannel() {
