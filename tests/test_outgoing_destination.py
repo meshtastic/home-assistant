@@ -50,9 +50,7 @@ class _Connection(ClientApiConnection):
 async def test_event_names_where_the_message_went(
     hass: HomeAssistant, destination: dict[str, Any], to: dict[str, int | None]
 ) -> None:
-    connection = _Connection.__new__(_Connection)
-    connection._current_packet_id = None
-    interface = MeshInterface(connection=connection)
+    interface = MeshInterface(connection=_Connection())
     interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM)
     interface._connected_node_channels = [
         channel_pb2.Channel(index=0, role=channel_pb2.Channel.Role.PRIMARY),
