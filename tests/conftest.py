@@ -98,6 +98,9 @@ class FakeClient:
     def get_nodes_view(self) -> Mapping[int, Mapping[str, Any]]:
         return MappingProxyType({node_id: MappingProxyType(node) for node_id, node in self.nodes.items()})
 
+    def get_node_view(self, node_id: int) -> Mapping[str, Any]:
+        return MappingProxyType(self.nodes.get(node_id, {}))
+
     async def async_get_all_nodes(self) -> dict[int, dict[str, Any]]:
         return dict(self.nodes)
 

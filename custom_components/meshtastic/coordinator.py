@@ -331,7 +331,7 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
 
     def _stored_marks(self, node_id: int) -> dict[str, Any]:
         """Return the node's marks and channel as last recorded; its event leaves out a cleared mark and channel 0."""
-        stored = self.config_entry.runtime_data.client.get_nodes_view().get(node_id, {})
+        stored = self.config_entry.runtime_data.client.get_node_view(node_id)
         return {name: stored[name] for name in node_info_defaults() if name in stored}
 
     @meshtastic_api_event_callback
