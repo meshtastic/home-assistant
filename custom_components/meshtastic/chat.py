@@ -917,6 +917,7 @@ class MeshtasticChat:
         could not be sent, like sending without the chat does; the delivery itself still runs in the background.
         The failed message stays in the history.
         """
+        requested_conversation = conversation
         kind, target = parse_conversation(conversation)
         if kind == CONVERSATION_NODE and target == MeshInterface.BROADCAST_NUM:
             kind, target = CONVERSATION_CHANNEL, channel_index or 0
@@ -932,7 +933,9 @@ class MeshtasticChat:
 
         quoted = None
         if reply_to is not None:
-            quoted = self._find_message(conversation, message_id=reply_to)
+            quoted = self._find_message(requested_conversation, message_id=reply_to) or self._find_message(
+                conversation, message_id=reply_to
+            )
             if quoted is None or quoted.get("packet_id") is None:
                 msg = "The message to reply to is not available"
                 raise vol.Invalid(msg)

@@ -130,3 +130,22 @@ async def test_a_message_to_the_broadcast_address_goes_to_the_primary_channel(
     assert logged == [0]
     assert [message["text"] for message in chat.history("channel:0")] == ["hello"]
     assert not chat.history(f"node:{MeshInterface.BROADCAST_NUM}")
+
+
+@pytest.mark.parametrize("stored_in", [f"node:{MeshInterface.BROADCAST_NUM}", "channel:0"])
+async def test_a_reply_through_the_broadcast_address_finds_the_message(
+    hass: HomeAssistant,
+    chat_setup: ChatSetup,  # noqa: F811
+    stored_in: str,
+) -> None:
+    _, chat, client = chat_setup
+    client.ack = (GATEWAY_NUM, "NONE")
+    quoted = await chat.async_send("channel:0", "question")
+    await hass.async_block_till_done(wait_background_tasks=True)
+    chat._conversations[stored_in] = chat._conversations.pop("channel:0")
+
+    answer = await chat.async_send(f"node:{MeshInterface.BROADCAST_NUM}", "answer", reply_to=quoted["id"])
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert answer["reply_to"] == quoted["packet_id"]
+    assert chat.history("channel:0")[-1]["text"] == "answer"
