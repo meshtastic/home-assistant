@@ -1038,7 +1038,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     }
                 )
 
-            self.options[CONF_OPTION_FILTER_NODES] = updated_filter_node_option
+            options = {**self.options, CONF_OPTION_FILTER_NODES: updated_filter_node_option}
             for section in (
                 CONF_OPTION_NOTIFY_PLATFORM,
                 CONF_OPTION_WEB_CLIENT,
@@ -1046,14 +1046,16 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 CONF_OPTION_CHAT,
             ):
                 if section in user_input:
-                    self.options[section] = user_input[section]
+                    options[section] = user_input[section]
 
             if user_input.get(CONF_OPTION_ADD_ANOTHER_NODE, False):
+                self.options = options
                 return await self.async_step_init()
 
-            if await validate_tcp_proxy_port(self.hass, self.config_entry, user_input):
-                return self.async_create_entry(title="", data=self.options)
+            if await validate_tcp_proxy_port(self.hass, self.config_entry, options):
+                return self.async_create_entry(title="", data=options)
 
+            self.options = options
             errors["base"] = "option_invalid"
             errors["tcp_proxy"] = "port_in_use"
             already_selected_node_ids = [el["id"] for el in updated_filter_node_option]

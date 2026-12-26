@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
@@ -86,3 +87,35 @@ async def test_a_port_in_use_keeps_all_edits(hass: HomeAssistant, gateway: MockC
         "nodes": [GATEWAY_NUM, PEER_NUM],
         "tcp_proxy": proxy,
     }
+
+
+async def test_overlapping_submissions_save_the_one_that_was_checked(
+    hass: HomeAssistant, gateway: MockConfigEntry
+) -> None:
+    options = hass.config_entries.options
+    flow_id = (await options.async_init(gateway.entry_id))["flow_id"]
+    checked = asyncio.Event()
+
+    async def only_port_4999_is_free(_hass: HomeAssistant, _entry: MockConfigEntry, data: dict[str, Any]) -> bool:
+        if data["tcp_proxy"]["port"] != 4999:
+            return False
+        await checked.wait()
+        return True
+
+    with (
+        patch("custom_components.meshtastic.config_flow.validate_tcp_proxy_port", only_port_4999_is_free),
+        patch.object(hass.config_entries, "async_reload", AsyncMock()),
+    ):
+        free = {"nodes": [str(GATEWAY_NUM)], **SECTIONS}
+        first = hass.async_create_task(options.async_configure(flow_id, free))
+        await asyncio.sleep(0)
+        proxy = {**SECTIONS["tcp_proxy"], "port": 5000}
+        second = await options.async_configure(flow_id, {**free, "tcp_proxy": proxy})
+        assert second["errors"]["tcp_proxy"] == "port_in_use"
+        assert shown(second)["tcp_proxy"] == proxy
+
+        checked.set()
+        assert (await first)["type"] is FlowResultType.CREATE_ENTRY
+        await hass.async_block_till_done()
+
+    assert gateway.options["tcp_proxy"] == SECTIONS["tcp_proxy"]
