@@ -28,6 +28,7 @@ from .api import (
     MeshtasticApiClientError,
 )
 from .const import CONF_OPTION_FILTER_NODES, DOMAIN, LOGGER
+from .field_metadata import is_placeholder_user
 
 if TYPE_CHECKING:
     from collections.abc import MutableMapping
@@ -276,6 +277,12 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         if pending is not None and pending > (node.get("lastHeard") or 0):
             node["lastHeard"] = pending
 
+    def _keep_placeholder_user(self, node_id: int, node: MutableMapping[str, Any]) -> None:
+        """Keep a made-up user recognizable: its event leaves out the hwModel UNSET that tells it from a real one."""
+        stored = self.config_entry.runtime_data.client.get_node_view(node_id).get("user", {})
+        if is_placeholder_user(stored):
+            node["user"] = dict(stored)
+
     @meshtastic_api_event_callback
     async def _api_packet(self, node_id: int, data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
         """
@@ -335,6 +342,7 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         merged = {**existing, **node_data}
         self._preserve_last_heard(existing, merged)
         self._apply_pending_receipt(node_id, merged)
+        self._keep_placeholder_user(node_id, merged)
         if self.data.get(node_id) != merged:
             data = deepcopy(self.data)
             data[node_id] = merged

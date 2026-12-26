@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from functools import cache
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from .aiomeshtastic.protobuf import channel_pb2, config_pb2, field_metadata_pb2, localonly_pb2
 
@@ -82,6 +82,18 @@ def sensitive_json_names() -> frozenset[str]:
         )
         for name in _sensitive_json_names(descriptor, seen)
     )
+
+
+def is_placeholder_user(user: Mapping[str, Any]) -> bool:
+    """Return whether the user was made up for a node that has not introduced itself; only that spells out UNSET."""
+    return user.get("hwModel") == "UNSET"
+
+
+def node_role(user: Mapping[str, Any]) -> str | None:
+    """Return the role of a node, None if not known yet; the default one, Client, is left out by protobuf."""
+    if user.get("role"):
+        return cast("str", user["role"])
+    return "CLIENT" if user and not is_placeholder_user(user) else None
 
 
 @cache

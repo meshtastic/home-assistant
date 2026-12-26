@@ -79,6 +79,7 @@ from .const import (
     MeshtasticDomainMessageLogEventData,
 )
 from .entity import GatewayChannelEntity, GatewayDirectMessageEntity
+from .field_metadata import node_role
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -524,7 +525,7 @@ class MeshtasticChat:
                     "num": node_id,
                     **_user_fields(node_id, user),
                     "hw_model": user.get("hwModel"),
-                    "role": user.get("role"),
+                    "role": node_role(user),
                     "last_heard": node.get("lastHeard"),
                     "hops_away": node.get("hopsAway"),
                     "snr": node.get("snr"),
@@ -595,7 +596,7 @@ class MeshtasticChat:
             "num": node_id,
             **_user_fields(node_id, user),
             "hw_model": user.get("hwModel"),
-            "role": user.get("role"),
+            "role": node_role(user),
             "is_licensed": bool(user.get("isLicensed", False)),
             "has_public_key": bool(user.get("publicKey")),
             "favorite": bool(node.get("isFavorite", False)),
