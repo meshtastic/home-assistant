@@ -986,7 +986,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         self.saved_node_ids: set[int] = set()
 
     def _use_saved_nodes(self) -> None:
-        """Start from the selection that is saved now, which setup may change while the form is open."""
+        """Start from the saved selection, which setup may change while the form is open."""
         nodes = deepcopy(list(self.config_entry.options.get(CONF_OPTION_FILTER_NODES, [])))
         self.options = {**self.options, CONF_OPTION_FILTER_NODES: nodes}
         self.saved_node_ids = {el["id"] for el in nodes}
@@ -1020,6 +1020,17 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         all_nodes = {str(k): v.get("user", {}).get("longName") or str(k) for k, v in self.nodes.items()}
 
         if user_input is not None:
+            chosen_nodes = {
+                el["id"]: el
+                for el in previous_options[CONF_OPTION_FILTER_NODES]
+                if str(el["id"]) in user_input[CONF_OPTION_FILTER_NODES]
+            }
+            if user_input.get(CONF_OPTION_NODE):
+                # Add the new node
+                node_id = int(user_input[CONF_OPTION_NODE])
+                name = self.nodes.get(node_id, {}).get("user", {}).get("longName") or str(node_id)
+                chosen_nodes[node_id] = {"id": node_id, "name": name}
+
             add_another_node = user_input.get(CONF_OPTION_ADD_ANOTHER_NODE, False)
             if not add_another_node and not await validate_tcp_proxy_port(self.hass, self.config_entry, user_input):
                 errors["base"] = "option_invalid"
@@ -1033,28 +1044,18 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             )
             self.options = {**previous_options, **{key: user_input[key] for key in sections if key in user_input}}
 
-            saved_nodes = {el["id"]: el for el in self.config_entry.options.get(CONF_OPTION_FILTER_NODES, [])}
-            if saved_nodes.keys() != previous_node_ids:
+            self._use_saved_nodes()
+            if self.saved_node_ids != previous_node_ids:
                 errors["base"] = "nodes_changed"
-                self._use_saved_nodes()
-            else:
-                updated_filter_node_option = [
-                    deepcopy(saved_nodes.get(el["id"], el))
-                    for el in self.options[CONF_OPTION_FILTER_NODES]
-                    if str(el["id"]) in user_input[CONF_OPTION_FILTER_NODES]
-                ]
-                if user_input.get(CONF_OPTION_NODE):
-                    # Add the new node
-                    updated_filter_node_option.append(
-                        {
-                            "id": int(user_input[CONF_OPTION_NODE]),
-                            "name": (
-                                self.nodes[int(user_input[CONF_OPTION_NODE])].get("user", {}).get("longName")
-                                or str(user_input[CONF_OPTION_NODE])
-                            ),
-                        }
-                    )
-                self.options[CONF_OPTION_FILTER_NODES] = updated_filter_node_option
+            self.options[CONF_OPTION_FILTER_NODES] = [
+                el
+                for el in self.options[CONF_OPTION_FILTER_NODES]
+                if el["id"] in chosen_nodes or el["id"] not in previous_node_ids
+            ] + [
+                el
+                for node_id, el in chosen_nodes.items()
+                if node_id not in previous_node_ids and node_id not in self.saved_node_ids
+            ]
 
             if not errors and not add_another_node:
                 return self.async_create_entry(title="", data=self.options)
