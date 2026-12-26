@@ -10,12 +10,15 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant.common import async_capture_events
 
 from custom_components.meshtastic.aiomeshtastic.connection import ClientApiConnection
 from custom_components.meshtastic.aiomeshtastic.interface import MeshInterface
 from custom_components.meshtastic.aiomeshtastic.protobuf import channel_pb2, mesh_pb2
 from custom_components.meshtastic.api import MeshtasticApiClient
+from custom_components.meshtastic.const import DOMAIN, EVENT_MESHTASTIC_DOMAIN_MESSAGE_LOG
+from custom_components.meshtastic.entity import GatewayDirectMessageEntity
 
 from .conftest import GATEWAY_NUM, PEER_NUM
 from .test_chat import ANNA, chat_setup  # noqa: F401
@@ -88,6 +91,24 @@ async def test_a_direct_message_on_a_channel_stays_a_direct_message(
     assert logged == [SimpleNamespace(text="hello", destination=ANNA, channel=1)]
 
 
+@pytest.mark.parametrize("channel_index", [None, 1])
+async def test_a_direct_message_has_the_lock_in_the_logbook_on_any_channel(
+    hass: HomeAssistant,
+    chat_setup: ChatSetup,  # noqa: F811
+    channel_index: int | None,
+) -> None:
+    entry, chat, client = chat_setup
+    client.ack = (ANNA, "NONE")
+    unique_id = GatewayDirectMessageEntity.build_unique_id(entry.entry_id, chat.gateway_id)
+    entity = er.async_get(hass).async_get_or_create(DOMAIN, DOMAIN, unique_id)
+    events = async_capture_events(hass, EVENT_MESHTASTIC_DOMAIN_MESSAGE_LOG)
+
+    await chat.async_send(f"node:{ANNA}", "hello", channel_index=channel_index)
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert [(event.data["entity_id"], event.data["pki"]) for event in events] == [(entity.entity_id, True)]
+
+
 async def test_a_message_to_the_broadcast_address_goes_to_the_primary_channel(
     hass: HomeAssistant,
     chat_setup: ChatSetup,  # noqa: F811
@@ -107,3 +128,5 @@ async def test_a_message_to_the_broadcast_address_goes_to_the_primary_channel(
 
     assert [event.data["to"] for event in events] == [{"node": None, "channel": 0}]
     assert logged == [0]
+    assert [message["text"] for message in chat.history("channel:0")] == ["hello"]
+    assert not chat.history(f"node:{MeshInterface.BROADCAST_NUM}")

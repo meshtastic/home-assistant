@@ -918,6 +918,9 @@ class MeshtasticChat:
         The failed message stays in the history.
         """
         kind, target = parse_conversation(conversation)
+        if kind == CONVERSATION_NODE and target == MeshInterface.BROADCAST_NUM:
+            kind, target = CONVERSATION_CHANNEL, channel_index or 0
+            conversation = channel_conversation(target)
         prefix = self.prefix_for(user)
         full_text = self.compose(text, user)
         if not full_text:
@@ -939,8 +942,6 @@ class MeshtasticChat:
             channel_index = target
         else:
             destination = target
-            if destination == MeshInterface.BROADCAST_NUM:
-                channel_index = channel_index or 0
 
         gateway_id = self.gateway_id or 0
         long_name, short_name, user_id = self._node_names(gateway_id)
@@ -1094,7 +1095,7 @@ class MeshtasticChat:
             "from_id": message["from_user_id"],
             "from_short_name": message.get("from_short"),
             "from_long_name": message["from_name"],
-            "pki": channel_index is None,
+            "pki": destination != MeshInterface.BROADCAST_NUM,
             "message": message["text"],
         }
         self.hass.bus.async_fire(event_type=EVENT_MESHTASTIC_DOMAIN_MESSAGE_LOG, event_data=log_event)
