@@ -318,6 +318,7 @@ class MeshtasticChat:
         data = await self._store.async_load()
         if data:
             self._conversations = {k: list(v) for k, v in data.get("conversations", {}).items()}
+            self._move_broadcasts_to_primary_channel()
             # messages that were still in flight when Home Assistant stopped will never be acknowledged
             for messages in self._conversations.values():
                 for message in messages:
@@ -328,6 +329,15 @@ class MeshtasticChat:
         self._unsubscribe_coordinator = self.entry.runtime_data.coordinator.async_add_listener(
             self._on_coordinator_update
         )
+
+    def _move_broadcasts_to_primary_channel(self) -> None:
+        """Move messages that were kept under the broadcast address into the channel they went to."""
+        broadcasts = self._conversations.pop(node_conversation(MeshInterface.BROADCAST_NUM), None)
+        if not broadcasts:
+            return
+        primary = channel_conversation(0)
+        messages = [*self._conversations.get(primary, []), *({**message, "to": None} for message in broadcasts)]
+        self._conversations[primary] = sorted(messages, key=lambda message: message["ts"])[-self._history_size :]
 
     async def async_unload(self) -> None:
         if self._unsubscribe:
@@ -917,7 +927,6 @@ class MeshtasticChat:
         could not be sent, like sending without the chat does; the delivery itself still runs in the background.
         The failed message stays in the history.
         """
-        requested_conversation = conversation
         kind, target = parse_conversation(conversation)
         if kind == CONVERSATION_NODE and target == MeshInterface.BROADCAST_NUM:
             kind, target = CONVERSATION_CHANNEL, channel_index or 0
@@ -933,9 +942,7 @@ class MeshtasticChat:
 
         quoted = None
         if reply_to is not None:
-            quoted = self._find_message(requested_conversation, message_id=reply_to) or self._find_message(
-                conversation, message_id=reply_to
-            )
+            quoted = self._find_message(conversation, message_id=reply_to)
             if quoted is None or quoted.get("packet_id") is None:
                 msg = "The message to reply to is not available"
                 raise vol.Invalid(msg)

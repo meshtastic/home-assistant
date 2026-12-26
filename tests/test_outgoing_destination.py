@@ -17,6 +17,7 @@ from custom_components.meshtastic.aiomeshtastic.connection import ClientApiConne
 from custom_components.meshtastic.aiomeshtastic.interface import MeshInterface
 from custom_components.meshtastic.aiomeshtastic.protobuf import channel_pb2, mesh_pb2
 from custom_components.meshtastic.api import MeshtasticApiClient
+from custom_components.meshtastic.chat import async_setup_chat
 from custom_components.meshtastic.const import DOMAIN, EVENT_MESHTASTIC_DOMAIN_MESSAGE_LOG
 from custom_components.meshtastic.entity import GatewayDirectMessageEntity
 
@@ -132,20 +133,30 @@ async def test_a_message_to_the_broadcast_address_goes_to_the_primary_channel(
     assert not chat.history(f"node:{MeshInterface.BROADCAST_NUM}")
 
 
-@pytest.mark.parametrize("stored_in", [f"node:{MeshInterface.BROADCAST_NUM}", "channel:0"])
-async def test_a_reply_through_the_broadcast_address_finds_the_message(
+async def test_messages_stored_under_the_broadcast_address_move_to_the_primary_channel(
     hass: HomeAssistant,
     chat_setup: ChatSetup,  # noqa: F811
-    stored_in: str,
 ) -> None:
-    _, chat, client = chat_setup
+    entry, chat, client = chat_setup
     client.ack = (GATEWAY_NUM, "NONE")
-    quoted = await chat.async_send("channel:0", "question")
-    await hass.async_block_till_done(wait_background_tasks=True)
-    chat._conversations[stored_in] = chat._conversations.pop("channel:0")
+    for text in ("first", "second", "third"):
+        await chat.async_send("channel:0", text)
+        await hass.async_block_till_done(wait_background_tasks=True)
+    first, second, third = chat._conversations["channel:0"]
+    broadcast = f"node:{MeshInterface.BROADCAST_NUM}"
+    second["to"] = MeshInterface.BROADCAST_NUM
+    chat._conversations = {"channel:0": [first, third], broadcast: [second]}
 
-    answer = await chat.async_send(f"node:{MeshInterface.BROADCAST_NUM}", "answer", reply_to=quoted["id"])
-    await hass.async_block_till_done(wait_background_tasks=True)
+    chat = await async_setup_chat(hass, entry)
 
-    assert answer["reply_to"] == quoted["packet_id"]
+    assert [(message["text"], message["to"]) for message in chat.history("channel:0")] == [
+        ("first", None),
+        ("second", None),
+        ("third", None),
+    ]
+    assert list(chat.summaries()) == ["channel:0"]
+
+    answer = await chat.async_send(broadcast, "answer", reply_to=second["id"])
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert answer["reply_to"] == second["packet_id"]
     assert chat.history("channel:0")[-1]["text"] == "answer"
