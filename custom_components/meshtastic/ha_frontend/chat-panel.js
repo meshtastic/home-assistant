@@ -572,6 +572,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._loadError = null;
     this._onReady = null;
     this._details = null; // { kind: "node" | "channel", id, data, error, loading, busy, results }
+    this._creating = new Map(); // entry_id -> the details of the new channel that the gateway is still creating
     this._telemetryType = TELEMETRY_TYPES[0][0];
     this._mapCard = null;
     this._mapStates = null;
@@ -1148,11 +1149,14 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _openNewChannel() {
     const gateway = this._gateway();
-    if (!gateway || !gateway.can_manage_channels || !(gateway.free_channel_indexes || []).length) return;
+    const free = (gateway && gateway.free_channel_indexes) || [];
+    if (!gateway || !gateway.can_manage_channels || !free.length) return;
+    const open = this._details;
+    const isOpen = open && open.kind === "new-channel" && open.entryId === gateway.entry_id;
     this._hideTooltip();
-    this._details = {
+    this._details = this._creating.get(gateway.entry_id) || {
       kind: "new-channel",
-      id: gateway.free_channel_indexes[0],
+      id: isOpen && free.includes(open.id) ? open.id : free[0],
       entryId: gateway.entry_id,
       data: {},
       error: null,
@@ -1362,6 +1366,7 @@ class MeshtasticChatPanel extends HTMLElement {
       const element = this._formField(form, name);
       if (!element) continue;
       if (element.type === "checkbox") element.checked = value;
+      else if (element.options && ![...element.options].some((option) => option.value === value)) continue;
       else element.value = value;
     }
     const custom = this._formField(form, "custom_key");
@@ -1442,7 +1447,12 @@ class MeshtasticChatPanel extends HTMLElement {
           .join("\n")}\n\nThe gateway applies them immediately.`;
     // eslint-disable-next-line no-alert
     if (!window.confirm(prompt)) return;
-    await this._applyChannel(message, details, creating ? "Creating…" : "Saving…");
+    if (creating) this._creating.set(gateway.entry_id, details);
+    try {
+      await this._applyChannel(message, details, creating ? "Creating…" : "Saving…");
+    } finally {
+      if (creating) this._creating.delete(gateway.entry_id);
+    }
   }
 
   async _disableChannel() {
@@ -1482,8 +1492,8 @@ class MeshtasticChatPanel extends HTMLElement {
       this._showError(errorText(err));
       return;
     }
-    details.busy = null;
     await this._loadGateways();
+    details.busy = null;
     if (this._details !== details) return;
     if (result.role === "DISABLED") {
       this._closeDetails({ render: false });
@@ -2036,7 +2046,10 @@ class MeshtasticChatPanel extends HTMLElement {
         custom.hidden = ev.target.value !== "custom";
         if (!custom.hidden) custom.focus();
       }
-      if (ev.target.matches("select[name=index]") && this._details) this._details.id = Number(ev.target.value);
+      if (ev.target.matches("select[name=index]") && this._details) {
+        this._details.id = Number(ev.target.value);
+        ev.target.form.dataset.index = ev.target.value;
+      }
     });
 
     this._messagesEl.addEventListener("click", (ev) => {
@@ -2572,6 +2585,11 @@ class MeshtasticChatPanel extends HTMLElement {
     this._detailsErrorEl = el.querySelector(".error");
     const form = el.querySelector("form.channel-form");
     if (form && draft && draft.index === form.dataset.index) this._restoreChannelFormDraft(form, draft);
+    const slot = form && details.kind === "new-channel" ? this._formField(form, "index") : null;
+    if (slot && slot.value) {
+      details.id = Number(slot.value);
+      form.dataset.index = slot.value;
+    }
 
     const mapContainer = el.querySelector(".map");
     if (mapContainer) {
