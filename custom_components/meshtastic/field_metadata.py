@@ -84,15 +84,16 @@ def sensitive_json_names() -> frozenset[str]:
     )
 
 
-def node_role(user: Mapping[str, Any]) -> str | None:
-    """
-    Return the role of a node; the default one, Client, is left out by protobuf.
+def is_placeholder_user(user: Mapping[str, Any]) -> bool:
+    """Return whether the user was made up for a node that has not introduced itself; only that spells out UNSET."""
+    return user.get("hwModel") == "UNSET"
 
-    A placeholder, made for a node that has not introduced itself, spells out hwModel UNSET; its role is unknown.
-    """
+
+def node_role(user: Mapping[str, Any]) -> str | None:
+    """Return the role of a node, None if not known yet; the default one, Client, is left out by protobuf."""
     if user.get("role"):
         return cast("str", user["role"])
-    return "CLIENT" if user and user.get("hwModel") != "UNSET" else None
+    return "CLIENT" if user and not is_placeholder_user(user) else None
 
 
 @cache
