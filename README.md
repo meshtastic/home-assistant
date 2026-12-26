@@ -206,8 +206,7 @@ channel broadcast; the channel index is the gateway's own.
 
 `position` and `telemetry` events also put `node_info: {name: <long name>}` in the envelope.
 Decoded protobuf messages use the protobuf JSON names (`longName`, `geofenceRadius`), so fields left at
-their default are omitted. A node event for a full node record is the exception: it always has the node's `channel`
-and its yes/no values, such as `isFavorite` and `viaMqtt`. An announcement heard over the air has only `num` and `user`.
+their default are omitted.
 
 On text messages, `hop_start` minus `hop_limit` is the number of hops the message took, when the sender
 set `hop_start` (it is 0 otherwise). `rx_snr` and `rx_rssi` are as measured by the gateway, `via_mqtt` is true

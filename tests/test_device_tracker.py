@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import time
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
@@ -398,9 +399,10 @@ async def test_future_snapshot_last_heard_is_clamped(
 
 
 async def test_coordinator_preserves_local_receipt_across_snapshots(
-    hass: HomeAssistant, entry: MockConfigEntry
+    hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient
 ) -> None:
     """A node snapshot with an older lastHeard must not undo a just-heard live packet."""
+    entry.runtime_data = SimpleNamespace(client=fake_client)
     coordinator_instance = coordinator_module.MeshtasticDataUpdateCoordinator(hass=hass, config_entry=entry)
     now = int(time.time())
     coordinator_instance.data = {PEER_NUM: {"num": PEER_NUM, "lastHeard": now, "user": {"longName": "Peer"}}}

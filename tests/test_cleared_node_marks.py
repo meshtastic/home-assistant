@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from pytest_homeassistant.common import async_capture_events
 
 from custom_components.meshtastic.aiomeshtastic import MeshInterface
-from custom_components.meshtastic.aiomeshtastic.packet import DatabaseNodeInfoPacket
 from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2
 
 from .conftest import GATEWAY_NUM, PEER_NUM
@@ -163,13 +163,26 @@ async def test_an_announcement_over_the_air_keeps_the_marks(
     assert node["channel"] == 2
 
 
-@pytest.mark.parametrize("extra", [{}, {"snr": "malformed"}], ids=["whole", "partly unreadable"])
-def test_a_stored_node_reports_only_the_marks_it_has(extra: dict) -> None:
-    user = {"id": "!22222222", "longName": "Peer"}
-    announced = DatabaseNodeInfoPacket({"num": PEER_NUM, "user": user, **extra})
-    assert announced.as_dict() == {"num": PEER_NUM, "user": user}
+@pytest.mark.parametrize("live", [True, False], ids=["live", "reconnect"])
+async def test_an_event_leaves_out_what_is_not_set(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    radio: FakeRadio,
+    coordinator: MeshtasticDataUpdateCoordinator,
+    *,
+    live: bool,
+) -> None:
+    events = async_capture_events(hass, "meshtastic_api_node_updated")
+    if live:
+        radio.receive(peer("is_muted"))
+        await settle()
+    else:
+        my_info = mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM))
+        radio.config_stream_packets = [[my_info, peer("is_muted")]]
+        await entry.runtime_data.client._interface._reconnect_while_running(force=True)
+    await hass.async_block_till_done()
 
-    recorded = DatabaseNodeInfoPacket(
-        {"num": PEER_NUM, "user": user, "isFavorite": True, "isMuted": False, "channel": 0, **extra}
-    )
-    assert recorded.as_dict() == {"num": PEER_NUM, "user": user, "isFavorite": True, "isMuted": False, "channel": 0}
+    records = [event.data["data"] for event in events if event.data["node"] == PEER_NUM]
+    assert records
+    assert all({*MARKS.values(), "channel"} & record.keys() == {"isMuted"} for record in records)
+    assert not coordinator.data[PEER_NUM]["isFavorite"]
