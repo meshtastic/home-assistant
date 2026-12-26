@@ -116,6 +116,55 @@ async def test_a_node_key_learned_while_the_form_is_open_is_kept(
     assert [node["id"] for node in gateway.options["nodes"]] == [GATEWAY_NUM, PEER_NUM]
 
 
+@pytest.mark.parametrize("when", ["form open", "port in use", "add another node", "port check"])
+async def test_a_node_that_moved_to_a_new_number_is_not_moved_back(
+    hass: HomeAssistant, gateway: MockConfigEntry, when: str
+) -> None:
+    options = hass.config_entries.options
+    old = {"id": 0x0BADCAFE, "name": "Peer"}
+    moved = {"id": PEER_NUM, "name": "Peer", "public_key": "a2V5"}
+    first_node = gateway.options["nodes"][0]
+    port_check: list[Any] = []
+
+    def move() -> None:
+        hass.config_entries.async_update_entry(gateway, options={**gateway.options, "nodes": [first_node, moved]})
+
+    async def port_is_free(*args: Any) -> bool:
+        port_check.append(args)
+        if when == "port check" and len(port_check) == 1:
+            move()
+        return args[2]["tcp_proxy"]["port"] != 4999
+
+    with (
+        patch("custom_components.meshtastic.config_flow.validate_tcp_proxy_port", port_is_free),
+        patch.object(hass.config_entries, "async_reload", AsyncMock()),
+    ):
+        hass.config_entries.async_update_entry(gateway, options={**gateway.options, "nodes": [first_node, old]})
+        flow_id = (await options.async_init(gateway.entry_id))["flow_id"]
+        free = {**SECTIONS, "tcp_proxy": {**SECTIONS["tcp_proxy"], "port": 5000}}
+        selection = {"nodes": [str(GATEWAY_NUM), str(old["id"])]}
+        if when == "port in use":
+            await options.async_configure(flow_id, {**selection, **SECTIONS})
+        elif when == "add another node":
+            await options.async_configure(flow_id, {**selection, **SECTIONS, "add_another_node": True})
+        if when != "port check":
+            move()
+
+        result = await options.async_configure(flow_id, {**selection, **free})
+
+        assert result["type"] is FlowResultType.FORM
+        assert result["errors"] == {"base": "nodes_changed"}
+        values = shown(result)
+        assert values == {"nodes": [str(GATEWAY_NUM), str(PEER_NUM)], **free}
+        assert gateway.options["nodes"] == [first_node, moved]
+
+        result = await options.async_configure(flow_id, values)
+        await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert gateway.options == {**free, "nodes": [first_node, moved]}
+
+
 async def test_overlapping_submissions_save_the_one_that_was_checked(
     hass: HomeAssistant, gateway: MockConfigEntry
 ) -> None:
@@ -137,12 +186,13 @@ async def test_overlapping_submissions_save_the_one_that_was_checked(
         first = hass.async_create_task(options.async_configure(flow_id, free))
         await asyncio.sleep(0)
         proxy = {**SECTIONS["tcp_proxy"], "port": 5000}
-        second = await options.async_configure(flow_id, {**free, "tcp_proxy": proxy})
+        second = await options.async_configure(flow_id, {**free, "nodes": [], "tcp_proxy": proxy})
         assert second["errors"]["tcp_proxy"] == "port_in_use"
-        assert shown(second)["tcp_proxy"] == proxy
+        assert shown(second) == {**SECTIONS, "nodes": [], "tcp_proxy": proxy}
 
         checked.set()
         assert (await first)["type"] is FlowResultType.CREATE_ENTRY
         await hass.async_block_till_done()
 
     assert gateway.options["tcp_proxy"] == SECTIONS["tcp_proxy"]
+    assert [node["id"] for node in gateway.options["nodes"]] == [GATEWAY_NUM]

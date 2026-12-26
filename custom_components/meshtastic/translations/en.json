@@ -232,6 +232,7 @@
       "cannot_connect": "Unable to connect to the device.",
       "connection": "Unable to connect to the device.",
       "unknown": "Unknown error occurred.",
+      "nodes_changed": "The selected nodes changed while this form was open. Check them and submit again.",
       "option_invalid": "Option configuration invalid",
       "port_in_use": "Port already in use"
     }

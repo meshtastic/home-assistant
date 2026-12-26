@@ -983,10 +983,20 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         """Initialize options flow."""
         self.options: dict[str, Any] = {}
         self.nodes: Mapping[int, Mapping[str, Any]] | None = None
+        self.saved_node_ids: set[int] = set()
+
+    def _use_saved_nodes(self) -> None:
+        """Start from the selection that is saved now, which setup may change while the form is open."""
+        nodes = deepcopy(list(self.config_entry.options.get(CONF_OPTION_FILTER_NODES, [])))
+        self.options = {**self.options, CONF_OPTION_FILTER_NODES: nodes}
+        self.saved_node_ids = {el["id"] for el in nodes}
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Edit selected nodes and gateway options using available node metadata."""
         errors: dict[str, str] = {}
+        if CONF_OPTION_FILTER_NODES not in self.options:
+            self._use_saved_nodes()
+        previous_options, previous_node_ids = self.options, self.saved_node_ids
 
         # runtime_data is unset on an entry that never loaded, and None after a failed setup
         runtime_data = getattr(self.config_entry, "runtime_data", None)
@@ -1007,60 +1017,49 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
 
         assert self.nodes is not None  # noqa: S101 - dereferenced below; errors is set whenever it stayed None
 
-        current_filter_node_option = (
-            self.options[CONF_OPTION_FILTER_NODES]
-            if CONF_OPTION_FILTER_NODES in self.options
-            else self.config_entry.options[CONF_OPTION_FILTER_NODES]
-        )
         all_nodes = {str(k): v.get("user", {}).get("longName") or str(k) for k, v in self.nodes.items()}
-        already_selected_node_ids = [el["id"] for el in current_filter_node_option]
 
         if user_input is not None:
-            saved_nodes = {el["id"]: el for el in self.config_entry.options.get(CONF_OPTION_FILTER_NODES, [])}
-            updated_filter_node_option = [deepcopy(saved_nodes.get(el["id"], el)) for el in current_filter_node_option]
+            add_another_node = user_input.get(CONF_OPTION_ADD_ANOTHER_NODE, False)
+            if not add_another_node and not await validate_tcp_proxy_port(self.hass, self.config_entry, user_input):
+                errors["base"] = "option_invalid"
+                errors["tcp_proxy"] = "port_in_use"
 
-            removed_node_ids = [
-                node_id
-                for node_id in already_selected_node_ids
-                if str(node_id) not in user_input[CONF_OPTION_FILTER_NODES]
-            ]
-            for node_id in removed_node_ids:
-                updated_filter_node_option = [e for e in updated_filter_node_option if e["id"] != node_id]
-
-            if user_input.get(CONF_OPTION_NODE):
-                # Add the new node
-                updated_filter_node_option.append(
-                    {
-                        "id": int(user_input[CONF_OPTION_NODE]),
-                        "name": (
-                            self.nodes[int(user_input[CONF_OPTION_NODE])].get("user", {}).get("longName")
-                            or str(user_input[CONF_OPTION_NODE])
-                        ),
-                    }
-                )
-
-            options = {**self.options, CONF_OPTION_FILTER_NODES: updated_filter_node_option}
-            for section in (
+            sections = (
                 CONF_OPTION_NOTIFY_PLATFORM,
                 CONF_OPTION_WEB_CLIENT,
                 CONF_OPTION_TCP_PROXY,
                 CONF_OPTION_CHAT,
-            ):
-                if section in user_input:
-                    options[section] = user_input[section]
+            )
+            self.options = {**previous_options, **{key: user_input[key] for key in sections if key in user_input}}
 
-            if user_input.get(CONF_OPTION_ADD_ANOTHER_NODE, False):
-                self.options = options
-                return await self.async_step_init()
+            saved_nodes = {el["id"]: el for el in self.config_entry.options.get(CONF_OPTION_FILTER_NODES, [])}
+            if saved_nodes.keys() != previous_node_ids:
+                errors["base"] = "nodes_changed"
+                self._use_saved_nodes()
+            else:
+                updated_filter_node_option = [
+                    deepcopy(saved_nodes.get(el["id"], el))
+                    for el in self.options[CONF_OPTION_FILTER_NODES]
+                    if str(el["id"]) in user_input[CONF_OPTION_FILTER_NODES]
+                ]
+                if user_input.get(CONF_OPTION_NODE):
+                    # Add the new node
+                    updated_filter_node_option.append(
+                        {
+                            "id": int(user_input[CONF_OPTION_NODE]),
+                            "name": (
+                                self.nodes[int(user_input[CONF_OPTION_NODE])].get("user", {}).get("longName")
+                                or str(user_input[CONF_OPTION_NODE])
+                            ),
+                        }
+                    )
+                self.options[CONF_OPTION_FILTER_NODES] = updated_filter_node_option
 
-            if await validate_tcp_proxy_port(self.hass, self.config_entry, options):
-                return self.async_create_entry(title="", data=options)
+            if not errors and not add_another_node:
+                return self.async_create_entry(title="", data=self.options)
 
-            self.options = options
-            errors["base"] = "option_invalid"
-            errors["tcp_proxy"] = "port_in_use"
-            already_selected_node_ids = [el["id"] for el in updated_filter_node_option]
-
+        already_selected_node_ids = [el["id"] for el in self.options[CONF_OPTION_FILTER_NODES]]
         selected_nodes = {
             str(node_id): all_nodes.get(str(node_id), f"Unknown (id: {node_id})")
             for node_id in already_selected_node_ids
@@ -1092,7 +1091,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     selected_nodes
                 ),
                 **_build_add_node_schema(
-                    self.options if CONF_OPTION_FILTER_NODES in self.options else self.config_entry.options,
+                    self.options,
                     self.nodes,
                     node_selection_required=False,
                 ).schema,
