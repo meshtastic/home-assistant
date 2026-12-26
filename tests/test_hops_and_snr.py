@@ -12,9 +12,11 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from pytest_homeassistant.common import async_capture_events
 
 from custom_components.meshtastic.aiomeshtastic import MeshInterface
 from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2
+from custom_components.meshtastic.api import EVENT_MESHTASTIC_API_NODE_DISCOVERED
 
 from .conftest import GATEWAY_NUM, PEER_NUM
 from .test_interface_reboot import FakeRadio, collect_node_updates, node_packet, settle
@@ -222,3 +224,21 @@ async def test_an_snr_of_zero_reaches_home_assistant(
     await hass.async_block_till_done()
 
     assert coordinator.data[PEER_NUM]["snr"] == 0
+
+
+@pytest.mark.usefixtures("coordinator")
+async def test_a_node_first_heard_over_mqtt_is_discovered_with_its_reception(
+    hass: HomeAssistant, radio: FakeRadio
+) -> None:
+    discovered = async_capture_events(hass, EVENT_MESHTASTIC_API_NODE_DISCOVERED)
+    new_node = PEER_NUM + 1
+    announcement = text(new_node, via_mqtt=True, hop_start=5, hop_limit=2, rx_snr=-2.25, rx_rssi=-90)
+    announcement.packet.decoded.portnum = portnums_pb2.PortNum.NODEINFO_APP
+    announcement.packet.decoded.payload = mesh_pb2.User(long_name="New").SerializeToString()
+
+    radio.receive(announcement)
+    await settle()
+    await hass.async_block_till_done()
+
+    data = discovered[0].data["data"]
+    assert (data["viaMqtt"], data["hopsAway"], data["snr"], data["lastHeard"]) == (True, 3, -2.25, NOW)

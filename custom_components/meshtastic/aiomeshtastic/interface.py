@@ -1452,7 +1452,7 @@ class MeshInterface:
                 self._node_database[node_id].update(**updates)
         elif packet.port_num == portnums_pb2.PortNum.NODEINFO_APP:
             # an announcement is the one packet that creates a node on its own
-            self._create_db_node(node_id, updates)
+            self._create_db_node(node_id, {**self._contact_of(packet), **updates})
             if notify:
                 await self._notify_node_update(node_id)
         else:
@@ -1810,14 +1810,20 @@ class MeshInterface:
             or self._is_store_forward_text_replay(parsed)
         ):
             return None
-        updates: dict[str, Any] = {"lastHeard": parsed.rx_time} if parsed.rx_time else {}
-        if self._connected_node_info is None or parsed.from_id != self._connected_node_info.my_node_num:
-            updates.update(self._reception_of(packet.packet))
+        updates = self._contact_of(parsed)
         node = self._node_database[parsed.from_id]
         if not parsed.rx_time and updates.items() <= {"viaMqtt": False, **node}.items():
             return None
         node.update(updates)
         return parsed.from_id
+
+    def _contact_of(self, packet: Packet[Any]) -> dict[str, Any]:
+        """Return when a packet's sender was heard and, unless it is the gateway itself, how."""
+        contact: dict[str, Any] = {"lastHeard": packet.rx_time} if packet.rx_time else {}
+        is_gateway = self._connected_node_info is not None and packet.from_id == self._connected_node_info.my_node_num
+        if packet.mesh_packet is not None and not is_gateway:
+            contact.update(self._reception_of(packet.mesh_packet))
+        return contact
 
     @staticmethod
     def _reception_of(packet: mesh_pb2.MeshPacket) -> dict[str, Any]:
