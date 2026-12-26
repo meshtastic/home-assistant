@@ -12,6 +12,7 @@ from custom_components.meshtastic.aiomeshtastic import MeshInterface
 from custom_components.meshtastic.aiomeshtastic import interface as interface_module
 from custom_components.meshtastic.aiomeshtastic.connection import ClientApiConnection
 from custom_components.meshtastic.aiomeshtastic.interface import ConnectionState
+from custom_components.meshtastic.aiomeshtastic.packet import node_info_defaults
 from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2, telemetry_pb2
 
 
@@ -744,7 +745,7 @@ async def test_reconnect_notifies_only_new_and_changed_nodes_once_after_completi
     interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=0x1111)
     interface._node_database = {
         0x1111: {"num": 0x1111, "user": {"id": "!00001111", "longName": "Gateway"}},
-        0x2222: {"num": 0x2222, "user": {"id": "!00002222", "longName": "Unchanged"}},
+        0x2222: {"num": 0x2222, "user": {"id": "!00002222", "longName": "Unchanged"}, **node_info_defaults()},
         0x3333: {"num": 0x3333, "user": {"id": "!00003333", "longName": "Old name"}},
         0x4444: {"num": 0x4444, "user": {"id": "!00004444", "longName": "Timestamped"}},
     }

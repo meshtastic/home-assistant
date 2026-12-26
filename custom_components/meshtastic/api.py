@@ -348,6 +348,10 @@ class MeshtasticApiClient:
             {node_id: MappingProxyType(node_info) for node_id, node_info in self._interface.nodes().items()}
         )
 
+    def get_node_view(self, node_id: int) -> Mapping[str, Any]:
+        """Return one node of ``get_nodes_view`` without going through the others; empty if the node is not known."""
+        return MappingProxyType(self._interface.nodes().get(node_id, {}))
+
     def _sender_names(self, node_id: int | None) -> tuple[str | None, str | None]:
         """
         Return the sender's (short name, long name) from the node DB, for message events.
