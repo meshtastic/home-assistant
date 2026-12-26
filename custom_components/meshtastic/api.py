@@ -37,6 +37,7 @@ from .aiomeshtastic import (
 from .aiomeshtastic.errors import MeshGatewayIdentityError, MeshRoutingError, MeshtasticError
 from .aiomeshtastic.protobuf import apponly_pb2, channel_pb2, mesh_pb2, portnums_pb2, storeforward_pb2
 from .const import (
+    CHAT_ACK_TIMEOUT,
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
     CONF_CONNECTION_SERIAL_PORT,
     CONF_CONNECTION_TCP_HOST,
@@ -44,6 +45,7 @@ from .const import (
     CONF_CONNECTION_TYPE,
     DOMAIN,
     LOGGER,
+    SEND_TEXT_TIMEOUT,
     ConnectionType,
 )
 from .renumber import canonical_node_num, node_public_key
@@ -124,6 +126,15 @@ class MeshtasticApiClientCommunicationError(
     MeshtasticApiClientError,
 ):
     """Exception to indicate a communication error."""
+
+
+class MeshtasticApiNoAckError(MeshtasticApiClientError):
+    """A message was handed to the radio, but the requested acknowledgement did not come."""
+
+    def __init__(self, error: str) -> None:
+        super().__init__(
+            translation_domain=DOMAIN, translation_key="not_acknowledged", translation_placeholders={"error": error}
+        )
 
 
 class MeshtasticApiClientIdentityError(MeshtasticApiClientError):
@@ -423,13 +434,23 @@ class MeshtasticApiClient:
         is_reaction: bool = False,
     ) -> bool:
         """
-        Send a text message without waiting for an acknowledgement.
+        Send a text message, and with ``want_ack`` wait for its acknowledgement.
 
         ``reply_id`` marks it as the answer to the packet with that id, ``packet_id`` (see ``new_packet_id``)
         fixes the id of the new packet.
+
+        Returns False when the radio did not take the message in time. Raises MeshtasticApiNoAckError when the
+        requested acknowledgement did not come or reports an error. A message that the radio may have taken counts
+        as sent.
         """
+        if packet_id is None:
+            packet_id = self.new_packet_id()
+        handed_over = False
+        ack_timeout = CHAT_ACK_TIMEOUT if want_ack else SEND_TEXT_TIMEOUT
 
         async def _on_message_sent(packet: Packet) -> None:
+            nonlocal handed_over
+            handed_over = True
             # publish event so that outgoing messages are recorded to logbook
             assert packet.mesh_packet is not None  # noqa: S101  (dereferenced next)
             await self._publish_event_text_message_out(
@@ -442,7 +463,7 @@ class MeshtasticApiClient:
             )
 
         try:
-            await asyncio.wait_for(
+            ack_packet = await asyncio.wait_for(
                 self._interface.send_text_message(
                     text,
                     destination=destination_id,
@@ -453,14 +474,28 @@ class MeshtasticApiClient:
                     is_reaction=is_reaction,
                     on_message_sent=_on_message_sent,
                 ),
-                timeout=30,
+                timeout=ack_timeout,
             )
-        except TimeoutError:
-            return False
+        except TimeoutError as e:
+            is_sent = handed_over or self.is_write_interrupted(packet_id)
+            if is_sent and want_ack:
+                msg = f"nothing arrived within {ack_timeout} seconds"
+                raise MeshtasticApiNoAckError(msg) from e
+            return is_sent
         except Exception as e:
+            if handed_over:
+                msg = "the connection to the radio ended"
+                raise MeshtasticApiNoAckError(msg) from e
             raise MeshtasticApiClientError from e
-        else:
-            return True
+
+        if want_ack:
+            if ack_packet is None:
+                msg = "the connection to the radio ended"
+                raise MeshtasticApiNoAckError(msg)
+            routing = ack_packet.app_payload
+            if isinstance(routing, mesh_pb2.Routing) and routing.error_reason != mesh_pb2.Routing.Error.NONE:
+                raise MeshtasticApiNoAckError(str(MeshRoutingError(routing.error_reason)))
+        return True
 
     async def send_text_with_ack(  # noqa: PLR0913
         self,
@@ -514,6 +549,10 @@ class MeshtasticApiClient:
         if isinstance(routing, mesh_pb2.Routing):
             error_name = mesh_pb2.Routing.Error.Name(routing.error_reason)
         return ack_packet.from_id, error_name
+
+    def is_write_interrupted(self, packet_id: int) -> bool:
+        """Say whether sending this packet was cancelled while the radio took it, so the radio may have it."""
+        return self._interface.is_write_interrupted(packet_id)
 
     def new_packet_id(self) -> int:
         return self._interface.generate_packet_id()

@@ -797,6 +797,12 @@
     "channel_send_failed": {
       "message": "Could not send to channel"
     },
+    "message_not_sent": {
+      "message": "The radio did not take the message in time"
+    },
+    "not_acknowledged": {
+      "message": "Message not acknowledged: {error}"
+    },
     "no_telemetry_response": {
       "message": "No response for {telemetry_type}"
     },

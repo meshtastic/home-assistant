@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 import probatio as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
@@ -222,6 +223,10 @@ def _error_text(error: Exception) -> str:
     if getattr(error, "translation_key", None) and error.__cause__ is not None:
         shown = error.__cause__
     return str(shown) or type(shown).__name__
+
+
+def _not_sent() -> HomeAssistantError:
+    return HomeAssistantError(translation_domain=DOMAIN, translation_key="message_not_sent")
 
 
 def _user_fields(node_id: int, user: Mapping[str, Any]) -> dict[str, Any]:
@@ -973,7 +978,7 @@ class MeshtasticChat:
         task.add_done_callback(self._pending.discard)
         if handed_over is not None:
             # never leave the caller waiting, whatever ends the delivery
-            task.add_done_callback(lambda _: None if handed_over.done() else handed_over.set_result(None))
+            task.add_done_callback(lambda _: None if handed_over.done() else handed_over.set_exception(_not_sent()))
             await asyncio.shield(handed_over)
         return dict(message)
 
@@ -989,7 +994,11 @@ class MeshtasticChat:
     ) -> None:
         client = self.entry.runtime_data.client
 
+        is_sent = False
+
         def _handed_over() -> None:
+            nonlocal is_sent
+            is_sent = True
             if handed_over is not None and not handed_over.done():
                 handed_over.set_result(None)
 
@@ -1014,32 +1023,40 @@ class MeshtasticChat:
                     reply_id=message["reply_to"],
                 )
         except asyncio.CancelledError:
-            message["status"] = MessageStatus.NO_ACK
+            if client.is_write_interrupted(message["packet_id"]):
+                _handed_over()
+            message.update(
+                {"status": MessageStatus.NO_ACK}
+                if is_sent
+                else {"status": MessageStatus.FAILED, "error": "Stopped before it was sent"}
+            )
             self._publish("update", conversation, message)
-            _handed_over()
             raise
         except (MeshtasticApiClientError, ValueError) as e:
             _LOGGER.debug("Failed to send chat message", exc_info=True)
-            message["status"] = MessageStatus.FAILED
-            message["error"] = _error_text(e)
-            self._publish("update", conversation, message)
-            if handed_over is not None and not handed_over.done():
-                handed_over.set_exception(e)
-            return
-        _handed_over()
-
-        if not want_ack:
-            # no delivery tracking: the message counts as sent once the mesh has taken it
-            if sent:
-                message["status"] = MessageStatus.SENT
-            else:
+            if not is_sent:
                 message["status"] = MessageStatus.FAILED
-                message["error"] = "Timed out while sending"
+                message["error"] = _error_text(e)
+                self._publish("update", conversation, message)
+                if handed_over is not None and not handed_over.done():
+                    handed_over.set_exception(e)
+                return
+            error = None
+        is_interrupted = client.is_write_interrupted(message["packet_id"])
+        if is_interrupted or (not want_ack and sent):
+            _handed_over()
+
+        if not is_sent:
+            message.update({"status": MessageStatus.FAILED, "error": "Timed out while sending"})
+        elif is_interrupted:
+            message["status"] = MessageStatus.NO_ACK
+        elif not want_ack:
+            # no delivery tracking: the message counts as sent once the mesh has taken it
+            message["status"] = MessageStatus.SENT
         elif error is None:
             message["status"] = MessageStatus.NO_ACK
         elif error != "NONE":
-            message["status"] = MessageStatus.FAILED
-            message["error"] = error
+            message.update({"status": MessageStatus.FAILED, "error": error})
         elif channel_index is None and ack_from == destination:
             message["status"] = MessageStatus.DELIVERED
         else:

@@ -2438,6 +2438,9 @@ class MeshInterface:
             out_callback=out_callback,
         )
 
+    def is_write_interrupted(self, packet_id: int) -> bool:
+        return self._connection.is_write_interrupted(packet_id)
+
     def generate_packet_id(self) -> int:
         return self._connection.generate_packet_id()
 

@@ -44,11 +44,8 @@ class TcpConnection(StreamingClientTransport):
         if self._writer is None:
             return False
 
-        try:
-            self._writer.write(data)
-        except ConnectionError:
-            await self._disconnect()
-        return True
+        self._writer.write(data)
+        return not self._writer.is_closing()
 
     async def _connect(self) -> None:
         self._logger.debug("Connecting to %s:%d", self._host, self._port)

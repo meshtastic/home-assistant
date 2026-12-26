@@ -8,6 +8,7 @@ import contextlib
 import logging
 import random
 from abc import abstractmethod
+from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from types import TracebackType
@@ -68,6 +69,7 @@ class ClientApiConnection:
         self._on_demand_streaming_processing_lock = asyncio.Lock()
         self._on_demand_streaming_processing_stop = asyncio.Event()
         self._current_packet_id: int | None = None
+        self._interrupted_writes: deque[int] = deque(maxlen=16)
         self._queue_status: mesh_pb2.QueueStatus | None = None
         self._queue_status_update = asyncio.Event()
         self._link = 0
@@ -150,11 +152,11 @@ class ClientApiConnection:
                         try:
                             await on_start
                         except Exception as e:
-                            raise ClientApiConnectionError from e
+                            raise ClientApiConnectionError(str(e)) from e
                     async for packet in listener:
                         yield packet
                 except Exception as e:
-                    raise ClientApiListenInterruptedError from e
+                    raise ClientApiListenInterruptedError(str(e)) from e
                 finally:
                     with contextlib.suppress(ValueError):
                         self._packet_stream_listeners.remove(listener)
@@ -351,7 +353,7 @@ class ClientApiConnection:
         to_radio.packet.CopyFrom(mesh_packet)
 
         if not ack and not want_response:
-            await self.send_packet(to_radio)
+            await self._send_or_raise(to_radio)
             if out_callback is not None:
                 try:
                     await out_callback(Packet(to_radio))
@@ -380,7 +382,7 @@ class ClientApiConnection:
         response_packet = None
 
         async def on_start() -> None:
-            await self.send_packet(to_radio)
+            await self._send_or_raise(to_radio)
             if out_callback is not None:
                 try:
                     await out_callback(Packet(to_radio))
@@ -434,11 +436,20 @@ class ClientApiConnection:
         self._current_packet_id = next_packet_id | random_part
         return self._current_packet_id
 
+    def is_write_interrupted(self, packet_id: int) -> bool:
+        """Say whether the write of this packet was cancelled halfway, so the radio may have it."""
+        return packet_id in self._interrupted_writes
+
     async def send_packet(self, to_radio: mesh_pb2.ToRadio) -> bool:
         try:
             return await self._send_queued(to_radio)
         finally:
             self._note_write(to_radio)
+
+    async def _send_or_raise(self, to_radio: mesh_pb2.ToRadio) -> None:
+        if not await self.send_packet(to_radio):
+            msg = "The radio did not take the packet"
+            raise ClientApiConnectionInterruptedError(msg)
 
     async def forward(self, packet: bytes, to_radio: mesh_pb2.ToRadio) -> bool:
         """Send another client's ToRadio (the web client's or a proxy client's) to the radio as received."""
