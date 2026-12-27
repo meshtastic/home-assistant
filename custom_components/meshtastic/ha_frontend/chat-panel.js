@@ -557,6 +557,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._conversation = null;
     this._messages = new Map(); // `${entryId}|${conversation}` -> message[]
     this._outdated = new Set(); // `${entryId}|${conversation}`, loaded again when opened
+    this._reloads = new Map(); // `${entryId}|${conversation}` -> updates received during its latest reload
     this._filter = "";
     this._menu = null; // the open choices, as "section:kind"
     this._showThread = false;
@@ -742,6 +743,7 @@ class MeshtasticChatPanel extends HTMLElement {
     }
 
     const key = `${update.entry_id}|${update.conversation}`;
+    this._reloads.get(key)?.push(update);
 
     if (update.kind === "cleared") {
       // the history is known to be empty now; an empty list keeps the thread rendered instead of "Loading…"
@@ -754,11 +756,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
     const message = update.message;
     const cached = this._messages.get(key);
-    if (cached) {
-      const index = cached.findIndex((m) => m.id === message.id);
-      if (index >= 0) cached[index] = message;
-      else if (update.kind === "message") cached.push(message);
-    }
+    if (cached) this._applyUpdate(cached, update);
 
     if (gateway && update.kind === "message") {
       const summary = gateway.conversations[update.conversation] || { count: 0 };
@@ -776,25 +774,44 @@ class MeshtasticChatPanel extends HTMLElement {
     }
 
     const isOpen = update.entry_id === this._entryId && update.conversation === this._conversation;
-    const sending = this._sending === key && update.kind === "message" && message.direction === "out";
     this._renderList();
-    if (isOpen) this._renderMessages({ stickToBottom: sending || (update.kind === "message" && this._isAtEnd()) });
+    if (isOpen) this._renderMessages({ stickToBottom: update.kind === "message" && this._isAtEnd() });
   }
 
-  // older messages are only added to the list they were requested for; returns whether the messages were loaded
+  _applyUpdate(messages, { kind, message }) {
+    const index = messages.findIndex((m) => m.id === message.id);
+    if (index >= 0) messages[index] = message;
+    else if (kind === "message") messages.push(message);
+  }
+
+  // older messages are only added in front of the message they were requested for, and only the latest reload counts;
+  // returns whether the messages were loaded
   async _loadHistory(entryId, conversation, before) {
     const key = `${entryId}|${conversation}`;
-    const shown = this._messages.get(key);
     const request = { type: "meshtastic/chat/history", entry_id: entryId, conversation, limit: HISTORY_LIMIT };
+    const updates = [];
     if (before) request.before = before;
+    else this._reloads.set(key, updates);
     try {
-      const messages = before ? await this._hass.callWS(request) : await this._loadShownPages(key, request);
-      if (before && this._messages.get(key) !== shown) return false;
-      this._messages.set(key, before ? [...messages, ...shown] : messages);
-      if (!before) this._outdated.delete(key);
+      let messages = before ? await this._hass.callWS(request) : await this._loadShownPages(key, request);
+      if (before) {
+        const shown = this._messages.get(key) || [];
+        if (!shown.length || shown[0].ts !== before) return false;
+        messages = [...messages, ...shown];
+      } else {
+        if (this._reloads.get(key) !== updates) return false;
+        this._reloads.delete(key);
+        for (const update of updates) {
+          if (update.kind === "cleared") messages = [];
+          else this._applyUpdate(messages, update);
+        }
+        this._outdated.delete(key);
+      }
+      this._messages.set(key, messages);
       return true;
     } catch (err) {
-      if (!before) {
+      if (!before && this._reloads.get(key) === updates) {
+        this._reloads.delete(key);
         this._outdated.add(key);
         if (!this._messages.has(key)) this._messages.set(key, []);
       }
@@ -805,23 +822,17 @@ class MeshtasticChatPanel extends HTMLElement {
 
   // the newest page, and the older ones back to the first message shown now
   async _loadShownPages(key, request) {
-    const newest = await this._hass.callWS(request);
+    let page = await this._hass.callWS(request);
+    let messages = page;
     const isShownEarlier = (first) => {
       const [shown] = this._messages.get(key) || [];
       return !!shown && !!first && shown.ts < first.ts;
     };
-    let older = newest;
-    let page = newest;
     while (isShownEarlier(page[0])) {
       page = await this._hass.callWS({ ...request, before: page[0].ts });
-      older = [...page, ...older];
+      messages = [...page, ...messages];
     }
-    if (older === newest) return newest;
-    // once more, as messages can have arrived or been cleared meanwhile; a page that is not full is all there is
-    const latest = await this._hass.callWS(request);
-    if (latest.length < request.limit) return latest;
-    const ids = new Set(latest.map((m) => m.id));
-    return [...older.filter((m) => !ids.has(m.id)), ...latest];
+    return messages;
   }
 
   // reload the gateways and the open conversation; the others are loaded again when they are opened
@@ -1024,7 +1035,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (this._composedLength(text) > gateway.max_bytes) return;
 
     const reply = this._reply && this._reply.entryId === gateway.entry_id && this._reply.conversation === conversation ? this._reply : null;
-    this._sending = `${gateway.entry_id}|${conversation}`;
+    this._sending = true;
     this._updateComposer();
     try {
       const message = await this._hass.callWS({
@@ -1038,10 +1049,8 @@ class MeshtasticChatPanel extends HTMLElement {
       // was sent in. Normally the subscription delivers the message first; this covers a missing subscription.
       const cached = this._messages.get(`${gateway.entry_id}|${conversation}`);
       const stillOpen = this._entryId === gateway.entry_id && this._conversation === conversation;
-      if (cached && !cached.some((m) => m.id === message.id)) {
-        cached.push(message);
-        if (stillOpen) this._renderMessages({ stickToBottom: true });
-      }
+      if (cached && !cached.some((m) => m.id === message.id)) cached.push(message);
+      if (cached && stillOpen) this._renderMessages({ stickToBottom: true });
       if (stillOpen && this._textarea.value === draft) {
         this._textarea.value = "";
         this._autoGrow();
@@ -1050,7 +1059,7 @@ class MeshtasticChatPanel extends HTMLElement {
     } catch (err) {
       this._showError(errorText(err));
     } finally {
-      this._sending = null;
+      this._sending = false;
       this._updateComposer();
       this._textarea.focus();
     }
