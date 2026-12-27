@@ -143,6 +143,12 @@ class MeshtasticApiClientIdentityError(MeshtasticApiClientError):
     """The endpoint serves a different radio than the entry was set up for."""
 
 
+def _node_num(destination: int | str | None) -> int:
+    if isinstance(destination, str) and destination.startswith("!"):
+        return int(destination[1:], 16)
+    return destination if isinstance(destination, int) else MeshInterface.BROADCAST_NUM
+
+
 class MeshtasticApiClient:
     _texts_waiting = 0
 
@@ -542,6 +548,15 @@ class MeshtasticApiClient:
             )
         except TimeoutError as e:
             is_sent = handed_over or self.is_write_interrupted(packet_id)
+            if is_sent and not handed_over and self.get_own_node():
+                await self._publish_event_text_message_out(
+                    text,
+                    packet_id,
+                    destination_id=_node_num(destination_id),
+                    channel_index=channel_index or 0,
+                    reply_id=reply_id,
+                    is_reaction=is_reaction,
+                )
             if is_sent and want_ack:
                 msg = (
                     f"another node repeated it, but the recipient did not confirm it within {ack_timeout} seconds. "

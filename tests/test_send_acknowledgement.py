@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock
@@ -138,11 +139,7 @@ async def test_a_message_the_radio_never_took_is_not_sent(monkeypatch: pytest.Mo
     assert await api_client(side_effect=wait_for_the_radio).send_text("hi", want_ack=True) is False
 
 
-@pytest.mark.parametrize("packet_id", [None, 5])
-async def test_a_message_the_radio_may_have_taken_is_not_reported_as_unsent(
-    monkeypatch: pytest.MonkeyPatch, packet_id: int | None
-) -> None:
-    """Otherwise a channel's notify entity sends it again through the next gateway."""
+def client_with_interrupted_writes(monkeypatch: pytest.MonkeyPatch) -> MeshtasticApiClient:
     interrupted = set()
 
     async def write_until_cancelled(*_args: Any, packet_id: int, **_kwargs: Any) -> None:
@@ -156,11 +153,54 @@ async def test_a_message_the_radio_may_have_taken_is_not_reported_as_unsent(
     monkeypatch.setattr(api, "SEND_TEXT_TIMEOUT", 0.05)
     client = api_client(side_effect=write_until_cancelled)
     client._interface.is_write_interrupted = interrupted.__contains__
+    client._interface.connected_node = lambda: {"num": GATEWAY_NUM}
+    client._publish_event_text_message_out = AsyncMock()
+    return client
+
+
+@pytest.mark.parametrize("packet_id", [None, 5])
+async def test_a_message_the_radio_may_have_taken_is_not_reported_as_unsent(
+    monkeypatch: pytest.MonkeyPatch, packet_id: int | None
+) -> None:
+    """Otherwise a channel's notify entity sends it again through the next gateway."""
+    client = client_with_interrupted_writes(monkeypatch)
 
     with pytest.raises(MeshtasticApiNoAckError):
         await client.send_text("hi", want_ack=True, packet_id=packet_id)
 
     assert await client.send_text("hi", want_ack=False, packet_id=packet_id) is True
+
+
+@pytest.mark.parametrize("want_ack", [False, True])
+@pytest.mark.parametrize(
+    ("destination", "to"),
+    [
+        ({"destination_id": PEER_NUM}, {"destination_id": PEER_NUM, "channel_index": 0}),
+        ({"destination_id": f"!{PEER_NUM:08x}"}, {"destination_id": PEER_NUM, "channel_index": 0}),
+        ({"destination_id": None}, {"destination_id": MeshInterface.BROADCAST_NUM, "channel_index": 0}),
+        ({"channel_index": 2}, {"destination_id": MeshInterface.BROADCAST_NUM, "channel_index": 2}),
+    ],
+    ids=["node", "user-id", "default", "channel"],
+)
+async def test_a_message_the_radio_may_have_taken_is_recorded_once(
+    monkeypatch: pytest.MonkeyPatch, destination: dict[str, Any], to: dict[str, int], *, want_ack: bool
+) -> None:
+    client = client_with_interrupted_writes(monkeypatch)
+
+    with contextlib.suppress(MeshtasticApiNoAckError):
+        await client.send_text("hi", want_ack=want_ack, packet_id=5, reply_id=3, **destination)
+
+    client._publish_event_text_message_out.assert_awaited_once_with("hi", 5, **to, reply_id=3, is_reaction=False)
+
+
+async def test_a_message_the_radio_may_have_taken_counts_as_sent_while_the_gateway_restarts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = client_with_interrupted_writes(monkeypatch)
+    del client._publish_event_text_message_out
+    client._interface.connected_node = lambda: None
+
+    assert await client.send_text("hi", want_ack=False) is True
 
 
 OTHER_NUM = 0x33333333
