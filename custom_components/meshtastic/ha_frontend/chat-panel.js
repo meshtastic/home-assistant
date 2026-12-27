@@ -27,6 +27,7 @@ const TARGET_RETRY_MS = 10 * 1000;
 const TOOLTIP_DELAY_MS = 350;
 const OFFLINE_TEXT = "The gateway is not connected. History is still available.";
 const TARGETS_LOADING_TEXT = "Waiting for the channels and nodes of the gateway. History is still available.";
+const NO_SLOT_TEXT = "All channel slots are in use. You can create this channel as soon as one is free.";
 
 const STATUS_ICONS = {
   sending: { icon: "mdi:clock-outline", label: "Sending" },
@@ -1467,6 +1468,10 @@ class MeshtasticChatPanel extends HTMLElement {
       return;
     }
     const creating = details.kind === "new-channel";
+    if (creating && !this._formField(form, "index").value) {
+      this._showError(this._gatewayNotice(gateway) || NO_SLOT_TEXT);
+      return;
+    }
     const current = creating ? null : details.data;
     const message = { type: "meshtastic/chat/channel/set", entry_id: gateway.entry_id, index: values.index };
     const changes = [];
@@ -2963,6 +2968,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const creating = !channel;
     const primary = !creating && channel.role === "PRIMARY";
     const busy = details.busy;
+    const noSlot = creating && !busy && !(gateway.free_channel_indexes || []).length;
     const currentBits = creating ? 32 : channel.position_precision_bits || 0;
     const bits = PRECISION_BITS.includes(currentBits) ? PRECISION_BITS : [...PRECISION_BITS, currentBits].sort((a, b) => a - b);
     const precisionOptions = bits
@@ -2976,7 +2982,7 @@ class MeshtasticChatPanel extends HTMLElement {
            <select name="index">${(gateway.free_channel_indexes || [])
              .map((i) => `<option value="${i}" ${i === details.id ? "selected" : ""}>Channel ${i}</option>`)
              .join("")}</select>
-         </label>`
+         </label>${noSlot ? `<p class="hint" role="status">${escapeHtml(this._gatewayNotice(gateway) || NO_SLOT_TEXT)}</p>` : ""}`
       : "";
     const keyField = primary
       ? `<p class="hint">The key of the primary channel can only be changed in the Meshtastic app: a wrong key cuts the gateway off the mesh.</p>`
@@ -3000,7 +3006,7 @@ class MeshtasticChatPanel extends HTMLElement {
           <select name="position_precision" ${busy ? "disabled" : ""}>${precisionOptions}</select>
         </label>
         <div class="actions">
-          <button type="submit" class="chip-button primary" ${busy ? "disabled" : ""}>
+          <button type="submit" class="chip-button primary" ${busy || noSlot ? "disabled" : ""}>
             <ha-icon icon="${creating ? "mdi:plus" : "mdi:content-save-outline"}"></ha-icon>${busy || (creating ? "Create channel" : "Save changes")}
           </button>
           ${
