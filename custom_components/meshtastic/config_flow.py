@@ -85,7 +85,7 @@ from .renumber import (
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
     from typing import Any, Self
 
     from habluetooth import BluetoothServiceInfo
@@ -978,15 +978,70 @@ class CannotConnectError(HomeAssistantError):
     pass
 
 
+def _find_picked_node(picked: dict[str, Any], nodes: Mapping[int, Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Return the options entry for a picked node, or None if the radio lists no node or another one there."""
+    node = nodes.get(picked["id"])
+    if node is None:
+        return None
+    key, picked_key = node_public_key(node), picked.get("public_key")
+    if key and picked_key and key != picked_key:
+        return None
+    name = node.get("user", {}).get("longName") or str(picked["id"])
+    return {**picked, "name": name} | ({"public_key": key} if key else {})
+
+
+def _node_keys(nodes: Iterable[Mapping[str, Any]]) -> set[str]:
+    """Return the known public keys of the given options entries."""
+    return {el["public_key"] for el in nodes if el.get("public_key")}
+
+
 class OptionsFlowHandler(config_entries.OptionsFlow):
     def __init__(self) -> None:
         """Initialize options flow."""
         self.options: dict[str, Any] = {}
         self.nodes: Mapping[int, Mapping[str, Any]] | None = None
+        self.saved_nodes: dict[int, dict[str, Any]] = {}
+        self.picked_nodes: dict[int, dict[str, Any]] = {}
 
-    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:  # noqa: PLR0912
+    def _use_saved_nodes(self) -> None:
+        """Start from the saved selection, which setup may change while the form is open."""
+        nodes = deepcopy(list(self.config_entry.options.get(CONF_OPTION_FILTER_NODES, [])))
+        self.options = {**self.options, CONF_OPTION_FILTER_NODES: nodes}
+        self.saved_nodes = {el["id"]: el for el in nodes}
+
+    def _use_node_edits(
+        self,
+        previous_nodes: Mapping[int, dict[str, Any]],
+        kept: Mapping[int, dict[str, Any]],
+        dropped: list[dict[str, Any]],
+        picked: Mapping[int, dict[str, Any]],
+    ) -> None:
+        """Apply the nodes kept, dropped and picked in the form to the nodes saved now."""
+        self._use_saved_nodes()
+        dropped_ids = {el["id"] for el in dropped}
+        dropped_keys = _node_keys(dropped) - _node_keys(kept.values()) - _node_keys(picked.values())
+        added_elsewhere = {
+            node_id: el
+            for node_id, el in self.saved_nodes.items()
+            if node_id not in previous_nodes and node_id not in dropped_ids and el.get("public_key") not in dropped_keys
+        }
+        self.picked_nodes = {
+            node_id: el
+            for node_id, el in picked.items()
+            if node_id not in added_elsewhere and el.get("public_key") not in _node_keys(added_elsewhere.values())
+        }
+        self.options[CONF_OPTION_FILTER_NODES] = [
+            el
+            for node_id, el in self.saved_nodes.items()
+            if node_id not in self.picked_nodes and (node_id in kept or node_id in added_elsewhere)
+        ] + list(self.picked_nodes.values())
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Edit selected nodes and gateway options using available node metadata."""
         errors: dict[str, str] = {}
+        if CONF_OPTION_FILTER_NODES not in self.options:
+            self._use_saved_nodes()
+        previous_options, previous_nodes, previous_picks = self.options, self.saved_nodes, self.picked_nodes
 
         # runtime_data is unset on an entry that never loaded, and None after a failed setup
         runtime_data = getattr(self.config_entry, "runtime_data", None)
@@ -1007,65 +1062,44 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
 
         assert self.nodes is not None  # noqa: S101 - dereferenced below; errors is set whenever it stayed None
 
-        current_filter_node_option = (
-            self.options[CONF_OPTION_FILTER_NODES]
-            if CONF_OPTION_FILTER_NODES in self.options
-            else self.config_entry.options[CONF_OPTION_FILTER_NODES]
-        )
         all_nodes = {str(k): v.get("user", {}).get("longName") or str(k) for k, v in self.nodes.items()}
-        already_selected_node_ids = [el["id"] for el in current_filter_node_option]
 
         if user_input is not None:
-            new_data = {}
-            updated_filter_node_option = deepcopy(current_filter_node_option)
-
-            removed_node_ids = [
-                node_id
-                for node_id in already_selected_node_ids
-                if str(node_id) not in user_input[CONF_OPTION_FILTER_NODES]
+            selected = {int(node_id) for node_id in user_input[CONF_OPTION_FILTER_NODES]}
+            picks = {node_id: el for node_id, el in previous_picks.items() if node_id in selected}
+            if new_node_id := int(user_input.get(CONF_OPTION_NODE) or 0):
+                picks[new_node_id] = {"id": new_node_id}
+            picked = {node_id: el for node_id, pick in picks.items() if (el := _find_picked_node(pick, self.nodes))}
+            kept = {k: el for k, el in previous_nodes.items() if k in selected and k not in picks}
+            picked_keys = _node_keys(picks.values())
+            dropped = [
+                *(el for k, el in previous_nodes.items() if k not in kept and el.get("public_key") not in picked_keys),
+                *(el for node_id, el in previous_picks.items() if node_id not in picks),
             ]
-            for node_id in removed_node_ids:
-                updated_filter_node_option = [e for e in updated_filter_node_option if e["id"] != node_id]
 
-            if user_input.get(CONF_OPTION_NODE):
-                # Add the new node
-                updated_filter_node_option.append(
-                    {
-                        "id": int(user_input[CONF_OPTION_NODE]),
-                        "name": (
-                            self.nodes[int(user_input[CONF_OPTION_NODE])].get("user", {}).get("longName")
-                            or str(user_input[CONF_OPTION_NODE])
-                        ),
-                    }
-                )
+            add_another_node = user_input.get(CONF_OPTION_ADD_ANOTHER_NODE, False)
+            if not add_another_node and not await validate_tcp_proxy_port(self.hass, self.config_entry, user_input):
+                errors["base"] = "option_invalid"
+                errors["tcp_proxy"] = "port_in_use"
+            if len(picked) < len(picks):
+                errors["base"] = "invalid_node"
 
-            if user_input.get(CONF_OPTION_ADD_ANOTHER_NODE, False):
-                self.options[CONF_OPTION_FILTER_NODES] = updated_filter_node_option
-                return await self.async_step_init()
-            new_data[CONF_OPTION_FILTER_NODES] = updated_filter_node_option
+            sections = (
+                CONF_OPTION_NOTIFY_PLATFORM,
+                CONF_OPTION_WEB_CLIENT,
+                CONF_OPTION_TCP_PROXY,
+                CONF_OPTION_CHAT,
+            )
+            self.options = {**previous_options, **{key: user_input[key] for key in sections if key in user_input}}
 
-            if CONF_OPTION_NOTIFY_PLATFORM in user_input:
-                new_data[CONF_OPTION_NOTIFY_PLATFORM] = user_input[CONF_OPTION_NOTIFY_PLATFORM]
+            self._use_node_edits(previous_nodes, kept, dropped, picked)
+            if self.saved_nodes.keys() != previous_nodes.keys():
+                errors["base"] = "nodes_changed"
 
-            if CONF_OPTION_WEB_CLIENT in user_input:
-                new_data[CONF_OPTION_WEB_CLIENT] = user_input[CONF_OPTION_WEB_CLIENT]
+            if not errors and not add_another_node:
+                return self.async_create_entry(title="", data=self.options)
 
-            if CONF_OPTION_CHAT in user_input:
-                new_data[CONF_OPTION_CHAT] = user_input[CONF_OPTION_CHAT]
-
-            if CONF_OPTION_TCP_PROXY in user_input:
-                if not await validate_tcp_proxy_port(self.hass, self.config_entry, user_input):
-                    errors["base"] = "option_invalid"
-                    errors["tcp_proxy"] = "port_in_use"
-                else:
-                    new_data[CONF_OPTION_TCP_PROXY] = user_input[CONF_OPTION_TCP_PROXY]
-
-            if not errors:
-                return self.async_create_entry(
-                    title="",
-                    data=new_data,
-                )
-
+        already_selected_node_ids = [el["id"] for el in self.options[CONF_OPTION_FILTER_NODES]]
         selected_nodes = {
             str(node_id): all_nodes.get(str(node_id), f"Unknown (id: {node_id})")
             for node_id in already_selected_node_ids
@@ -1097,7 +1131,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     selected_nodes
                 ),
                 **_build_add_node_schema(
-                    self.options if CONF_OPTION_FILTER_NODES in self.options else self.config_entry.options,
+                    self.options,
                     self.nodes,
                     node_selection_required=False,
                 ).schema,
@@ -1108,7 +1142,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     _build_meshtastic_web_schema(webclient_options), {"collapsed": True}
                 ),
                 vol.Required(CONF_OPTION_TCP_PROXY): data_entry_flow.section(
-                    _build_meshtastic_tcp_schema(tcp_proxy_options), {"collapsed": "tcp_proxy" in errors}
+                    _build_meshtastic_tcp_schema(tcp_proxy_options), {"collapsed": "tcp_proxy" not in errors}
                 ),
                 vol.Required(CONF_OPTION_CHAT): data_entry_flow.section(
                     _build_chat_schema(chat_options), {"collapsed": True}
