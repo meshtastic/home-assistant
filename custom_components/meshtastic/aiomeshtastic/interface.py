@@ -1406,6 +1406,22 @@ class MeshInterface:
 
         return packet
 
+    @staticmethod
+    def _has_reading(payload: object) -> bool:
+        """
+        Return False for a position without coordinates or telemetry without values, as in a request for them.
+
+        Environment telemetry without values counts as a reading: its sensors are gone.
+        """
+        if isinstance(payload, mesh_pb2.Position):
+            return payload.HasField("latitude_i") and payload.HasField("longitude_i")
+        if isinstance(payload, telemetry_pb2.Telemetry):
+            variant = payload.WhichOneof("variant")
+            return variant == "environment_metrics" or (
+                variant is not None and bool(getattr(payload, variant).ListFields())
+            )
+        return True
+
     async def _apply_mesh_packet_state(self, packet: Packet[Any], *, notify: bool) -> None:
         """
         Fold a mesh packet's node state (telemetry, position, announcement) into the database.
@@ -1416,6 +1432,9 @@ class MeshInterface:
         application is also not a live update to keep through a discard, so
         only the packet loop's notify=True application is noted as one.
         """
+        if not self._has_reading(packet.app_payload):
+            return
+
         node_id = int(cast("int", packet.from_id))
         if packet.port_num == portnums_pb2.PortNum.TELEMETRY_APP:
             updates: dict[str, Any] = json_format.MessageToDict(packet.app_payload)
@@ -1606,7 +1625,7 @@ class MeshInterface:
         # notify reports each changed node once with its final record
         if packet.HasField("packet"):
             parsed = self._parse_mesh_packet(packet)
-            if parsed is not None:
+            if parsed is not None and self._has_reading(parsed.app_payload):
                 if parsed.from_id in self._node_database or parsed.port_num == portnums_pb2.PortNum.NODEINFO_APP:
                     if parsed.port_num == portnums_pb2.PortNum.POSITION_APP:
                         fields.add("position")
