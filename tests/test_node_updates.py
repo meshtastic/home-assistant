@@ -42,11 +42,13 @@ def bare_client(hass: HomeAssistant | None = None) -> MeshtasticApiClient:
     client._hass = hass
     client._config_entry_id = "entry"
     client._interface = MagicMock()
+    client._interface.identity_refused = False
     client._seen_node_ids = set()
     client._seen_public_keys = set()
     client._node_discovery_seeded = False
     client._interface.connected_node_info.return_value = None
     client._store_forward_seen = {}
+    client._startup_gate = api._StartupGate(held=False)
     return client
 
 

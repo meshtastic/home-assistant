@@ -44,7 +44,9 @@ def bare_client(hass: HomeAssistant) -> MeshtasticApiClient:
     client._hass = hass
     client._config_entry_id = "entry"
     client._interface = MagicMock()
+    client._interface.identity_refused = False
     client._store_forward_seen = {}
+    client._startup_gate = api._StartupGate(held=False)
     client.get_own_node = lambda: {"num": GATEWAY_NUM}  # type: ignore[method-assign]
     return client
 

@@ -357,6 +357,9 @@ async def async_setup_entry(
         expected_gateway_node_num=known_num,
         gateway_identity_conflicted=evidence_conflicted,
         on_gateway_identity_pinned=persisted_identity.persist,
+        # Mesh Chat and the message logger subscribe late in setup, so events that
+        # name the gateway are held until then: a startup message still reaches them
+        hold_events_until_released=True,
     )
 
     try:
@@ -516,6 +519,9 @@ async def _async_setup_connected_entry(  # noqa: PLR0913
     # last, with no await after it: a refusal during any setup step above
     # fails the entry instead of registering the replacement as this gateway
     _raise_if_gateway_identity_refused(client)
+    # every consumer of the gateway events (the message logger, Mesh Chat and the
+    # platforms) is subscribed from here on: release the startup packets held for them
+    client.release_startup_events()
 
 
 def _raise_if_gateway_identity_refused(client: MeshtasticApiClient) -> None:

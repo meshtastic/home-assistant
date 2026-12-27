@@ -130,6 +130,75 @@ class MeshtasticApiClientIdentityError(MeshtasticApiClientError):
     """The endpoint serves a different radio than the entry was set up for."""
 
 
+class _StartupGate:
+    """
+    Hold gateway-naming events until the entry setup has subscribed every listener.
+
+    A listener takes a ticket when its packet arrives, before it waits for the gateway
+    to be confirmed, and the gate lets the tickets through in arrival order, one per
+    event loop turn. Without the tickets, a listener still resuming from the
+    confirmation wait could let a later packet's listener reach the gate first: a
+    Store & Forward replay that passed first would record itself as the delivery and
+    suppress an earlier live copy.
+    """
+
+    def __init__(self, *, held: bool) -> None:
+        self._released = not held
+        self._next_ticket = 0
+        self._turn = 0
+        self._waiting: dict[int, asyncio.Future[None]] = {}
+        self._gone: set[int] = set()
+        self._pumping = False
+
+    def take_ticket(self) -> int:
+        """Reserve this packet's place in arrival order."""
+        ticket = self._next_ticket
+        self._next_ticket += 1
+        return ticket
+
+    async def pass_gate(self, ticket: int) -> None:
+        """Return on this ticket's turn: after the release and after every earlier ticket."""
+        if self._released and ticket == self._turn and not self._waiting and not self._pumping:
+            self._turn += 1
+            return
+        waiter: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._waiting[ticket] = waiter
+        self._pump()
+        await waiter
+
+    def abandon(self, ticket: int) -> None:
+        """Give up a ticket whose listener stops before its turn (refused, no gateway, cancelled)."""
+        self._waiting.pop(ticket, None)
+        if ticket >= self._turn:
+            self._gone.add(ticket)
+        self._pump()
+
+    def release(self) -> None:
+        """Open the gate: waiting tickets pass in arrival order, one per loop turn."""
+        self._released = True
+        self._pump()
+
+    def _pump(self) -> None:
+        if not self._released or self._pumping:
+            return
+        while self._turn in self._gone:
+            self._gone.discard(self._turn)
+            self._turn += 1
+        waiter = self._waiting.pop(self._turn, None)
+        if waiter is None:
+            return  # the ticket whose turn it is has not reached the gate yet
+        self._pumping = True
+        self._turn += 1
+        if not waiter.done():
+            waiter.set_result(None)
+        # the woken listener publishes before the next ticket is let through
+        asyncio.get_running_loop().call_soon(self._end_turn)
+
+    def _end_turn(self) -> None:
+        self._pumping = False
+        self._pump()
+
+
 class MeshtasticApiClient:
     def __init__(  # noqa: PLR0913
         self,
@@ -143,6 +212,7 @@ class MeshtasticApiClient:
         gateway_identity_conflicted: bool = False,
         on_gateway_key_learned: Callable[[str], None] | None = None,
         on_gateway_identity_pinned: Callable[[int, str | None], None] | None = None,
+        hold_events_until_released: bool = False,
     ) -> None:
         self._logger = LOGGER.getChild(self.__class__.__name__)
         self._connected = asyncio.Event()
@@ -197,6 +267,11 @@ class MeshtasticApiClient:
         # value: True when first delivered as a replay, so a later live copy of
         # the same message is not fired again (live-live repeats keep existing behaviour)
         self._store_forward_seen: dict[tuple[int | None, int, str], bool] = {}
+        # Events that name the gateway are held while this is unset: a config entry
+        # subscribes Mesh Chat and the message logger only after connect() returns, so
+        # an event published before then is missed by both. Entry setup holds them
+        # until every listener is subscribed and then calls release_startup_events().
+        self._startup_gate = _StartupGate(held=hold_events_until_released)
 
         add_listener = self._interface.add_packet_app_listener
         add_listener(packet_type=portnums_pb2.PortNum.NODEINFO_APP, callback=self._on_node_info, as_dict=True)
@@ -283,6 +358,10 @@ class MeshtasticApiClient:
         """Adopt the gateway identity entry setup proved and persisted."""
         self._interface.confirm_gateway_identity(node_num, public_key)
 
+    def release_startup_events(self) -> None:
+        """Publish the events held while the entry was setting up: every listener is subscribed now."""
+        self._startup_gate.release()
+
     async def _async_wait_node_ready(self) -> None:
         # The readiness event is cleared whenever the connection drops or the node re-runs its config
         # exchange, so an unbounded wait would hang setup on a radio that never comes back.
@@ -329,6 +408,49 @@ class MeshtasticApiClient:
 
     def get_own_node(self) -> Mapping[str, Any]:
         return self._interface.connected_node() or {}
+
+    async def _async_gateway_num(self) -> int | None:
+        """
+        Return the gateway's node number, waiting for the gateway to be confirmed.
+
+        Events carry the gateway number, but get_own_node() is empty until the startup
+        config exchange has completed. A packet that reaches a listener before then
+        waits for the confirmation and fires once with the confirmed gateway, instead
+        of being lost to a KeyError. None means no gateway can be named: the connection
+        was refused (terminal, so the listener stops instead of waiting for a
+        confirmation that cannot come) or the exchange never identified a gateway.
+
+        Once confirmed, the wait continues until the entry releases its events: Mesh
+        Chat and the message logger subscribe only after connect() returns, so an
+        event published before then is missed by both, and remembering the message as
+        delivered would suppress the replay that would have reached them.
+        """
+        # the ticket is taken before any wait, so the gate lets packets through in
+        # the order they arrived, whatever order their listeners reach the gate in
+        ticket = self._startup_gate.take_ticket()
+        passed = False
+        try:
+            while "num" not in self.get_own_node():
+                if self.identity_refused:
+                    # terminal: no confirmation can follow a refused gateway
+                    return None
+                if not await self._interface.connected_node_ready():
+                    continue  # readiness was cleared again before this waiter resumed
+                if "num" not in self.get_own_node():
+                    # a completed exchange that never identified the gateway names none
+                    return None
+            # read the confirmed number before the wait: a reconnect during the wait
+            # clears the connected node, but the packet still came from this gateway
+            gateway_num = cast("int", self.get_own_node()["num"])
+            await self._startup_gate.pass_gate(ticket)
+            if self.identity_refused:
+                # refused while the packet waited for its turn: publish nothing
+                return None
+            passed = True
+        finally:
+            if not passed:
+                self._startup_gate.abandon(ticket)
+        return gateway_num
 
     def get_node_info(self, node_id: int) -> MeshNode | None:
         return self._interface.find_node(node_id=node_id)
@@ -590,6 +712,12 @@ class MeshtasticApiClient:
             self._hass.bus.async_fire(EVENT_MESHTASTIC_API_NODE_DISCOVERED, dict(event_data))
 
     async def _on_text_message(self, node: MeshNode, packet: Packet) -> None:
+        # The event names the gateway, which only the confirmed config exchange
+        # provides: a message that arrives while the gateway is still starting up
+        # waits for it here, so it is delivered once instead of lost to a KeyError.
+        gateway_id = await self._async_gateway_num()
+        if gateway_id is None:
+            return
         if packet.to_id == MeshInterface.BROADCAST_NUM:
             to_channel = packet.channel_index
             to_node = None
@@ -611,6 +739,7 @@ class MeshtasticApiClient:
             packet.app_payload,
             to_node=to_node,
             to_channel=to_channel,
+            gateway=gateway_id,
             remember=(
                 (packet.from_id, packet.mesh_packet.id, packet.app_payload, False) if packet.mesh_packet.id else None
             ),
@@ -652,12 +781,18 @@ class MeshtasticApiClient:
         # it against this gateway's direct-message entity. (A broadcast replay
         # may also arrive under the broadcast address.) Off-target replays are
         # dropped unrecorded, so a correctly addressed copy can still deliver.
-        gateway_id = self.get_own_node().get("num")
-        if packet.to_id != gateway_id and not (
-            rr == storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST and packet.to_id == MeshInterface.BROADCAST_NUM
-        ):
+        gateway_id = await self._async_gateway_num()
+        addressed_here = gateway_id is not None and (
+            packet.to_id == gateway_id
+            or (
+                rr == storeforward_pb2.StoreAndForward.ROUTER_TEXT_BROADCAST
+                and packet.to_id == MeshInterface.BROADCAST_NUM
+            )
+        )
+        if not addressed_here:
             _LOGGER.debug("Ignoring Store & Forward replay addressed to %s, not this gateway", packet.to_id)
             return
+        assert gateway_id is not None  # noqa: S101  (a None gateway is never addressed here)
         original_id = store_forward.original_id or packet.mesh_packet.id
         if original_id and self._already_delivered(packet.from_id, original_id, message):
             _LOGGER.debug("Ignoring repeated Store & Forward replay of packet %s", original_id)
@@ -673,6 +808,7 @@ class MeshtasticApiClient:
             message,
             to_node=to_node,
             to_channel=to_channel,
+            gateway=gateway_id,
             store_forward=True,
             message_id=original_id or None,
             remember=(packet.from_id, original_id, message, True) if original_id else None,
@@ -704,6 +840,7 @@ class MeshtasticApiClient:
         *,
         to_node: int | None,
         to_channel: int | None,
+        gateway: int,
         store_forward: bool = False,
         message_id: int | None = None,
         remember: tuple[int | None, int, str, bool] | None = None,
@@ -718,7 +855,7 @@ class MeshtasticApiClient:
                 "from_short_name": from_short_name,
                 "from_long_name": from_long_name,
                 "to": {"node": to_node, "channel": to_channel},
-                "gateway": self.get_own_node()["num"],
+                "gateway": gateway,
                 "message": message,
                 # hop_start is 0 on packets from firmware too old to set it, so the hop count is unknown
                 "hops_away": (
@@ -749,6 +886,9 @@ class MeshtasticApiClient:
             self._remember_text_message(*remember[:3], replay=remember[3])
 
     async def _on_detection_sensor(self, node: MeshNode, packet: Packet) -> None:
+        gateway_id = await self._async_gateway_num()
+        if gateway_id is None:
+            return
         if packet.to_id == MeshInterface.BROADCAST_NUM:
             to_channel = packet.channel_index
             to_node = None
@@ -761,7 +901,7 @@ class MeshtasticApiClient:
             {
                 "from": packet.from_id,
                 "to": {"node": to_node, "channel": to_channel},
-                "gateway": self.get_own_node()["num"],
+                "gateway": gateway_id,
                 "message": packet.app_payload,
             },
         )
@@ -771,6 +911,9 @@ class MeshtasticApiClient:
         self._hass.bus.async_fire(EVENT_MESHTASTIC_API_DETECTION_SENSOR, event_data)
 
     async def _on_waypoint(self, node: MeshNode, packet: Packet) -> None:
+        gateway_id = await self._async_gateway_num()
+        if gateway_id is None:
+            return
         waypoint = self._message_to_dict(packet.app_payload)
         self._modify_position(waypoint)
 
@@ -786,7 +929,7 @@ class MeshtasticApiClient:
             {
                 "from": packet.from_id,
                 "to": {"node": to_node, "channel": to_channel},
-                "gateway": self.get_own_node()["num"],
+                "gateway": gateway_id,
                 "waypoint": waypoint,
             },
         )
@@ -796,6 +939,9 @@ class MeshtasticApiClient:
         self._hass.bus.async_fire(EVENT_MESHTASTIC_API_WAYPOINT, event_data)
 
     async def _on_mesh_beacon(self, node: MeshNode, packet: Packet) -> None:
+        gateway_id = await self._async_gateway_num()
+        if gateway_id is None:
+            return
         if packet.to_id == MeshInterface.BROADCAST_NUM:
             to_channel = packet.channel_index
             to_node = None
@@ -809,7 +955,7 @@ class MeshtasticApiClient:
             {
                 "from": packet.from_id,
                 "to": {"node": to_node, "channel": to_channel},
-                "gateway": self.get_own_node()["num"],
+                "gateway": gateway_id,
                 "beacon": self._message_to_dict(packet.app_payload),
                 "hop_start": packet.mesh_packet.hop_start,
                 "hop_limit": packet.mesh_packet.hop_limit,
