@@ -825,7 +825,7 @@ class MeshtasticChat:
         Create or change a channel on the gateway; fields left out keep their current value.
 
         ``expected_url`` is the ``settings_url`` of the channel the caller means to change, None for a free slot. The
-        change is refused when the slot holds something else by now.
+        change is refused when the slot of the gateway holds something else by now, or when it can't be read.
 
         A disabled slot becomes a secondary channel with a fresh AES-256 key unless another key is chosen. The
         primary channel keeps its role and key: changing those would move the gateway to another mesh, which is
@@ -835,6 +835,7 @@ class MeshtasticChat:
             msg = f"Channel index must be between 0 and {CHAT_CHANNEL_COUNT - 1}"
             raise vol.Invalid(msg)
         client = self.entry.runtime_data.client
+        await client.async_read_channel(index)
         current = await self._async_get_channel(index)
         if expected_url != client.channel_url([index], lora=False):
             msg = f"Channel {index} changed since it was opened; close it and open it again"

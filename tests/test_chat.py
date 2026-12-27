@@ -75,6 +75,7 @@ class FakeClient:
             2: self._channel(2, "DISABLED", "", ""),
         }
         self.written_channels: list[dict[str, Any]] = []
+        self.changed_on_radio: dict[int, dict[str, Any]] = {}  # by another client, not known here yet
         self.hop_limit = 3
         self.metadata = {"firmwareVersion": "2.7.26.abcdef", "hwModel": "HELTEC_V3", "role": "CLIENT"}
 
@@ -134,6 +135,12 @@ class FakeClient:
 
     async def async_get_channels(self) -> list[dict[str, Any]]:
         return [self.channels[i] for i in sorted(self.channels)]
+
+    async def async_read_channel(self, index: int) -> None:
+        if self.request_error is not None:
+            raise self.request_error
+        if index in self.changed_on_radio:
+            self.channels[index] = self.changed_on_radio.pop(index)
 
     async def async_write_channel(  # noqa: PLR0913
         self,
@@ -998,6 +1005,41 @@ async def test_websocket_channel_set_refuses_a_replaced_channel(
     await ws.send_json({"id": 8, **command, "index": 1, "name": "Mine", "expected_url": None})
     assert (await ws.receive_json())["success"]
     await async_unload_chat(hass, entry)
+
+
+@pytest.mark.parametrize(
+    ("index", "on_radio", "change"),
+    [
+        (1, ("SECONDARY", "New", "AQ=="), {"name": "Old2"}),
+        (1, ("SECONDARY", "New", "AQ=="), {"role": "DISABLED"}),
+        (1, ("DISABLED", "", ""), {"uplink_enabled": True}),
+        (2, ("SECONDARY", "Taken", "AQ=="), {"role": "SECONDARY", "name": "Mine"}),
+    ],
+    ids=["change", "disable", "change-of-a-deleted-one", "new-in-a-taken-slot"],
+)
+async def test_a_channel_changed_only_on_the_radio_is_not_overwritten(
+    chat_setup: ChatSetup, index: int, on_radio: tuple[str, str, str], change: dict[str, Any]
+) -> None:
+    _, chat, client = chat_setup
+    opened = client.channel_url([index], lora=False)
+    client.changed_on_radio[index] = FakeClient._channel(index, *on_radio)
+
+    with pytest.raises(vol.Invalid, match="changed since it was opened"):
+        await chat.async_set_channel(index, expected_url=opened, **change)
+    assert client.written_channels == []
+
+    await chat.async_set_channel(index, expected_url=client.channel_url([index], lora=False), name="Again")
+    assert [c["name"] for c in client.written_channels] == ["Again"]
+
+
+async def test_a_channel_that_cannot_be_read_is_not_written(chat_setup: ChatSetup) -> None:
+    _, chat, client = chat_setup
+    client.request_error = MeshtasticApiClientError("No answer")
+    write = client.async_write_channel = AsyncMock()
+
+    with pytest.raises(MeshtasticApiClientError, match="No answer"):
+        await chat.async_set_channel(1, expected_url=client.channel_url([1], lora=False), name="New")
+    write.assert_not_awaited()
 
 
 async def test_websocket_channel_set_checks_after_a_running_change(

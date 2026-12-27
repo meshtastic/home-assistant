@@ -9,6 +9,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import secrets
 from copy import deepcopy
 from datetime import timedelta
 from enum import StrEnum
@@ -960,6 +961,13 @@ class MeshtasticApiClient:
         except MeshtasticError as e:
             raise self._request_failed(e) from e
 
+    async def async_read_channel(self, index: int) -> None:
+        """Read a channel from the gateway again, as another client may have changed it since."""
+        try:
+            await self._interface.request_channel(index)
+        except MeshtasticError as e:
+            raise self._request_failed(e) from e
+
     async def async_write_channel(  # noqa: PLR0913
         self,
         index: int,
@@ -971,8 +979,21 @@ class MeshtasticApiClient:
         downlink_enabled: bool,
         position_precision: int,
     ) -> Mapping[str, Any]:
-        """Write a channel to the gateway and return the channel as the gateway stored it."""
-        channel = channel_pb2.Channel(index=index, role=channel_pb2.Channel.Role.Value(role))
+        """
+        Write a channel to the gateway and return the channel as the gateway stored it.
+
+        Settings without a parameter keep the last known value. Another name or key gives a channel that has an id a
+        new one, as ``ChannelSettings.id`` asks for.
+        """
+        new_role = channel_pb2.Channel.Role.Value(role)
+        channel = channel_pb2.Channel()
+        current = next((c for c in self._interface.connected_node_channels() or [] if c.index == index), None)
+        if current is not None and channel_pb2.Channel.Role.DISABLED not in (current.role, new_role):
+            channel.CopyFrom(current)
+            if channel.settings.id and (channel.settings.name, channel.settings.psk) != (name, psk):
+                channel.settings.id = secrets.randbits(32)
+        channel.index = index
+        channel.role = new_role
         channel.settings.name = name
         channel.settings.psk = psk
         channel.settings.uplink_enabled = uplink_enabled
