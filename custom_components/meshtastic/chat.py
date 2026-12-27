@@ -281,6 +281,8 @@ class MeshtasticChat:
         self._unsubscribe_coordinator: CALLBACK_TYPE | None = None
         self._gateway_available = True
         self._pending: set[asyncio.Task] = set()
+        # held while a channel is checked and written, so a change cannot pass the check of one still being written
+        self.channel_lock = asyncio.Lock()
 
     @property
     def requires_admin(self) -> bool:
@@ -768,6 +770,8 @@ class MeshtasticChat:
         if channel is None or channel.get("role") == CHAT_CHANNEL_ROLE_DISABLED:
             msg = f"Unknown channel {index}"
             raise vol.Invalid(msg)
+        # before the next await, so it belongs to the settings shown: the panel sends it back as expected_url
+        settings_url = client.channel_url([index], lora=False) if share_urls else None
         settings = channel.get("settings", {})
         module_settings = settings.get("moduleSettings", {})
         lora = (await client.async_get_node_local_config()).get("lora", {})
@@ -800,12 +804,14 @@ class MeshtasticChat:
             "conversation": channel_conversation(index),
             "url": client.channel_url([index], add=True) if share_urls else None,
             "url_all": client.channel_url() if share_urls else None,
+            "settings_url": settings_url,
         }
 
     async def async_set_channel(  # noqa: PLR0913
         self,
         index: int,
         *,
+        expected_url: str | None,
         role: str | None = None,
         name: str | None = None,
         key: str = CHAT_CHANNEL_KEY_KEEP,
@@ -817,6 +823,9 @@ class MeshtasticChat:
         """
         Create or change a channel on the gateway; fields left out keep their current value.
 
+        ``expected_url`` is the ``settings_url`` of the channel the caller means to change, None for a free slot. The
+        change is refused when the slot holds something else by now.
+
         A disabled slot becomes a secondary channel with a fresh AES-256 key unless another key is chosen. The
         primary channel keeps its role and key: changing those would move the gateway to another mesh, which is
         left to the apps on purpose.
@@ -826,6 +835,9 @@ class MeshtasticChat:
             raise vol.Invalid(msg)
         client = self.entry.runtime_data.client
         current = await self._async_get_channel(index)
+        if expected_url != client.channel_url([index], lora=False):
+            msg = f"Channel {index} changed since it was opened; close it and open it again"
+            raise vol.Invalid(msg)
         current_role = (current or {}).get("role", CHAT_CHANNEL_ROLE_DISABLED)
         settings = (current or {}).get("settings", {})
         creating = current_role == CHAT_CHANNEL_ROLE_DISABLED
@@ -1405,6 +1417,7 @@ async def websocket_chat_channel(
         vol.Optional("position_precision"): vol.All(
             vol.Coerce(int), vol.Range(min=0, max=CHAT_POSITION_PRECISION_FULL)
         ),
+        vol.Required("expected_url"): vol.Any(str, None),
     }
 )
 @websocket_api.async_response
@@ -1417,16 +1430,18 @@ async def websocket_chat_channel_set(
         connection.send_error(msg["id"], websocket_api.ERR_UNAUTHORIZED, "Channel management is not enabled for you")
         return
     try:
-        result = await chat.async_set_channel(
-            msg["index"],
-            role=msg.get("role"),
-            name=msg.get("name"),
-            key=msg["key"],
-            uplink_enabled=msg.get("uplink_enabled"),
-            downlink_enabled=msg.get("downlink_enabled"),
-            position_precision=msg.get("position_precision"),
-            user=connection.user,
-        )
+        async with chat.channel_lock:
+            result = await chat.async_set_channel(
+                msg["index"],
+                role=msg.get("role"),
+                name=msg.get("name"),
+                key=msg["key"],
+                uplink_enabled=msg.get("uplink_enabled"),
+                downlink_enabled=msg.get("downlink_enabled"),
+                position_precision=msg.get("position_precision"),
+                expected_url=msg["expected_url"],
+                user=connection.user,
+            )
     except vol.Invalid as e:
         connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
         return
