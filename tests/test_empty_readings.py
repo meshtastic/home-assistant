@@ -87,6 +87,7 @@ async def test_the_node_database_keeps_its_readings(
     assert node["position"] == {"latitudeI": 10, "longitudeI": 20}
     assert node["deviceMetrics"] == {"batteryLevel": 88}
     assert node["lastHeard"] == NOW
+    assert updates
     assert all(update["deviceMetrics"] and update["position"] for _, update in updates)
 
 
