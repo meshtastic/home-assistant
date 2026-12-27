@@ -947,13 +947,12 @@ class MeshtasticApiClient:
         except MeshtasticError as e:
             raise self._request_failed(e) from e
 
-    async def _current_channel(self, index: int) -> channel_pb2.Channel | None:
-        """Return a channel as the gateway has it now, or the last known one when the gateway does not answer."""
+    async def async_read_channel(self, index: int) -> None:
+        """Read a channel from the gateway again, as another client may have changed it since."""
         try:
-            return await self._interface.request_channel(index)
-        except MeshtasticError:
-            self._logger.debug("Could not read channel %s before writing it", index, exc_info=True)
-        return next((c for c in self._interface.connected_node_channels() or [] if c.index == index), None)
+            await self._interface.request_channel(index)
+        except MeshtasticError as e:
+            raise self._request_failed(e) from e
 
     async def async_write_channel(  # noqa: PLR0913
         self,
@@ -969,12 +968,12 @@ class MeshtasticApiClient:
         """
         Write a channel to the gateway and return the channel as the gateway stored it.
 
-        Settings without a parameter keep their value. Another name or key gives a channel that has an id a new one,
-        as ``ChannelSettings.id`` asks for.
+        Settings without a parameter keep the last known value. Another name or key gives a channel that has an id a
+        new one, as ``ChannelSettings.id`` asks for.
         """
         new_role = channel_pb2.Channel.Role.Value(role)
         channel = channel_pb2.Channel()
-        current = await self._current_channel(index)
+        current = next((c for c in self._interface.connected_node_channels() or [] if c.index == index), None)
         if current is not None and channel_pb2.Channel.Role.DISABLED not in (current.role, new_role):
             channel.CopyFrom(current)
             if channel.settings.id and (channel.settings.name, channel.settings.psk) != (name, psk):

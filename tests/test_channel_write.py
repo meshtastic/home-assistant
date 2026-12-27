@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from custom_components.meshtastic.aiomeshtastic.errors import MeshtasticError
 from custom_components.meshtastic.aiomeshtastic.protobuf import channel_pb2
 from custom_components.meshtastic.api import MeshtasticApiClient
 
@@ -30,18 +29,14 @@ def _stored(role: channel_pb2.Channel.Role.ValueType) -> channel_pb2.Channel:
 
 
 async def _write(
-    stored: channel_pb2.Channel, role: str, *, readable: bool = True, name: str = "Old", psk: bytes = b"o" * 32
+    stored: channel_pb2.Channel, role: str, *, name: str = "Old", psk: bytes = b"o" * 32
 ) -> channel_pb2.Channel:
-    known = channel_pb2.Channel()
-    known.CopyFrom(stored)
-    if readable:
-        known.settings.module_settings.is_muted = False
     client = object.__new__(MeshtasticApiClient)
     client._logger = MagicMock()
     client._interface = SimpleNamespace(
-        connected_node_channels=lambda: [channel_pb2.Channel(index=0, role=Role.PRIMARY), known],
+        connected_node_channels=lambda: [channel_pb2.Channel(index=0, role=Role.PRIMARY), stored],
         write_channel=AsyncMock(),
-        request_channel=AsyncMock(return_value=stored) if readable else AsyncMock(side_effect=MeshtasticError),
+        request_channel=AsyncMock(return_value=stored),
     )
     await client.async_write_channel(
         1,
@@ -55,10 +50,9 @@ async def _write(
     return client._interface.write_channel.await_args.args[0]
 
 
-@pytest.mark.parametrize("readable", [True, False], ids=["read-from-radio", "last-known"])
-async def test_a_change_keeps_the_mute_and_the_id(*, readable: bool) -> None:
+async def test_a_change_keeps_the_mute_and_the_id() -> None:
     stored = _stored(Role.SECONDARY)
-    written = await _write(stored, "SECONDARY", readable=readable)
+    written = await _write(stored, "SECONDARY")
 
     assert written.settings.module_settings.is_muted
     assert written.settings.id == 77
