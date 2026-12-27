@@ -36,6 +36,7 @@ from .api import (
     EVENT_MESHTASTIC_API_TEXT_MESSAGE,
     MeshtasticApiClientError,
 )
+from .channel_identity import async_channels_on_air
 from .const import (
     CHAT_ACK_TIMEOUT,
     CHAT_CHANNEL_COUNT,
@@ -88,6 +89,7 @@ if TYPE_CHECKING:
     from homeassistant.auth.models import User
     from homeassistant.config_entries import ConfigEntry
 
+    from .channel_identity import ChannelIdentity
     from .data import MeshtasticConfigEntry
 
 _LOGGER = LOGGER.getChild(__name__)
@@ -168,13 +170,13 @@ def _is_public_channel(psk: str | None) -> bool:
     return length is not None and length <= 1
 
 
-def _channel_fingerprint(entry_id: str, index: int, settings: Mapping[str, Any]) -> str:
+def _channel_fingerprint(entry_id: str, index: int, channel: ChannelIdentity) -> str:
     """Tell a channel from another one in the same slot by its name and key, without giving away the key."""
     digest = hashlib.blake2b(f"{entry_id}:{index}".encode(), digest_size=16)
     digest.update(b"\0")
-    digest.update((settings.get("psk") or "").encode())
+    digest.update(channel.key.encode())
     digest.update(b"\0")
-    digest.update((settings.get("name") or "").encode())
+    digest.update(channel.name.encode())
     return digest.hexdigest()
 
 
@@ -512,7 +514,9 @@ class MeshtasticChat:
         client = self.entry.runtime_data.client
         channels = []
         used_indexes = set()
-        for channel in await client.async_get_channels():
+        device_channels = await client.async_get_channels()
+        on_air = await async_channels_on_air(client, device_channels)
+        for channel in device_channels:
             role = channel.get("role")
             if role == CHAT_CHANNEL_ROLE_DISABLED:
                 continue
@@ -524,7 +528,7 @@ class MeshtasticChat:
                     "name": _channel_name(channel),
                     "primary": role == CHAT_CHANNEL_ROLE_PRIMARY,
                     "public": _is_public_channel(channel.get("settings", {}).get("psk")),
-                    "fingerprint": _channel_fingerprint(self.entry.entry_id, index, channel.get("settings", {})),
+                    "fingerprint": _channel_fingerprint(self.entry.entry_id, index, on_air[index]),
                     "conversation": channel_conversation(index),
                 }
             )

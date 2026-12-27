@@ -581,8 +581,10 @@ class MeshtasticChatPanel extends HTMLElement {
     this._mapStates = null;
     this._mapView = null; // { data, focus, filter, element } while the full map is shown
     this._tooltipTimer = null;
-    this._drafts = new Map(); // `${entryId}|${conversation}` -> { text, channel, notice } that is not sent yet
+    this._drafts = new Map(); // `${entryId}|${conversation}` -> { text, edit, channel, notice } that is not sent yet
     this._draftKey = null; // the conversation that the text box belongs to
+    this._edits = 0;
+    this._draftEdit = 0; // the number of the last edit of the text box, to tell a sent text from the same one typed again
     this._draftChannel = null; // the fingerprint of the channel that the text was written for
     this._draftNotice = ""; // why the text was removed, shown until another one is typed
     this._reply = null; // { entryId, conversation, id, name, text } while a message is being answered
@@ -1035,8 +1037,8 @@ class MeshtasticChatPanel extends HTMLElement {
   async _send() {
     const gateway = this._gateway();
     const conversation = this._conversation;
-    const draft = this._textarea.value;
-    const text = draft.trim();
+    const edit = this._draftEdit;
+    const text = this._textarea.value.trim();
     if (!gateway || !conversation || !text || this._sending) return;
     if (this._composedLength(text) > gateway.max_bytes) return;
 
@@ -1059,11 +1061,8 @@ class MeshtasticChatPanel extends HTMLElement {
       if (cached && stillOpen) this._renderMessages({ stickToBottom: true });
       const draftKey = `${gateway.entry_id}|${conversation}`;
       if (draftKey === this._draftKey) {
-        if (this._textarea.value === draft) {
-          this._textarea.value = "";
-          this._autoGrow();
-        }
-      } else if ((this._drafts.get(draftKey) || {}).text === draft) {
+        if (this._draftEdit === edit) this._setDraft("");
+      } else if ((this._drafts.get(draftKey) || {}).edit === edit) {
         this._drafts.delete(draftKey);
       }
       if (this._reply === reply) this._cancelReply();
@@ -1153,8 +1152,7 @@ class MeshtasticChatPanel extends HTMLElement {
     textarea.setRangeText(emoji, start, end, "end");
     this._rememberEmoji(emoji);
     textarea.focus();
-    this._autoGrow();
-    this._updateComposer();
+    this._onDraftEdited();
   }
 
   async _clearConversation() {
@@ -1699,22 +1697,30 @@ class MeshtasticChatPanel extends HTMLElement {
     const key = `${this._entryId}|${this._conversation}`;
     if (key !== this._draftKey) {
       if (this._draftKey) {
-        const left = { text: this._textarea.value, channel: this._draftChannel, notice: this._draftNotice };
+        const left = { text: this._textarea.value, edit: this._draftEdit, channel: this._draftChannel, notice: this._draftNotice };
         this._drafts.set(this._draftKey, left);
       }
       const draft = this._drafts.get(key);
       this._draftKey = key;
       this._draftNotice = draft ? draft.notice : "";
       this._draftChannel = draft ? draft.channel : null;
+      this._draftEdit = draft ? draft.edit : 0;
       this._setDraft(draft ? draft.text : "");
     }
     const channel = info && info.fingerprint;
     if (!channel || this._gateway().targets_loaded === false) return;
     if (this._draftChannel && this._draftChannel !== channel && this._textarea.value) {
       this._setDraft("");
+      this._draftEdit = ++this._edits;
       this._draftNotice = "Another channel is in this slot now, or its name or key changed. The unsent text was removed.";
     }
     this._draftChannel = channel;
+  }
+
+  _onDraftEdited() {
+    this._draftEdit = ++this._edits;
+    this._autoGrow();
+    this._updateComposer();
   }
 
   _setDraft(text) {
@@ -2223,10 +2229,7 @@ class MeshtasticChatPanel extends HTMLElement {
       }
     });
 
-    this._textarea.addEventListener("input", () => {
-      this._autoGrow();
-      this._updateComposer();
-    });
+    this._textarea.addEventListener("input", () => this._onDraftEdited());
   }
 
   _applyLayout() {

@@ -77,6 +77,7 @@ class FakeClient:
         self.written_channels: list[dict[str, Any]] = []
         self.changed_on_radio: dict[int, dict[str, Any]] = {}  # by another client, not known here yet
         self.hop_limit = 3
+        self.preset_name = "LongFast"
         self.metadata = {"firmwareVersion": "2.7.26.abcdef", "hwModel": "HELTEC_V3", "role": "CLIENT"}
 
     @staticmethod
@@ -141,6 +142,9 @@ class FakeClient:
             raise self.request_error
         if index in self.changed_on_radio:
             self.channels[index] = self.changed_on_radio.pop(index)
+
+    async def async_get_channel_ids(self) -> dict[int, str]:
+        return {i: channel["settings"]["name"] or self.preset_name for i, channel in self.channels.items()}
 
     async def async_write_channel(  # noqa: PLR0913
         self,
@@ -936,6 +940,35 @@ async def test_a_replaced_channel_gets_another_fingerprint(hass: HomeAssistant) 
 
     await _set_channel(chat, 3, name="Climbers")
     assert await fingerprint() not in (first, second)
+
+
+async def test_the_fingerprint_follows_what_a_channel_takes_from_the_radio(hass: HomeAssistant) -> None:
+    """A channel without a key uses the primary channel's, and one without a name is named after the modem preset."""
+    client = FakeClient()
+    client.channels[1] = client._channel(1, "SECONDARY", "Hikers", "")
+    client.channels[2] = client._channel(2, "SECONDARY", "", base64.b64encode(b"k" * 16).decode())
+    chat = await async_setup_chat(hass, _make_entry(hass, client))
+
+    async def fingerprints() -> list[str]:
+        return [channel["fingerprint"] for channel in (await chat.async_targets())["channels"]]
+
+    primary, no_key, no_name = await fingerprints()
+
+    client.channels[1]["settings"]["psk"] = client.channels[0]["settings"]["psk"]
+    client.channels[2]["settings"]["name"] = "LongFast"
+    assert await fingerprints() == [primary, no_key, no_name]
+    client.channels[1]["settings"]["psk"] = ""
+    client.channels[2]["settings"]["name"] = ""
+
+    client.channels[0]["settings"]["psk"] = base64.b64encode(b"p" * 16).decode()
+    new_primary, other_key, same = await fingerprints()
+    assert new_primary != primary
+    assert other_key != no_key
+    assert same == no_name
+
+    client.preset_name = "MediumFast"
+    assert (await fingerprints())[1] == other_key
+    assert (await fingerprints())[2] != no_name
 
 
 async def test_channels_with_the_same_name_and_key_get_different_fingerprints(hass: HomeAssistant) -> None:
