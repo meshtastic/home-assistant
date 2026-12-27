@@ -28,11 +28,12 @@ SHORT_FAST = config_pb2.Config.LoRaConfig.ModemPreset.SHORT_FAST
 
 
 class ChannelRadio(FakeRadio):
-    """Radio with one channel, which answers a config request only while ``answering`` is set."""
+    """Radio with a primary channel, which answers a config request only while ``answering`` is set."""
 
     def __init__(self) -> None:
         super().__init__()
         self.settings = FAMILY
+        self.secondary: channel_pb2.ChannelSettings | None = None
         self.preset = LONG_FAST
         self.answering = asyncio.Event()
         self.answering.set()
@@ -55,6 +56,9 @@ class ChannelRadio(FakeRadio):
                 channel=channel_pb2.Channel(index=0, role=channel_pb2.Channel.Role.PRIMARY, settings=self.settings)
             )
         )
+        if self.secondary is not None:
+            role = channel_pb2.Channel.Role.SECONDARY
+            self.receive(mesh_pb2.FromRadio(channel=channel_pb2.Channel(index=1, role=role, settings=self.secondary)))
         lora = config_pb2.Config.LoRaConfig(use_preset=True, modem_preset=self.preset)
         self.receive(mesh_pb2.FromRadio(config=config_pb2.Config(lora=lora)))
         self.receive(mesh_pb2.FromRadio(config_complete_id=to_radio.want_config_id))

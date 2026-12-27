@@ -2554,10 +2554,14 @@ class MeshInterface:
         return 0
 
     def _channel_identity(self, index: int) -> tuple[str, bytes] | None:
-        for channel in self._connected_node_channels or []:
-            if channel.index == index and channel.role != channel_pb2.Channel.Role.DISABLED:
-                return self.channel_id(channel), channel.settings.psk
-        return None
+        """Return the name and key a channel uses on air: a secondary one without a key has that of the primary."""
+        roles = channel_pb2.Channel.Role
+        enabled = [c for c in self._connected_node_channels or [] if c.role != roles.DISABLED]
+        channel = next((c for c in enabled if c.index == index), None)
+        if channel is None:
+            return None
+        primary_key = next((c.settings.psk for c in enabled if c.role == roles.PRIMARY), b"")
+        return self.channel_id(channel), channel.settings.psk or primary_key
 
     @contextlib.asynccontextmanager
     async def _text_turn(self, index: int) -> AsyncIterator[Callable[[], None]]:

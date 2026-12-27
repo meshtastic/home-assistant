@@ -22,7 +22,7 @@ from custom_components.meshtastic.aiomeshtastic.protobuf import channel_pb2, mes
 from custom_components.meshtastic.api import MeshtasticApiClient
 
 from .conftest import PEER_NUM
-from .test_channel_after_reconnect import FAMILY, PUBLIC, ChannelRadio
+from .test_channel_after_reconnect import FAMILY, FAMILY_WITH_A_NEW_KEY, PUBLIC, ChannelRadio
 from .test_interface_reboot import settle
 
 if TYPE_CHECKING:
@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 INTERVAL = 0.3
 TEXT = portnums_pb2.PortNum.TEXT_MESSAGE_APP
 LISTENER_QUEUE_SIZE = 16
+OWN_KEY = b"\x07" * 16
 
 
 class TimedRadio(ChannelRadio):
@@ -332,6 +333,36 @@ async def test_a_text_waiting_during_a_reconnect_is_only_sent_on_the_same_channe
     await asyncio.gather(waiting, return_exceptions=True)
 
     assert radio.texts == sent
+
+
+@pytest.mark.parametrize(
+    ("key", "new_primary", "new_key", "sent"),
+    [
+        (b"", FAMILY_WITH_A_NEW_KEY, b"", False),
+        (b"", FAMILY, FAMILY.psk, True),
+        (OWN_KEY, FAMILY_WITH_A_NEW_KEY, OWN_KEY, True),
+    ],
+    ids=["other-inherited-key", "same-key-stored", "own-key"],
+)
+async def test_a_text_waiting_during_a_reconnect_is_only_sent_with_the_same_key(
+    radio: TimedRadio, key: bytes, new_primary: Any, new_key: bytes, *, sent: bool
+) -> None:
+    radio.secondary = channel_pb2.ChannelSettings(name="hikers", psk=key)
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    await interface.start()
+    try:
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await interface.send_text_message("1", channel_index=1)
+        waiting = await _start_waiting_text(interface, "2", channel_index=1)
+        radio.settings = new_primary
+        radio.secondary = channel_pb2.ChannelSettings(name="hikers", psk=new_key)
+        await asyncio.wait_for(interface._reconnect_while_running(force=True), timeout=5)
+        await asyncio.wait([waiting], timeout=5)
+
+        assert radio.texts == ([b"1", b"2"] if sent else [b"1"])
+        assert isinstance(waiting.exception(), ValueError) is (not sent)
+    finally:
+        await interface.stop()
 
 
 async def test_a_cancelled_text_leaves_its_turn_to_the_next(radio: TimedRadio, interface: MeshInterface) -> None:
