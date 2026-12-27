@@ -776,7 +776,7 @@ class MeshtasticChatPanel extends HTMLElement {
     }
 
     const isOpen = update.entry_id === this._entryId && update.conversation === this._conversation;
-    const sending = this._sending && update.kind === "message" && message.direction === "out";
+    const sending = this._sending === key && update.kind === "message" && message.direction === "out";
     this._renderList();
     if (isOpen) this._renderMessages({ stickToBottom: sending || (update.kind === "message" && this._isAtEnd()) });
   }
@@ -788,11 +788,9 @@ class MeshtasticChatPanel extends HTMLElement {
     const request = { type: "meshtastic/chat/history", entry_id: entryId, conversation, limit: HISTORY_LIMIT };
     if (before) request.before = before;
     try {
-      const messages = await this._hass.callWS(request);
-      const current = this._messages.get(key);
-      if (before && current !== shown) return false;
-      const older = before ? 0 : (current || []).findIndex((m) => messages.length && m.id === messages[0].id);
-      this._messages.set(key, before ? [...messages, ...shown] : [...(current || []).slice(0, Math.max(older, 0)), ...messages]);
+      const messages = before ? await this._hass.callWS(request) : await this._loadShownPages(key, request);
+      if (before && this._messages.get(key) !== shown) return false;
+      this._messages.set(key, before ? [...messages, ...shown] : messages);
       if (!before) this._outdated.delete(key);
       return true;
     } catch (err) {
@@ -803,6 +801,27 @@ class MeshtasticChatPanel extends HTMLElement {
       this._showError(errorText(err));
       return false;
     }
+  }
+
+  // the newest page, and the older ones back to the first message shown now
+  async _loadShownPages(key, request) {
+    const newest = await this._hass.callWS(request);
+    const isShownEarlier = (first) => {
+      const [shown] = this._messages.get(key) || [];
+      return !!shown && !!first && shown.ts < first.ts;
+    };
+    let older = newest;
+    let page = newest;
+    while (isShownEarlier(page[0])) {
+      page = await this._hass.callWS({ ...request, before: page[0].ts });
+      older = [...page, ...older];
+    }
+    if (older === newest) return newest;
+    // once more, as messages can have arrived or been cleared meanwhile; a page that is not full is all there is
+    const latest = await this._hass.callWS(request);
+    if (latest.length < request.limit) return latest;
+    const ids = new Set(latest.map((m) => m.id));
+    return [...older.filter((m) => !ids.has(m.id)), ...latest];
   }
 
   // reload the gateways and the open conversation; the others are loaded again when they are opened
@@ -1005,7 +1024,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (this._composedLength(text) > gateway.max_bytes) return;
 
     const reply = this._reply && this._reply.entryId === gateway.entry_id && this._reply.conversation === conversation ? this._reply : null;
-    this._sending = true;
+    this._sending = `${gateway.entry_id}|${conversation}`;
     this._updateComposer();
     try {
       const message = await this._hass.callWS({
@@ -1031,7 +1050,7 @@ class MeshtasticChatPanel extends HTMLElement {
     } catch (err) {
       this._showError(errorText(err));
     } finally {
-      this._sending = false;
+      this._sending = null;
       this._updateComposer();
       this._textarea.focus();
     }
