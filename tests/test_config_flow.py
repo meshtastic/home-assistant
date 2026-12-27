@@ -835,6 +835,36 @@ async def test_adding_a_known_gateway_over_another_connection_keeps_its_connecti
     assert entry.data == {**data, CONF_GATEWAY_PUBLIC_KEY: GATEWAY_KEY, CONF_GATEWAY_NODE_NUM: GATEWAY_NUM}
 
 
+@pytest.mark.parametrize(
+    ("manufacturer", "description", "name"),
+    [
+        ("Espressif", "CP2102", "Espressif CP2102"),
+        ("Espressif", None, "Espressif"),
+        (None, "CP2102", "CP2102"),
+        (None, None, "USB"),
+    ],
+)
+async def test_usb_discovery_names_the_device_from_what_it_tells(
+    hass: HomeAssistant, manufacturer: str | None, description: str | None, name: str
+) -> None:
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_USB},
+        data=UsbServiceInfo(
+            device="/dev/ttyUSB0",
+            vid="10C4",
+            pid="EA60",
+            serial_number=None,
+            manufacturer=manufacturer,
+            description=description,
+        ),
+    )
+
+    assert result["type"] is FlowResultType.FORM
+    flow = hass.config_entries.flow.async_progress()[0]
+    assert flow["context"]["title_placeholders"] == {"name": f"{name} (/dev/ttyUSB0)"}
+
+
 @pytest.mark.parametrize("known", [{GATEWAY_NUM}, set()], ids=["one-node", "no-nodes"])
 async def test_setup_continues_when_no_node_is_left_to_add(
     hass: HomeAssistant, validate_input: AsyncMock, nodes: dict[int, dict[str, Any]], known: set[int]
