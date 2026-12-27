@@ -1233,6 +1233,19 @@ async def _setup_meshtastic_device(  # noqa: PLR0913
         )
 
 
+async def _async_unload_unused_meshtastic_web(hass: HomeAssistant) -> None:
+    active_entries = hass.config_entries.async_entries(DOMAIN, include_ignore=False, include_disabled=False)
+    any_web_client_enabled = any(
+        e.options.get(CONF_OPTION_WEB_CLIENT, {}).get(
+            CONF_OPTION_WEB_CLIENT_ENABLE, CONF_OPTION_WEB_CLIENT_ENABLE_DEFAULT
+        )
+        for e in active_entries
+    )
+
+    if not any_web_client_enabled:
+        await async_unload_meshtastic_web(hass)
+
+
 async def async_unload_entry(
     hass: HomeAssistant,
     entry: MeshtasticConfigEntry,
@@ -1260,16 +1273,7 @@ async def async_unload_entry(
         for remove_listener in _remove_listeners.pop(entry.entry_id, []):
             remove_listener()
 
-        active_entries = hass.config_entries.async_entries(DOMAIN, include_ignore=False, include_disabled=False)
-        any_web_client_enabled = any(
-            e.options.get(CONF_OPTION_WEB_CLIENT, {}).get(
-                CONF_OPTION_WEB_CLIENT_ENABLE, CONF_OPTION_WEB_CLIENT_ENABLE_DEFAULT
-            )
-            for e in active_entries
-        )
-
-        if not any_web_client_enabled:
-            await async_unload_meshtastic_web(hass)
+        await _async_unload_unused_meshtastic_web(hass)
 
         await async_unload_meshtastic_chat(hass, entry)
 
@@ -1285,6 +1289,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: MeshtasticConfigEntry) 
     # the withdrawal itself already logs and keeps its handle on failure.
     with contextlib.suppress(Exception):
         await async_unload_tcp_proxy(hass, entry)
+    await _async_unload_unused_meshtastic_web(hass)
     await MeshtasticChat.async_remove_store(hass, entry.entry_id)
     await async_remove_notify_node_keys(hass, entry.entry_id)
 
