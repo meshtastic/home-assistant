@@ -47,7 +47,7 @@ from homeassistant.util import dt as dt_util
 
 from . import LOGGER, helpers
 from .entity import MeshtasticNodeEntity
-from .field_metadata import device_role_attributes
+from .field_metadata import device_role_attributes, node_role
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
@@ -321,9 +321,9 @@ def _build_node_sensors(
             entity_description=MeshtasticSensorEntityDescription(
                 key="node_role",
                 entity_category=EntityCategory.DIAGNOSTIC,
-                value_fn=lambda device: device.coordinator.data[device.node_id].get("user", {}).get("role", None),
+                value_fn=lambda device: node_role(device.coordinator.data[device.node_id].get("user", {})),
                 attributes_fn=lambda device: dict(
-                    device_role_attributes(device.coordinator.data[device.node_id].get("user", {}).get("role", None))
+                    device_role_attributes(node_role(device.coordinator.data[device.node_id].get("user", {})))
                 ),
             ),
             gateway=gateway,
@@ -469,6 +469,12 @@ def _build_device_sensors(
     return entities
 
 
+def _packet_counter(device: MeshtasticSensor, name: str) -> int | None:
+    """Return a counter of the node's statistics, which protobuf leaves out at 0; None without statistics."""
+    stats = device.coordinator.data[device.node_id].get("localStats")
+    return stats.get(name, 0) if stats else None
+
+
 def _build_local_stats_sensors(
     nodes: Mapping[int, Mapping[str, Any]], runtime_data: MeshtasticData
 ) -> Iterable[MeshtasticSensor]:
@@ -498,9 +504,7 @@ def _build_local_stats_sensors(
                     entity_category=EntityCategory.DIAGNOSTIC,
                     entity_registry_enabled_default=False,
                     state_class=SensorStateClass.TOTAL_INCREASING,
-                    value_fn=lambda device: (
-                        device.coordinator.data[device.node_id].get("localStats", {}).get("numPacketsTx", None)
-                    ),
+                    value_fn=lambda device: _packet_counter(device, "numPacketsTx"),
                 ),
                 gateway=gateway,
                 node_id=node_id,
@@ -516,9 +520,7 @@ def _build_local_stats_sensors(
                     entity_category=EntityCategory.DIAGNOSTIC,
                     entity_registry_enabled_default=False,
                     state_class=SensorStateClass.TOTAL_INCREASING,
-                    value_fn=lambda device: (
-                        device.coordinator.data[device.node_id].get("localStats", {}).get("numPacketsRx", None)
-                    ),
+                    value_fn=lambda device: _packet_counter(device, "numPacketsRx"),
                 ),
                 gateway=gateway,
                 node_id=node_id,
@@ -534,9 +536,7 @@ def _build_local_stats_sensors(
                     entity_category=EntityCategory.DIAGNOSTIC,
                     entity_registry_enabled_default=False,
                     state_class=SensorStateClass.TOTAL_INCREASING,
-                    value_fn=lambda device: (
-                        device.coordinator.data[device.node_id].get("localStats", {}).get("numPacketsRxBad", None)
-                    ),
+                    value_fn=lambda device: _packet_counter(device, "numPacketsRxBad"),
                 ),
                 gateway=gateway,
                 node_id=node_id,
@@ -552,9 +552,7 @@ def _build_local_stats_sensors(
                     entity_category=EntityCategory.DIAGNOSTIC,
                     entity_registry_enabled_default=False,
                     state_class=SensorStateClass.TOTAL_INCREASING,
-                    value_fn=lambda device: (
-                        device.coordinator.data[device.node_id].get("localStats", {}).get("numRxDupe", None)
-                    ),
+                    value_fn=lambda device: _packet_counter(device, "numRxDupe"),
                 ),
                 gateway=gateway,
                 node_id=node_id,
@@ -570,9 +568,7 @@ def _build_local_stats_sensors(
                     entity_category=EntityCategory.DIAGNOSTIC,
                     entity_registry_enabled_default=False,
                     state_class=SensorStateClass.TOTAL_INCREASING,
-                    value_fn=lambda device: (
-                        device.coordinator.data[device.node_id].get("localStats", {}).get("numTxRelay", None)
-                    ),
+                    value_fn=lambda device: _packet_counter(device, "numTxRelay"),
                 ),
                 gateway=gateway,
                 node_id=node_id,
@@ -588,9 +584,7 @@ def _build_local_stats_sensors(
                     entity_category=EntityCategory.DIAGNOSTIC,
                     entity_registry_enabled_default=False,
                     state_class=SensorStateClass.TOTAL_INCREASING,
-                    value_fn=lambda device: (
-                        device.coordinator.data[device.node_id].get("localStats", {}).get("numTxRelayCanceled", None)
-                    ),
+                    value_fn=lambda device: _packet_counter(device, "numTxRelayCanceled"),
                 ),
                 gateway=gateway,
                 node_id=node_id,
