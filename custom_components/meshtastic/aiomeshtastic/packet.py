@@ -76,6 +76,10 @@ class Packet[T]:
     def hop_limit(self) -> int | None:
         return self.mesh_packet.hop_limit if self.mesh_packet is not None else None
 
+    def as_dict(self) -> dict[str, Any]:
+        """Return the decoded payload as a dict; protobuf leaves out fields at their default value."""
+        return cast("dict[str, Any]", json_format.MessageToDict(self.app_payload))
+
     @property
     def app_payload(self) -> Any:
         """Return the decoded payload, or None when its port is not handled or the payload is malformed."""
@@ -170,6 +174,10 @@ class FullNodeInfoPacket(Packet[mesh_pb2.NodeInfo]):
     def app_payload(self) -> mesh_pb2.NodeInfo:
         return cast("mesh_pb2.FromRadio", self._packet).node_info
 
+    def as_dict(self) -> dict[str, Any]:
+        """Return the record as a dict; it is complete, so a missing MQTT mark means that it is not set."""
+        return {"viaMqtt": False, **super().as_dict()}
+
 
 class DatabaseNodeInfoPacket(FullNodeInfoPacket):
     def __init__(self, database: Mapping[str, Any]) -> None:
@@ -181,3 +189,8 @@ class DatabaseNodeInfoPacket(FullNodeInfoPacket):
             json_format.ParseDict(database["user"], from_radio.node_info.user)
 
         super().__init__(from_radio)
+        self._known_snr = {"snr": database["snr"]} if "snr" in database else {}
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return the record as a dict that keeps an SNR of 0 dB, which protobuf leaves out."""
+        return {**self._known_snr, **super().as_dict()}
