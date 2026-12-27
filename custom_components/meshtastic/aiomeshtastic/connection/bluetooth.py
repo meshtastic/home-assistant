@@ -345,9 +345,15 @@ class BluetoothConnection(ClientApiConnection):
         except message.DecodeError:
             self._logger.warning("Could not parse ToRadio packet in _send_packet to check for want_config_id.")
 
+        link = self._link
+
+        async def write() -> None:
+            self._require_link(link)
+            await self._bleak_client.write_gatt_char(self._ble_to_radio, data)
+
         async with self._write_lock:
             try:
-                await self._gatt(lambda: self._bleak_client.write_gatt_char(self._ble_to_radio, data))
+                await self._gatt(write)
             except bleak.BleakError:
                 self._logger.debug("Failed to send data", exc_info=True)
                 return False
