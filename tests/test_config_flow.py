@@ -863,3 +863,22 @@ async def test_usb_discovery_names_the_device_from_what_it_tells(
     assert result["type"] is FlowResultType.FORM
     flow = hass.config_entries.flow.async_progress()[0]
     assert flow["context"]["title_placeholders"] == {"name": f"{name} (/dev/ttyUSB0)"}
+
+
+@pytest.mark.parametrize("known", [{GATEWAY_NUM}, set()], ids=["one-node", "no-nodes"])
+async def test_setup_continues_when_no_node_is_left_to_add(
+    hass: HomeAssistant, validate_input: AsyncMock, nodes: dict[int, dict[str, Any]], known: set[int]
+) -> None:
+    validate_input.return_value = (nodes[GATEWAY_NUM], {num: node for num, node in nodes.items() if num in known})
+    flow_id = await _start_manual_tcp(hass)
+
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {CONF_CONNECTION_TCP_HOST: HOST, CONF_CONNECTION_TCP_PORT: 4403}
+    )
+    if known:
+        assert result["step_id"] == "node"
+        result = await hass.config_entries.flow.async_configure(
+            flow_id, {CONF_OPTION_NODE: str(GATEWAY_NUM), "add_another_node": True}
+        )
+
+    assert result["step_id"] == "notify_platform"
