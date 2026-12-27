@@ -1206,11 +1206,12 @@ class MeshtasticChatPanel extends HTMLElement {
   _openNewChannel() {
     const gateway = this._gateway();
     const free = (gateway && gateway.free_channel_indexes) || [];
-    if (!gateway || !gateway.can_manage_channels || !free.length) return;
+    const pending = gateway && this._creating.get(gateway.entry_id);
+    if (!gateway || !gateway.can_manage_channels || !(pending || free.length)) return;
     const open = this._details;
     const isOpen = open && open.kind === "new-channel" && open.entryId === gateway.entry_id;
     this._hideTooltip();
-    this._details = this._creating.get(gateway.entry_id) || {
+    this._details = pending || {
       kind: "new-channel",
       id: isOpen && free.includes(open.id) ? open.id : free[0],
       entryId: gateway.entry_id,
@@ -1520,7 +1521,10 @@ class MeshtasticChatPanel extends HTMLElement {
     try {
       await this._applyChannel(message, details, creating ? "Creating…" : "Saving…");
     } finally {
-      if (creating) this._creating.delete(gateway.entry_id);
+      if (creating) {
+        this._creating.delete(gateway.entry_id);
+        this._renderList();
+      }
     }
   }
 
@@ -2336,7 +2340,8 @@ class MeshtasticChatPanel extends HTMLElement {
     const notice = this._gatewayNotice(gateway);
     const unavailable = notice ? `<p class="empty warning">${notice}</p>` : "";
 
-    const canCreate = gateway.can_manage_channels && !notice && (gateway.free_channel_indexes || []).length > 0;
+    const hasSlot = this._creating.has(gateway.entry_id) || (gateway.free_channel_indexes || []).length > 0;
+    const canCreate = gateway.can_manage_channels && !notice && hasSlot;
     const own = gateway.gateway || {};
     const gatewayOpen = this._details && this._details.kind === "node" && this._details.id === own.num;
     const gatewayRow =
