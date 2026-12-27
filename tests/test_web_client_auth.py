@@ -230,15 +230,16 @@ async def test_two_tabs_in_one_browser_keep_their_own_sessions(
     assert statuses == [HTTPStatus.OK, HTTPStatus.OK]
 
 
-async def test_a_web_disconnect_ends_only_its_own_session(
+async def test_a_web_disconnect_is_dropped_and_sessions_stay_alive(
     hass: HomeAssistant,
     hass_ws_client: WebSocketGenerator,
     hass_client_no_auth: ClientSessionGenerator,
     fake_client: FakeClient,
 ) -> None:
     # firmware closes the shared session on a forwarded disconnect, so one tab
-    # disconnecting would drop the gateway for everyone; the write is dropped
-    # and only that tab's session ends
+    # disconnecting would drop the gateway for everyone; the write is dropped.
+    # The session is not removed either: tabs sharing one token share its
+    # cookie, so removal would end a session another tab is still polling.
     async def from_radio_stream() -> AsyncIterator[mesh_pb2.FromRadio]:
         await asyncio.Event().wait()
         yield mesh_pb2.FromRadio()
@@ -248,41 +249,49 @@ async def test_a_web_disconnect_ends_only_its_own_session(
         forward_client_write=forward, from_radio_stream=from_radio_stream
     )
     _, gateway = await setup_gateway(hass)
-    path = parse_qs(urlparse((await open_web_client(hass_ws_client, hass, gateway))["result"]["url"]).query)["path"][0]
+    paths = [
+        parse_qs(urlparse((await open_web_client(hass_ws_client, hass, gateway))["result"]["url"]).query)["path"][0]
+        for _ in range(2)
+    ]
     http = await hass_client_no_auth()
     headers = {"Content-Type": "application/x-protobuf"}
 
     try:
-        connect = await http.put(
-            f"{path}/api/v1/toradio",
-            data=mesh_pb2.ToRadio(want_config_id=1).SerializeToString(),
-            headers=headers,
-        )
+        connects = [
+            await http.put(
+                f"{path}/api/v1/toradio",
+                data=mesh_pb2.ToRadio(want_config_id=config_id).SerializeToString(),
+                headers=headers,
+            )
+            for config_id, path in enumerate(paths, start=1)
+        ]
         packet = await http.put(
-            f"{path}/api/v1/toradio",
+            f"{paths[0]}/api/v1/toradio",
             data=mesh_pb2.ToRadio(
                 packet=mesh_pb2.MeshPacket(to=PEER_NUM, decoded={"payload": b"hello"})
             ).SerializeToString(),
             headers=headers,
         )
         disconnect = await http.put(
-            f"{path}/api/v1/toradio",
+            f"{paths[0]}/api/v1/toradio",
             data=mesh_pb2.ToRadio(disconnect=True).SerializeToString(),
             headers=headers,
         )
-        gone = await http.get(f"{path}/api/v1/fromradio")
+        with patch("custom_components.meshtastic.meshtastic_web.FROM_RADIO_HOLD_SECONDS", 0.01):
+            statuses = [(await http.get(f"{path}/api/v1/fromradio")).status for path in paths]
     finally:
         consumers = [task for task in asyncio.all_tasks() if task.get_name() == "meshtasic-web-consume"]
         for consumer in consumers:
             consumer.cancel()
         await asyncio.gather(*consumers, return_exceptions=True)
 
-    assert connect.status == HTTPStatus.OK
+    assert [connect.status for connect in connects] == [HTTPStatus.OK, HTTPStatus.OK]
     assert packet.status == HTTPStatus.OK
     assert disconnect.status == HTTPStatus.OK
-    # the connect and the packet reached the radio; the disconnect did not
-    assert forward.await_count == 2
-    assert gone.status == HTTPStatus.GONE
+    # the connects and the packet reached the radio; the disconnect did not
+    assert forward.await_count == 3
+    # both sessions still poll: the disconnect removed neither
+    assert statuses == [HTTPStatus.OK, HTTPStatus.OK]
 
 
 async def test_a_refused_gateway_answers_the_web_client_with_an_error(

@@ -512,8 +512,9 @@ for the average user.
 In order to enable manual interaction with gateway nodes and because of the limitation of meshtastic firmware
 that only allows one single connection, this integration offers a workaround by exposing a meshtastic client http api
 for each configured gateway. The bundled meshtastic web client can then be connected
-to this integration directly and the integration will act as a proxy. Disconnecting one web client tab ends
-only that tab's session; the gateway connection stays up for Home Assistant and everyone else.
+to this integration directly and the integration will act as a proxy. Disconnecting a web client tab does
+not disconnect the gateway; the gateway connection stays up for Home Assistant and everyone else. Tabs
+sharing one web client link share its session, which ends on its own once it stops polling.
 
 This also has the added benefit that it allows you to connect to meshtastic devices via the web client
 that are not connected via TCP (like serial or bluetooth) or don't support TCP at all (e.g. nRF based nodes).
