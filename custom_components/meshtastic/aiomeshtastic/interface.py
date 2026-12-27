@@ -1634,7 +1634,7 @@ class MeshInterface:
                         portnums_pb2.PortNum.TELEMETRY_APP,
                         portnums_pb2.PortNum.NODEINFO_APP,
                     ):
-                        fields.update(json_format.MessageToDict(parsed.app_payload), self._contact_of(parsed))
+                        fields.update(json_format.MessageToDict(parsed.app_payload))
                 await self._apply_mesh_packet_state(parsed, notify=False)
         contact = self._apply_node_contact(packet)
         if contact is not None:
@@ -1776,9 +1776,10 @@ class MeshInterface:
                 parsed = self._parse_mesh_packet(packet)
                 if parsed is not None:
                     owner_key = json_format.MessageToDict(parsed.app_payload).get("user", {}).get("publicKey")
-            sender, updates = contact
+            sender, updates, is_new = contact
             self._note_live_node_update(sender, updates, owner_key=owner_key)
-            await self._notify_node_update(sender)
+            if is_new:
+                await self._notify_node_update(sender)
 
     def _apply_node_info_record(self, packet: mesh_pb2.FromRadio) -> int | None:
         if not packet.HasField("node_info"):
@@ -1794,8 +1795,12 @@ class MeshInterface:
             return None
         return packet.node_info.num
 
-    def _apply_node_contact(self, packet: mesh_pb2.FromRadio) -> tuple[int, dict[str, Any]] | None:
-        """Update when and how a packet's sender was heard, and return it with the fields the packet told."""
+    def _apply_node_contact(self, packet: mesh_pb2.FromRadio) -> tuple[int, dict[str, Any], bool] | None:
+        """
+        Update when and how a packet's sender was heard.
+
+        Returns the sender, the fields the packet told and whether that is news: it has a time or changes a value.
+        """
         parsed: Packet[Any] = Packet(packet)
         # rx_time is 0 on packets the radio could not timestamp; writing it would
         # clobber a good lastHeard with the epoch.
@@ -1812,11 +1817,13 @@ class MeshInterface:
         ):
             return None
         updates = self._contact_of(parsed)
-        node = self._node_database[parsed.from_id]
-        if not parsed.rx_time and updates.items() <= {"viaMqtt": False, **node}.items():
+        if not updates:
             return None
-        node.update(updates)
-        return parsed.from_id, updates
+        node = self._node_database[parsed.from_id]
+        is_new = bool(parsed.rx_time) or not updates.items() <= {"viaMqtt": False, **node}.items()
+        if is_new:
+            node.update(updates)
+        return parsed.from_id, updates, is_new
 
     def _contact_of(self, packet: Packet[Any]) -> dict[str, Any]:
         """Return when a packet's sender was heard and, unless it is the gateway itself, how."""

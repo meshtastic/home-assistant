@@ -216,10 +216,10 @@ async def test_a_packet_from_a_node_without_snr_or_time_is_still_processed(radio
 
 
 async def reconnect_after_interrupted_exchange(
-    radio: FakeRadio, live: mesh_pb2.FromRadio, retry: list[mesh_pb2.FromRadio]
+    radio: FakeRadio, live: list[mesh_pb2.FromRadio], retry: list[mesh_pb2.FromRadio]
 ) -> tuple[dict[str, Any], list[tuple[int, dict]]]:
-    """Receive a packet during an exchange that never completes, and return its sender after the next one."""
-    from_id = getattr(live.packet, "from")
+    """Receive packets during an exchange that never completes, and return their sender after the next one."""
+    from_id = getattr(live[0].packet, "from")
     gateway = [MY_INFO, node_packet(GATEWAY_NUM, "Gateway")]
     radio.incomplete_config_requests = 1
     radio.config_stream_packets = [[*gateway, node_packet(PEER_NUM, "Peer")], [*gateway, *retry]]
@@ -232,9 +232,9 @@ async def reconnect_after_interrupted_exchange(
                 break
             await asyncio.sleep(0.01)
         assert not interface._connected_node_ready.is_set()
-        radio.receive(live)
-        await settle()
-        assert interface.nodes()[from_id]["hopsAway"] == 3
+        for packet in live:
+            radio.receive(packet)
+            await settle()
 
         await radio.disconnect()
         await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
@@ -266,15 +266,31 @@ LIVE = {"hop_start": 5, "hop_limit": 2, "rx_snr": -2.25, "rx_rssi": -90, "via_mq
 async def test_how_a_node_was_heard_survives_an_interrupted_exchange(
     radio: FakeRadio, retry: list[mesh_pb2.FromRadio], expected: tuple[int, float, bool]
 ) -> None:
-    node, updates = await reconnect_after_interrupted_exchange(radio, text(**LIVE), retry)
+    node, updates = await reconnect_after_interrupted_exchange(radio, [text(**LIVE)], retry)
 
     assert (node["hopsAway"], node["snr"], node["viaMqtt"]) == expected
     assert node["lastHeard"] == NOW
     assert [update for num, update in updates if num == PEER_NUM][-1]["viaMqtt"] is expected[2]
 
 
+async def test_a_live_value_that_the_interrupted_exchange_reported_too_is_kept(radio: FakeRadio) -> None:
+    record = node_packet(PEER_NUM, "Peer")
+    record.node_info.hops_away = 4
+    live = [text(**LIVE), record, text(rx_time=0, hop_start=5, hop_limit=1)]
+
+    node, updates = await reconnect_after_interrupted_exchange(radio, live, [node_packet(PEER_NUM, "Peer")])
+
+    assert (node["hopsAway"], node["snr"], node["viaMqtt"]) == (4, -2.25, False)
+    assert len([num for num, _ in updates if num == PEER_NUM]) == 3
+
+
+async def test_a_packet_that_tells_nothing_does_not_keep_its_sender(radio: FakeRadio) -> None:
+    with pytest.raises(KeyError):
+        await reconnect_after_interrupted_exchange(radio, [text(rx_time=0, encrypted=b"x")], [])
+
+
 async def test_how_a_new_node_was_heard_survives_an_interrupted_exchange(radio: FakeRadio) -> None:
-    node, _ = await reconnect_after_interrupted_exchange(radio, announcement(**LIVE), [])
+    node, _ = await reconnect_after_interrupted_exchange(radio, [announcement(**LIVE)], [])
 
     assert (node["hopsAway"], node["snr"], node["viaMqtt"], node["lastHeard"]) == (3, -2.25, True, NOW)
 
@@ -282,7 +298,7 @@ async def test_how_a_new_node_was_heard_survives_an_interrupted_exchange(radio: 
 async def test_a_later_announcement_replaces_how_a_node_was_heard_before(radio: FakeRadio) -> None:
     again = announcement(rx_time=0, hop_start=5, hop_limit=4)
 
-    node, _ = await reconnect_after_interrupted_exchange(radio, announcement(**LIVE), [again])
+    node, _ = await reconnect_after_interrupted_exchange(radio, [announcement(**LIVE)], [again])
 
     assert (node["hopsAway"], node["snr"], node["viaMqtt"], node["lastHeard"]) == (1, -2.25, False, NOW)
 
