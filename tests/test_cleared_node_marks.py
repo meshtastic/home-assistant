@@ -159,7 +159,7 @@ async def test_an_announcement_over_the_air_keeps_the_marks(
 
     node = coordinator.data[PEER_NUM]
     assert node["user"]["longName"] == "Renamed"
-    assert all(node[mark] for mark in MARKS.values())
+    assert {mark for mark in MARKS.values() if node[mark]} == {*MARKS.values()} - {"viaMqtt"}
     assert node["channel"] == 2
 
 
@@ -184,5 +184,6 @@ async def test_an_event_leaves_out_what_is_not_set(
 
     records = [event.data["data"] for event in events if event.data["node"] == PEER_NUM]
     assert records
-    assert all({*MARKS.values(), "channel"} & record.keys() == {"isMuted"} for record in records)
+    assert all({*MARKS.values(), "channel"} & record.keys() == {"isMuted", "viaMqtt"} for record in records)
+    assert not any(record["viaMqtt"] for record in records)
     assert not coordinator.data[PEER_NUM]["isFavorite"]

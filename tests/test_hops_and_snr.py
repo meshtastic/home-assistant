@@ -16,7 +16,7 @@ from pytest_homeassistant.common import async_capture_events
 
 from custom_components.meshtastic.aiomeshtastic import MeshInterface
 from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2
-from custom_components.meshtastic.api import EVENT_MESHTASTIC_API_NODE_DISCOVERED
+from custom_components.meshtastic.api import EVENT_MESHTASTIC_API_NODE_DISCOVERED, EVENT_MESHTASTIC_API_NODE_UPDATED
 
 from .conftest import GATEWAY_NUM, PEER_NUM
 from .test_interface_reboot import FakeRadio, collect_node_updates, node_packet, settle
@@ -157,7 +157,8 @@ async def test_the_gateway_has_no_hops_to_itself(radio: FakeRadio, interface: Me
 
     node = interface.nodes()[GATEWAY_NUM]
     assert node["lastHeard"] == NOW
-    assert not {"hopsAway", "snr", "viaMqtt"} & node.keys()
+    assert not {"hopsAway", "snr"} & node.keys()
+    assert not node.get("viaMqtt")
 
 
 async def test_hops_of_a_packet_during_a_reconnect_are_kept(radio: FakeRadio, interface: MeshInterface) -> None:
@@ -350,3 +351,31 @@ async def test_a_node_first_heard_over_mqtt_is_discovered_with_its_reception(
 
     data = discovered[0].data["data"]
     assert (data["viaMqtt"], data["hopsAway"], data["snr"], data["lastHeard"]) == (True, 3, -2.25, NOW)
+
+
+async def test_an_announcement_is_published_with_the_identity_it_brings(
+    hass: HomeAssistant, radio: FakeRadio, coordinator: MeshtasticDataUpdateCoordinator
+) -> None:
+    def announce(key: bytes, name: str, **fields: Any) -> mesh_pb2.FromRadio:
+        packet = text(**fields)
+        packet.packet.decoded.portnum = portnums_pb2.PortNum.NODEINFO_APP
+        packet.packet.decoded.payload = mesh_pb2.User(long_name=name, public_key=key).SerializeToString()
+        return packet
+
+    radio.receive(announce(b"\x01" * 32, "Old", hop_start=3, hop_limit=2, rx_snr=5.5, rx_rssi=-90))
+    await settle()
+    await hass.async_block_till_done()
+    old_key = coordinator.data[PEER_NUM]["user"]["publicKey"]
+    events = async_capture_events(hass, EVENT_MESHTASTIC_API_NODE_UPDATED)
+
+    radio.receive(announce(b"\x02" * 32, "New", hop_start=5, hop_limit=2, rx_snr=-2.25, rx_rssi=-90, via_mqtt=True))
+    await settle()
+    await hass.async_block_till_done()
+
+    records = [event.data["data"] for event in events if event.data["node"] == PEER_NUM]
+    assert records
+    for record in records:
+        assert record["user"]["longName"] == "New"
+        assert record["user"]["publicKey"] != old_key
+    received = [(r["hopsAway"], r["snr"], r["viaMqtt"]) for r in records if "hopsAway" in r]
+    assert received == [(3, -2.25, True)]

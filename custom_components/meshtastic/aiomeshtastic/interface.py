@@ -1768,17 +1768,20 @@ class MeshInterface:
             # the packet's own state is applied, so the record still names
             # whoever held the number before it
             owner_key = None
+            announcement = None
             if (
                 packet.HasField("packet")
                 and packet.packet.HasField("decoded")
                 and packet.packet.decoded.portnum == portnums_pb2.PortNum.NODEINFO_APP
             ):
-                parsed = self._parse_mesh_packet(packet)
-                if parsed is not None:
-                    owner_key = json_format.MessageToDict(parsed.app_payload).get("user", {}).get("publicKey")
+                announcement = self._parse_mesh_packet(packet)
+                if announcement is not None:
+                    owner_key = json_format.MessageToDict(announcement.app_payload).get("user", {}).get("publicKey")
             sender, updates, is_new = contact
             self._note_live_node_update(sender, updates, owner_key=owner_key)
-            if is_new:
+            if announcement is not None:
+                await self._apply_mesh_packet_state(announcement, notify=False)
+            elif is_new:
                 await self._notify_node_update(sender)
 
     def _apply_node_info_record(self, packet: mesh_pb2.FromRadio) -> int | None:
