@@ -195,6 +195,98 @@ async def test_a_reconnect_clears_the_mqtt_mark(radio: FakeRadio, interface: Mes
     assert updates[-1][1]["viaMqtt"] is False
 
 
+async def test_a_packet_from_a_node_without_snr_or_time_is_still_processed(radio: FakeRadio) -> None:
+    radio.config_stream_packets = [[MY_INFO, node_packet(GATEWAY_NUM, "Gateway"), node_packet(PEER_NUM, "Peer")]]
+    interface = MeshInterface(connection=radio, enable_mqtt_proxy=False)
+    await interface.start()
+    try:
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        updates = collect_node_updates(interface)
+
+        radio.receive(text(rx_time=0, hop_start=5, hop_limit=2))
+        await settle()
+        radio.receive(text(hop_start=5, hop_limit=1))
+        await settle()
+
+        assert [update["hopsAway"] for _, update in updates] == [3, 4]
+        assert interface.nodes()[PEER_NUM]["lastHeard"] == NOW
+        assert "snr" not in interface.nodes()[PEER_NUM]
+    finally:
+        await interface.stop()
+
+
+async def reconnect_after_interrupted_exchange(
+    radio: FakeRadio, live: mesh_pb2.FromRadio, retry: list[mesh_pb2.FromRadio]
+) -> tuple[dict[str, Any], list[tuple[int, dict]]]:
+    """Receive a packet during an exchange that never completes, and return its sender after the next one."""
+    from_id = getattr(live.packet, "from")
+    gateway = [MY_INFO, node_packet(GATEWAY_NUM, "Gateway")]
+    radio.incomplete_config_requests = 1
+    radio.config_stream_packets = [[*gateway, node_packet(PEER_NUM, "Peer")], [*gateway, *retry]]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    updates = collect_node_updates(interface)
+    await interface.start()
+    try:
+        for _ in range(500):
+            if PEER_NUM in interface.nodes():
+                break
+            await asyncio.sleep(0.01)
+        assert not interface._connected_node_ready.is_set()
+        radio.receive(live)
+        await settle()
+        assert interface.nodes()[from_id]["hopsAway"] == 3
+
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+        return dict(interface.nodes()[from_id]), updates
+    finally:
+        await interface.stop()
+
+
+def announcement(**fields: Any) -> mesh_pb2.FromRadio:
+    from_radio = text(PEER_NUM + 1, **fields)
+    from_radio.packet.decoded.portnum = portnums_pb2.PortNum.NODEINFO_APP
+    from_radio.packet.decoded.payload = mesh_pb2.User(long_name="New").SerializeToString()
+    return from_radio
+
+
+LIVE = {"hop_start": 5, "hop_limit": 2, "rx_snr": -2.25, "rx_rssi": -90, "via_mqtt": True}
+
+
+@pytest.mark.parametrize(
+    ("retry", "expected"),
+    [
+        ([], (3, -2.25, True)),
+        ([node_packet(PEER_NUM, "Peer")], (3, -2.25, False)),
+        ([node_packet(PEER_NUM, "Peer"), text(hop_start=4, hop_limit=0)], (4, -2.25, False)),
+    ],
+    ids=["not reported again", "reported without them", "heard again"],
+)
+async def test_how_a_node_was_heard_survives_an_interrupted_exchange(
+    radio: FakeRadio, retry: list[mesh_pb2.FromRadio], expected: tuple[int, float, bool]
+) -> None:
+    node, updates = await reconnect_after_interrupted_exchange(radio, text(**LIVE), retry)
+
+    assert (node["hopsAway"], node["snr"], node["viaMqtt"]) == expected
+    assert node["lastHeard"] == NOW
+    assert [update for num, update in updates if num == PEER_NUM][-1]["viaMqtt"] is expected[2]
+
+
+async def test_how_a_new_node_was_heard_survives_an_interrupted_exchange(radio: FakeRadio) -> None:
+    node, _ = await reconnect_after_interrupted_exchange(radio, announcement(**LIVE), [])
+
+    assert (node["hopsAway"], node["snr"], node["viaMqtt"], node["lastHeard"]) == (3, -2.25, True, NOW)
+
+
+async def test_a_later_announcement_replaces_how_a_node_was_heard_before(radio: FakeRadio) -> None:
+    again = announcement(rx_time=0, hop_start=5, hop_limit=4)
+
+    node, _ = await reconnect_after_interrupted_exchange(radio, announcement(**LIVE), [again])
+
+    assert (node["hopsAway"], node["snr"], node["viaMqtt"], node["lastHeard"]) == (1, -2.25, False, NOW)
+
+
 async def test_the_mqtt_mark_reaches_home_assistant_and_is_cleared_there(
     hass: HomeAssistant, radio: FakeRadio, coordinator: MeshtasticDataUpdateCoordinator
 ) -> None:

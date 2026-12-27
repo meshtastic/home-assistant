@@ -1452,7 +1452,8 @@ class MeshInterface:
                 self._node_database[node_id].update(**updates)
         elif packet.port_num == portnums_pb2.PortNum.NODEINFO_APP:
             # an announcement is the one packet that creates a node on its own
-            self._create_db_node(node_id, {**self._contact_of(packet), **updates})
+            updates = {**self._contact_of(packet), **updates}
+            self._create_db_node(node_id, updates)
             if notify:
                 await self._notify_node_update(node_id)
         else:
@@ -1619,7 +1620,7 @@ class MeshInterface:
         fields: set[str] = set()
         await self._process_connected_node_packets(packet)
         if self._apply_node_info_record(packet) is not None:
-            fields.update(json_format.MessageToDict(packet.node_info))
+            fields.update(json_format.MessageToDict(packet.node_info), ("viaMqtt",))
         # mesh traffic delivered live during the window staged its node
         # state here; apply it silently, in arrival order, so the commit's
         # notify reports each changed node once with its final record
@@ -1633,10 +1634,11 @@ class MeshInterface:
                         portnums_pb2.PortNum.TELEMETRY_APP,
                         portnums_pb2.PortNum.NODEINFO_APP,
                     ):
-                        fields.update(json_format.MessageToDict(parsed.app_payload))
+                        fields.update(json_format.MessageToDict(parsed.app_payload), self._contact_of(parsed))
                 await self._apply_mesh_packet_state(parsed, notify=False)
-        if self._apply_node_timestamp(packet) is not None:
-            fields.update({"lastHeard", "snr"})
+        contact = self._apply_node_contact(packet)
+        if contact is not None:
+            fields.update(contact[1])
         return fields
 
     async def _commit_staged_reconnect_packets(self, staged: list[mesh_pb2.FromRadio]) -> None:
@@ -1757,8 +1759,8 @@ class MeshInterface:
                     listener(node, node_info_packet), name=f"app-listener-{portnums_pb2.PortNum.NODEINFO_APP}"
                 )
 
-        timestamped = self._apply_node_timestamp(packet)
-        if timestamped is not None:
+        contact = self._apply_node_contact(packet)
+        if contact is not None:
             # live contact with a peer the exchange reported: keep the
             # receipt fields it set, and only those, through a discard. An
             # announcement's receipt belongs to the peer announcing, whose
@@ -1774,11 +1776,9 @@ class MeshInterface:
                 parsed = self._parse_mesh_packet(packet)
                 if parsed is not None:
                     owner_key = json_format.MessageToDict(parsed.app_payload).get("user", {}).get("publicKey")
-            record = self._node_database[timestamped]
-            self._note_live_node_update(
-                timestamped, {"lastHeard": record["lastHeard"], "snr": record["snr"]}, owner_key=owner_key
-            )
-            await self._notify_node_update(timestamped)
+            sender, updates = contact
+            self._note_live_node_update(sender, updates, owner_key=owner_key)
+            await self._notify_node_update(sender)
 
     def _apply_node_info_record(self, packet: mesh_pb2.FromRadio) -> int | None:
         if not packet.HasField("node_info"):
@@ -1786,7 +1786,7 @@ class MeshInterface:
         try:
             node_info_dict = {**node_info_defaults(), **json_format.MessageToDict(packet.node_info)}
             db_node = self._get_or_create_node(packet.node_info.num)
-            if "viaMqtt" in db_node:
+            if "viaMqtt" in db_node or "viaMqtt" in self._unconfirmed_live_nodes.get(packet.node_info.num, {}):
                 node_info_dict.setdefault("viaMqtt", False)
             db_node.update(node_info_dict)
         except Exception:
@@ -1794,7 +1794,8 @@ class MeshInterface:
             return None
         return packet.node_info.num
 
-    def _apply_node_timestamp(self, packet: mesh_pb2.FromRadio) -> int | None:
+    def _apply_node_contact(self, packet: mesh_pb2.FromRadio) -> tuple[int, dict[str, Any]] | None:
+        """Update when and how a packet's sender was heard, and return it with the fields the packet told."""
         parsed: Packet[Any] = Packet(packet)
         # rx_time is 0 on packets the radio could not timestamp; writing it would
         # clobber a good lastHeard with the epoch.
@@ -1815,7 +1816,7 @@ class MeshInterface:
         if not parsed.rx_time and updates.items() <= {"viaMqtt": False, **node}.items():
             return None
         node.update(updates)
-        return parsed.from_id
+        return parsed.from_id, updates
 
     def _contact_of(self, packet: Packet[Any]) -> dict[str, Any]:
         """Return when a packet's sender was heard and, unless it is the gateway itself, how."""
