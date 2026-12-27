@@ -84,7 +84,9 @@ def legacy_unique_id(ch: dict[str, Any]) -> str:
 
 def serve_channels(client: FakeClient, chs: list) -> None:
     client.async_get_channels = AsyncMock(return_value=chs)
-    client.async_get_channel_ids = AsyncMock(return_value={c["index"]: firmware_id(c) for c in chs})
+    ids = {c["index"]: firmware_id(c) for c in chs}
+    client.async_get_channel_ids = AsyncMock(return_value=ids)
+    client.get_channels = lambda: (chs, ids)
 
 
 async def setup_channels(hass: HomeAssistant, entry: MockConfigEntry, fake_client: FakeClient, chs: list) -> None:
