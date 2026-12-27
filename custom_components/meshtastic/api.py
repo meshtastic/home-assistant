@@ -378,13 +378,15 @@ class MeshtasticApiClient:
         self,
         text: str,
         message_id: int,
-        destination_id: int | str = MeshInterface.BROADCAST_ADDR,
-        channel_index: int | None = None,
+        destination_id: int = MeshInterface.BROADCAST_NUM,
+        channel_index: int = 0,
         *,
         reply_id: int | None = None,
         is_reaction: bool = False,
     ) -> None:
-        if destination_id == MeshInterface.BROADCAST_NUM or channel_index is not None:
+        to_channel: int | None
+        to_node: int | None
+        if destination_id == MeshInterface.BROADCAST_NUM:
             to_channel = channel_index
             to_node = None
         else:
@@ -435,8 +437,8 @@ class MeshtasticApiClient:
             await self._publish_event_text_message_out(
                 text,
                 packet.mesh_packet.id,
-                destination_id=destination_id,
-                channel_index=channel_index,
+                destination_id=packet.mesh_packet.to,
+                channel_index=packet.mesh_packet.channel,
                 reply_id=reply_id,
                 is_reaction=is_reaction,
             )
