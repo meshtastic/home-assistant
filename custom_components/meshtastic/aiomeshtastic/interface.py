@@ -328,6 +328,22 @@ class MeshInterface:
         # A reconnect over a confirmed snapshot leaves this clear and merges,
         # preserving the records it already holds.
         self._config_snapshot_unconfirmed = False
+        # fields live mesh traffic set while the snapshot is unconfirmed, by
+        # node number. A mesh packet is not exchange state, so the reconnect
+        # discard above must keep these and drop only what the interrupted
+        # exchange itself reported, or a peer heard live during it would
+        # vanish until it announced again. Only the fields each live packet
+        # actually set are kept, never the whole record it touched: a text
+        # updating receipt time must not carry the dump's position along
+        # and publish it as current. The dict is cleared whenever the
+        # snapshot is confirmed or rebuilt again. The key of the peer that
+        # sent the saved fields is captured alongside them, when they are
+        # saved: the database record at that number can be overwritten
+        # afterwards, by a later record from the same interrupted exchange,
+        # and comparing against that record at the reconnect would discard
+        # the original sender's fields even when the retry confirms it.
+        self._unconfirmed_live_nodes: dict[int, dict[str, Any]] = {}
+        self._unconfirmed_live_node_keys: dict[int, str] = {}
         self._queue: asyncio.Queue = asyncio.Queue()
 
         self._processing_tasks: set[asyncio.Task] = set()
@@ -1396,7 +1412,9 @@ class MeshInterface:
 
         With notify=False the write is silent: a reconnect commit applies the
         whole staged exchange and then notifies once per changed node, so
-        notifying here too would report the same node twice.
+        notifying here too would report the same node twice. That staged
+        application is also not a live update to keep through a discard, so
+        only the packet loop's notify=True application is noted as one.
         """
         node_id = int(cast("int", packet.from_id))
         if packet.port_num == portnums_pb2.PortNum.TELEMETRY_APP:
@@ -1418,6 +1436,12 @@ class MeshInterface:
             self._create_db_node(node_id, updates)
             if notify:
                 await self._notify_node_update(node_id)
+        else:
+            # telemetry or position for a node the database does not hold is
+            # not applied, so there is no live field to keep either
+            return
+        if notify:
+            self._note_live_node_update(node_id, updates)
 
     def _notify_app_listeners(self, packet: Packet[Any]) -> None:
         node_id = int(cast("int", packet.from_id))
@@ -1443,7 +1467,7 @@ class MeshInterface:
             # response was processed, and a reconnect committing in between
             # must merge into the confirmed snapshot, not discard it as the
             # partial rebuild of an interrupted exchange
-            self._config_snapshot_unconfirmed = False
+            self._confirm_config_snapshot()
             pending.set_result(True)
 
     def _fail_pending_config_completions(self) -> None:
@@ -1514,39 +1538,182 @@ class MeshInterface:
         self._connected_node_queue_status = None
         self._node_database = {}
 
+    def _note_live_node_update(self, node_id: int, updates: Mapping[str, Any], *, owner_key: str | None = None) -> None:
+        # only while unconfirmed: a confirmed snapshot is merged into, not
+        # discarded, so its live fields need no separate keeping. The fields
+        # accumulate across packets, each at the value its live packet set,
+        # so a later exchange record overwriting one does not replace it.
+        # Ownership is captured now, from the announcement itself or, when
+        # none is captured yet, the database record the sender is currently
+        # known under: that record can be overwritten before the reconnect,
+        # and the saved fields belong to whoever sent them, not to whoever
+        # the number later reports. Fields saved under a different owner go
+        # when a different peer identifies itself at the number, or they
+        # would ride along as the new owner's. A packet carrying no
+        # identity of its own is not that evidence, though: once an owner
+        # is captured, a keyless packet must not re-own the fields from a
+        # database record the interrupted exchange may since have
+        # overwritten with another peer's key, deleting the captured
+        # owner's announcement and position with it
+        if not self._config_snapshot_unconfirmed:
+            return
+        user = updates.get("user")
+        owner_key = owner_key or (user.get("publicKey") if isinstance(user, Mapping) else None)
+        if not owner_key and node_id not in self._unconfirmed_live_node_keys:
+            owner_key = self._node_database.get(node_id, {}).get("user", {}).get("publicKey")
+        if owner_key:
+            if self._unconfirmed_live_node_keys.get(node_id) not in (None, owner_key):
+                self._unconfirmed_live_nodes[node_id] = {"num": node_id}
+            self._unconfirmed_live_node_keys[node_id] = owner_key
+        kept = self._unconfirmed_live_nodes.setdefault(node_id, {"num": node_id})
+        kept.update(copy.deepcopy(dict(updates)))
+
+    def _confirm_config_snapshot(self) -> None:
+        self._config_snapshot_unconfirmed = False
+        self._unconfirmed_live_nodes.clear()
+        self._unconfirmed_live_node_keys.clear()
+
+    def _staged_peer_keys(self, staged: list[mesh_pb2.FromRadio]) -> dict[int, str]:
+        # the public key each number is established under by this exchange:
+        # a node_info record, or a live announcement staged with it, since a
+        # peer can identify itself in the window either way
+        keys: dict[int, str] = {}
+        for packet in staged:
+            if packet.HasField("node_info"):
+                key = json_format.MessageToDict(packet.node_info).get("user", {}).get("publicKey")
+                if key:
+                    keys[packet.node_info.num] = key
+            elif packet.HasField("packet"):
+                parsed = self._parse_mesh_packet(packet)
+                if parsed is not None and parsed.port_num == portnums_pb2.PortNum.NODEINFO_APP and parsed.from_id:
+                    key = json_format.MessageToDict(parsed.app_payload).get("user", {}).get("publicKey")
+                    if key:
+                        keys[int(parsed.from_id)] = key
+        return keys
+
+    async def _replay_staged_packet(self, packet: mesh_pb2.FromRadio) -> set[str]:
+        # Apply one staged packet and report the node fields it set, so a
+        # later merge can tell what the completed exchange itself reported.
+        # A position or telemetry packet for a peer the replay has not
+        # created yet is dropped, so it sets nothing; an announcement
+        # creates its peer, so it always applies
+        fields: set[str] = set()
+        await self._process_connected_node_packets(packet)
+        if self._apply_node_info_record(packet) is not None:
+            fields.update(json_format.MessageToDict(packet.node_info))
+        # mesh traffic delivered live during the window staged its node
+        # state here; apply it silently, in arrival order, so the commit's
+        # notify reports each changed node once with its final record
+        if packet.HasField("packet"):
+            parsed = self._parse_mesh_packet(packet)
+            if parsed is not None:
+                if parsed.from_id in self._node_database or parsed.port_num == portnums_pb2.PortNum.NODEINFO_APP:
+                    if parsed.port_num == portnums_pb2.PortNum.POSITION_APP:
+                        fields.add("position")
+                    elif parsed.port_num in (
+                        portnums_pb2.PortNum.TELEMETRY_APP,
+                        portnums_pb2.PortNum.NODEINFO_APP,
+                    ):
+                        fields.update(json_format.MessageToDict(parsed.app_payload))
+                await self._apply_mesh_packet_state(parsed, notify=False)
+        if self._apply_node_timestamp(packet) is not None:
+            fields.update({"lastHeard", "snr"})
+        return fields
+
     async def _commit_staged_reconnect_packets(self, staged: list[mesh_pb2.FromRadio]) -> None:
         # Apply the completed exchange in arrival order, then notify once per
         # node that is new or actually changed, with its final record. Known
         # nodes the dump merely repeats stay silent, so a reconnect re-dump
         # does not report the whole database as updated or discovered.
+        # records as listeners last saw them, for nodes whose live fields are
+        # about to be restored over the discard: the final record is compared
+        # against these, not against the restored fields, or a retry
+        # reporting the live value again would look unchanged and listeners
+        # would keep whatever the interrupted dump last told them
+        pre_restore: dict[int, dict[str, Any] | None] = {}
+        kept_live_nodes: dict[int, dict[str, Any]] = {}
         if self._config_snapshot_unconfirmed:
             # the snapshot under this commit is the partial rebuild of a
             # startup exchange that never completed, not a confirmed one:
-            # discard it whole, as a startup retry clearing it again would,
-            # so records only that interrupted exchange reported do not
-            # survive into the snapshot this completed exchange publishes.
-            # The flag stays set until the staged records are applied, so a
-            # commit that fails partway is discarded again by the next attempt.
+            # discard it, gateway fields included, so records only that
+            # interrupted exchange reported do not survive into the snapshot
+            # this completed exchange publishes. Fields live mesh traffic
+            # set during it are not the exchange's, so they are merged back
+            # once the staged records have replayed. They are not restored
+            # first: a row restored ahead of the replay would let a stored
+            # position or telemetry packet staged before that peer's record
+            # land on it, where the replay alone drops it for want of a
+            # row, pairing an older fix with the live receipt time as if
+            # current. The flag stays set until the staged records are
+            # applied, so a commit that fails partway is discarded again by
+            # the next attempt, which restores the same live fields rather
+            # than whatever the failed commit merged in.
+            pre_restore = {
+                node_id: copy.deepcopy(self._node_database.get(node_id)) for node_id in self._unconfirmed_live_nodes
+            }
+            # the saved fields belong to the peer that sent them, not to its
+            # number: if this exchange, or a live announcement staged with
+            # it, establishes a different public key at that number than the
+            # owner captured when the fields were saved, a replacement peer
+            # owns it now and the original's live fields must not be
+            # published as the replacement's. The database record is not
+            # that owner: a later record from the interrupted exchange can
+            # have overwritten it since the fields were saved, and the
+            # pre-restore record is kept only for the listener comparison
+            # below. A missing key on either side establishes nothing, so
+            # those fields are kept as before
+            staged_keys = self._staged_peer_keys(staged)
+            kept_live_nodes = {
+                node_id: fields
+                for node_id, fields in self._unconfirmed_live_nodes.items()
+                if not (
+                    (owner_key := self._unconfirmed_live_node_keys.get(node_id))
+                    and (staged_key := staged_keys.get(node_id))
+                    and staged_key != owner_key
+                )
+            }
             self._clear_config_snapshot()
         before: dict[int, dict[str, Any] | None] = {}
+        # fields the replay itself set on a kept peer, so the merge below
+        # only fills what the completed exchange did not report: a staged
+        # value wins over the saved live one, exactly as it did when it
+        # overwrote the restored row
+        staged_fields: dict[int, set[str]] = {}
         for packet in staged:
             touched = self._node_touched_by(packet)
             if touched is not None and touched not in before:
-                before[touched] = copy.deepcopy(self._node_database.get(touched))
-            await self._process_connected_node_packets(packet)
-            self._apply_node_info_record(packet)
-            # mesh traffic delivered live during the window staged its node
-            # state here; apply it silently, in arrival order, so the notify
-            # below reports each changed node once with its final record
-            if packet.HasField("packet"):
-                parsed = self._parse_mesh_packet(packet)
-                if parsed is not None:
-                    await self._apply_mesh_packet_state(parsed, notify=False)
-            self._apply_node_timestamp(packet)
+                before[touched] = pre_restore.pop(touched, copy.deepcopy(self._node_database.get(touched)))
+            fields_set = await self._replay_staged_packet(packet)
+            if touched in kept_live_nodes:
+                staged_fields.setdefault(touched, set()).update(fields_set)
 
+        for node_id, fields in kept_live_nodes.items():
+            existing = self._node_database.get(node_id)
+            if existing is None:
+                self._node_database[node_id] = copy.deepcopy(fields)
+                continue
+            for name, value in fields.items():
+                if name not in staged_fields.get(node_id, set()):
+                    existing[name] = copy.deepcopy(value)
+            # a record the replay created for a node_info with no user of
+            # its own holds only the presumptive placeholder: when neither
+            # the exchange nor the live traffic reported a user, it is not
+            # a value either of them set, so it does not survive the merge
+            if (
+                "user" not in staged_fields.get(node_id, set())
+                and "user" not in fields
+                and existing.get("user") == self._presumptive_user(node_id)
+            ):
+                del existing["user"]
+
+        # restored nodes the staged exchange never touched still compare
+        # against their pre-restore records: one whose final record lost
+        # dump-only fields has changed as far as listeners are concerned,
+        # while one restored exactly as last seen stays silent
+        before.update(pre_restore)
         # the completed exchange is applied, so the snapshot it built (or
         # merged into) is confirmed from here on
-        self._config_snapshot_unconfirmed = False
+        self._confirm_config_snapshot()
         for node_id, previous in before.items():
             if self._node_database.get(node_id) != previous:
                 await self._notify_node_update(node_id)
@@ -1573,6 +1740,25 @@ class MeshInterface:
 
         timestamped = self._apply_node_timestamp(packet)
         if timestamped is not None:
+            # live contact with a peer the exchange reported: keep the
+            # receipt fields it set, and only those, through a discard. An
+            # announcement's receipt belongs to the peer announcing, whose
+            # key the database record does not hold yet: this runs before
+            # the packet's own state is applied, so the record still names
+            # whoever held the number before it
+            owner_key = None
+            if (
+                packet.HasField("packet")
+                and packet.packet.HasField("decoded")
+                and packet.packet.decoded.portnum == portnums_pb2.PortNum.NODEINFO_APP
+            ):
+                parsed = self._parse_mesh_packet(packet)
+                if parsed is not None:
+                    owner_key = json_format.MessageToDict(parsed.app_payload).get("user", {}).get("publicKey")
+            record = self._node_database[timestamped]
+            self._note_live_node_update(
+                timestamped, {"lastHeard": record["lastHeard"], "snr": record["snr"]}, owner_key=owner_key
+            )
             await self._notify_node_update(timestamped)
 
     def _apply_node_info_record(self, packet: mesh_pb2.FromRadio) -> int | None:
@@ -1627,18 +1813,20 @@ class MeshInterface:
 
         return self._create_db_node(node_num)
 
+    @staticmethod
+    def _presumptive_user(node_num: int) -> dict[str, Any]:
+        presumptive_id = f"!{node_num:08x}"
+        return {
+            "id": presumptive_id,
+            "longName": f"Meshtastic {presumptive_id[-4:]}",
+            "shortName": f"{presumptive_id[-4:]}",
+            "hwModel": "UNSET",
+        }
+
     def _create_db_node(self, node_num: int, node_info: Mapping[str, Any] | None = None) -> MutableMapping[str, Any]:
         if node_info is None:
-            presumptive_id = f"!{node_num:08x}"
-            n = {
-                "num": node_num,
-                "user": {
-                    "id": presumptive_id,
-                    "longName": f"Meshtastic {presumptive_id[-4:]}",
-                    "shortName": f"{presumptive_id[-4:]}",
-                    "hwModel": "UNSET",
-                },
-            }  # Create a minimal node db entry
+            # Create a minimal node db entry
+            n = {"num": node_num, "user": self._presumptive_user(node_num)}
         else:
             n = {"num": node_num}
             n.update(node_info)
@@ -2030,8 +2218,11 @@ class MeshInterface:
             self._connected_node_ready.clear()
             self._clear_config_snapshot()
             # the rebuild below is applied live by the packet loop and stays
-            # unconfirmed until its completion response arrives
+            # unconfirmed until its completion response arrives; live fields
+            # kept from an earlier unconfirmed rebuild were cleared with it
             self._config_snapshot_unconfirmed = True
+            self._unconfirmed_live_nodes.clear()
+            self._unconfirmed_live_node_keys.clear()
 
             # The packet loop is listening (start() waits for that) and applies
             # the exchange in stream order, so this only sends the request and
@@ -2064,7 +2255,7 @@ class MeshInterface:
                 self._node_database = {}
                 await self._refuse_gateway_identity()
             elif configured:
-                self._config_snapshot_unconfirmed = False
+                self._confirm_config_snapshot()
                 self._connected_node_ready.set()
             else:
                 # the stream ended before the exchange completed, so the node database just cleared
