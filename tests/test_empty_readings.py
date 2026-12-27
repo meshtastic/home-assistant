@@ -111,3 +111,42 @@ async def test_the_coordinator_keeps_a_position(
     await hass.async_block_till_done()
 
     assert entry.runtime_data.coordinator.data[PEER_NUM]["position"] == KNOWN_POSITION
+
+
+@pytest.mark.parametrize(
+    ("reading", "empty", "field"),
+    [
+        (mesh_pb2.Position(latitude_i=30, longitude_i=40), mesh_pb2.Position(), "position"),
+        (
+            telemetry_pb2.Telemetry(device_metrics=telemetry_pb2.DeviceMetrics(battery_level=42)),
+            telemetry_pb2.Telemetry(device_metrics=telemetry_pb2.DeviceMetrics()),
+            "deviceMetrics",
+        ),
+    ],
+    ids=["position", "telemetry"],
+)
+async def test_an_empty_packet_after_an_interrupted_exchange_does_not_drop_a_reading(
+    reading: Message, empty: Message, field: str
+) -> None:
+    peer = node_packet(PEER_NUM, "Peer")
+    radio = FakeRadio()
+    radio.incomplete_config_requests = 1
+    radio.config_stream_packets = [[peer], [peer, packet(empty)]]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    await interface.start()
+    try:
+        for _ in range(500):
+            if PEER_NUM in interface.nodes():
+                break
+            await asyncio.sleep(0.01)
+        radio.receive(packet(reading))
+        await settle()
+        known = interface.nodes()[PEER_NUM][field]
+
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        assert interface.nodes()[PEER_NUM][field] == known
+    finally:
+        await interface.stop()

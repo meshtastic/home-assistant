@@ -1625,7 +1625,7 @@ class MeshInterface:
         # notify reports each changed node once with its final record
         if packet.HasField("packet"):
             parsed = self._parse_mesh_packet(packet)
-            if parsed is not None:
+            if parsed is not None and self._has_reading(parsed.app_payload):
                 if parsed.from_id in self._node_database or parsed.port_num == portnums_pb2.PortNum.NODEINFO_APP:
                     if parsed.port_num == portnums_pb2.PortNum.POSITION_APP:
                         fields.add("position")
