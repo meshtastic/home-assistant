@@ -16,12 +16,15 @@ from homeassistant.helpers.selector import (
 from homeassistant.helpers.typing import ConfigType, TemplateVarsType, VolDictType
 
 from .aiomeshtastic.interface import TelemetryType
+from .api import MeshtasticApiNoAckError
 from .const import (
+    ATTR_SERVICE_DATA_ACCEPT_REPEAT,
     ATTR_SERVICE_DATA_ACK,
     ATTR_SERVICE_DATA_TO,
     ATTR_SERVICE_REQUEST_TELEMETRY_DATA_TYPE,
     ATTR_SERVICE_SEND_DIRECT_MESSAGE_DATA_MESSAGE,
     DOMAIN,
+    LOGGER,
     SERVICE_REQUEST_POSITION,
     SERVICE_REQUEST_TELEMETRY,
     SERVICE_SEND_DIRECT_MESSAGE,
@@ -105,11 +108,15 @@ async def async_call_action_from_config(
             ATTR_SERVICE_SEND_DIRECT_MESSAGE_DATA_MESSAGE: rendered_message,
             ATTR_SERVICE_DATA_TO: config[CONF_DEVICE_ID],
             ATTR_SERVICE_DATA_ACK: True,
+            ATTR_SERVICE_DATA_ACCEPT_REPEAT: True,
         }
 
-        await hass.services.async_call(
-            DOMAIN, SERVICE_SEND_DIRECT_MESSAGE, service_data, blocking=True, context=context
-        )
+        try:
+            await hass.services.async_call(
+                DOMAIN, SERVICE_SEND_DIRECT_MESSAGE, service_data, blocking=True, context=context
+            )
+        except MeshtasticApiNoAckError as e:
+            LOGGER.info("Message to device %s: %s", config[CONF_DEVICE_ID], e)
 
     elif config[CONF_TYPE] == ACTION_TYPE_REQUEST_TELEMETRY:
         telemetry_type = config.get(ACTION_REQUEST_TELEMETRY_ATTR_TELEMETRY_TYPE)

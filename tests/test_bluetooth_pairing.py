@@ -17,6 +17,7 @@ from bleak.exc import BleakDBusError, BleakError, BleakGATTProtocolError
 from custom_components.meshtastic.aiomeshtastic.connection import bluetooth
 from custom_components.meshtastic.aiomeshtastic.connection.bluetooth import BluetoothConnection
 from custom_components.meshtastic.aiomeshtastic.connection.errors import ClientApiConnectionInterruptedError
+from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2
 
 ADDRESS = "AA:BB:CC:DD:EE:FF"
 INSUFFICIENT_AUTHENTICATION = 0x05
@@ -240,3 +241,28 @@ async def test_a_write_waiting_for_pairing_is_not_sent_on_a_replaced_link() -> N
     assert [type(result) for result in results] == [ClientApiConnectionInterruptedError] * 2
     assert replacement.writes == 0
     assert await connection._send_packet(b"") is True
+
+
+async def test_only_the_write_that_was_in_progress_counts_as_interrupted() -> None:
+    client = FakeClient([])
+    writing = asyncio.Event()
+
+    async def never_done(*_args: Any) -> None:
+        writing.set()
+        await asyncio.sleep(3600)
+
+    client.write_gatt_char = never_done
+    connection = _connection(client)
+    sends = [
+        asyncio.create_task(
+            connection._send_packet(mesh_pb2.ToRadio(packet=mesh_pb2.MeshPacket(id=packet_id)).SerializeToString())
+        )
+        for packet_id in (1, 2)
+    ]
+    await writing.wait()
+    for send in sends:
+        send.cancel()
+    await asyncio.gather(*sends, return_exceptions=True)
+
+    assert connection.is_write_interrupted(1)
+    assert not connection.is_write_interrupted(2)
