@@ -215,14 +215,17 @@ async def test_send_text_action_is_kept_in_chat_history(hass: HomeAssistant) -> 
     chat = hass.data[DATA_CHAT][entry.entry_id]
 
     await hass.services.async_call(
-        DOMAIN, "send_text", {"text": "hello", "channel": "1", "ack": True, "sent_by": "Telegram: Alice"}, blocking=True
+        DOMAIN,
+        "send_text",
+        {"text": "hello", "channel": "1", "ack": True, "sent_by": "Telegram: Alice", "hop_limit": 5},
+        blocking=True,
     )
     await hass.async_block_till_done()
     message = chat.history("channel:1")[-1]
     assert message["direction"] == "out"
     assert message["text"] == "hello"
     assert message["sent_by"] == "Telegram: Alice"
-    assert client.sent[-1] == {"text": "hello", "to": BROADCAST, "channel": 1, "timeout": 60}
+    assert client.sent[-1] == {"text": "hello", "to": BROADCAST, "channel": 1, "timeout": 60, "hop_limit": 5}
 
     await hass.services.async_call(DOMAIN, "send_text", {"text": "direct", "to": str(ANNA), "ack": True}, blocking=True)
     await hass.async_block_till_done()
@@ -235,7 +238,7 @@ async def test_send_text_action_is_kept_in_chat_history(hass: HomeAssistant) -> 
         DOMAIN, "send_text", {"text": "direct on 2", "to": str(ANNA), "channel": "2", "ack": True}, blocking=True
     )
     await hass.async_block_till_done()
-    assert client.sent[-1] == {"text": "direct on 2", "to": ANNA, "channel": 2, "timeout": 60}
+    assert client.sent[-1] == {"text": "direct on 2", "to": ANNA, "channel": 2, "timeout": 60, "hop_limit": None}
     assert chat.history(f"node:{ANNA}")[-1]["text"] == "direct on 2"
 
     # without a channel the primary channel is used
@@ -248,7 +251,7 @@ async def test_send_text_action_is_kept_in_chat_history(hass: HomeAssistant) -> 
         DOMAIN, "send_text", {"text": "everyone", "to": "!ffffffff", "channel": "1", "ack": True}, blocking=True
     )
     await hass.async_block_till_done()
-    assert client.sent[-1] == {"text": "everyone", "to": BROADCAST, "channel": 1, "timeout": 60}
+    assert client.sent[-1] == {"text": "everyone", "to": BROADCAST, "channel": 1, "timeout": 60, "hop_limit": None}
     assert chat.history("channel:1")[-1]["text"] == "everyone"
 
     # without ack (the default of the action) the message is sent once, without delivery tracking
@@ -256,7 +259,7 @@ async def test_send_text_action_is_kept_in_chat_history(hass: HomeAssistant) -> 
         DOMAIN, "send_text", {"text": "fire and forget", "to": str(ANNA), "channel": "2", "ack": False}, blocking=True
     )
     await hass.async_block_till_done()
-    assert client.sent[-1] == {"text": "fire and forget", "to": ANNA, "channel": 2, "ack": False}
+    assert client.sent[-1] == {"text": "fire and forget", "to": ANNA, "channel": 2, "ack": False, "hop_limit": None}
     assert client.sent_ids[-1][0] == chat.history(f"node:{ANNA}")[-1]["packet_id"]
     assert chat.history(f"node:{ANNA}")[-1]["status"] == "sent"
     await hass.services.async_call(DOMAIN, "send_text", {"text": "default"}, blocking=True)
@@ -359,7 +362,7 @@ async def test_send_text_replies_and_reactions_bypass_the_chat_history(hass: Hom
         DOMAIN, "send_text", {"text": "👍", "channel": "1", "reply_id": 42, "is_reaction": True}, blocking=True
     )
     await hass.async_block_till_done()
-    assert client.sent[-1] == {"text": "👍", "to": "^all", "channel": 1, "ack": False}
+    assert client.sent[-1] == {"text": "👍", "to": "^all", "channel": 1, "ack": False, "hop_limit": None}
     assert chat.history("channel:1") == []
 
     assert await hass.config_entries.async_unload(entry.entry_id)
@@ -375,7 +378,7 @@ async def test_send_text_action_without_chat(hass: HomeAssistant) -> None:
     client = entry.runtime_data.client
 
     await hass.services.async_call(DOMAIN, "send_text", {"text": "hello", "channel": "1", "ack": True}, blocking=True)
-    assert client.sent[-1] == {"text": "hello", "to": "^all", "channel": 1, "ack": True}
+    assert client.sent[-1] == {"text": "hello", "to": "^all", "channel": 1, "ack": True, "hop_limit": None}
 
     assert await hass.config_entries.async_unload(entry.entry_id)
     await hass.async_block_till_done()

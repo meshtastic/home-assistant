@@ -274,6 +274,10 @@
         "is_reaction": {
           "name": "Send as Reaction",
           "description": "Send the message as a reaction (emoji). Requires Reply ID to be set and the message must be a single emoji."
+        },
+        "hop_limit": {
+          "name": "Hop Limit",
+          "description": "How many hops this one message may travel, from 0 to 7. Leave it out to use the gateway radio's own hop limit. The radio's settings are not changed."
         }
       }
     },
@@ -300,6 +304,10 @@
         "is_reaction": {
           "name": "Send as Reaction",
           "description": "Send the message as a reaction (emoji). Requires Reply ID to be set and the message must be a single emoji."
+        },
+        "hop_limit": {
+          "name": "Hop Limit",
+          "description": "How many hops this one message may travel, from 0 to 7. Leave it out to use the gateway radio's own hop limit. The radio's settings are not changed."
         }
       }
     },
@@ -326,6 +334,10 @@
         "is_reaction": {
           "name": "Send as Reaction",
           "description": "Send the message as a reaction (emoji). Requires Reply ID to be set and the message must be a single emoji."
+        },
+        "hop_limit": {
+          "name": "Hop Limit",
+          "description": "How many hops this one message may travel, from 0 to 7. Leave it out to use the gateway radio's own hop limit. The radio's settings are not changed."
         }
       }
     },
