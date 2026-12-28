@@ -245,22 +245,58 @@ def _convert_device_id_to_node_id(hass: HomeAssistant, device_id: str) -> int | 
     return _device_node_num(device)
 
 
+def _devices_for_sender(
+    registry: dr.DeviceRegistry, device_id: str, *, include_composite_group: bool = False
+) -> list[dr.DeviceEntry | dr.ChildDeviceEntry] | None:
+    device = registry.async_get(device_id)
+    if device is None:
+        return None
+    if isinstance(device, dr.ChildDeviceEntry):
+        devices: list[dr.DeviceEntry | dr.ChildDeviceEntry] = [device]
+        parent_devices = _devices_for_sender(
+            registry, device.parent_device_id, include_composite_group=include_composite_group
+        )
+        if parent_devices is not None:
+            devices.extend(parent_devices)
+        return devices
+    if device.is_composite_device:
+        return list(registry.async_get_devices_for_composite_device_id(device_id))
+    if include_composite_group and device.composite_device_id:
+        return list(registry.async_get_devices_for_composite_device_id(device.composite_device_id)) or [device]
+    return [device]
+
+
+def _is_sender_devices(devices: list[dr.DeviceEntry | dr.ChildDeviceEntry], entry_id: str, gateway_num: int) -> bool:
+    matching = [device for device in devices if _device_node_num(device) == gateway_num]
+    if not matching:
+        return False
+    # only a record owned by an entry whose loaded gateway is this radio can
+    # name the sender: a peer record under another gateway, and a record of
+    # another integration, name the radio without being able to send from it
+    owners = {device.config_entry_id for device in matching if _gateway_nums.get(device.config_entry_id) == gateway_num}
+    if len(owners) > 1:
+        # one id standing for the gateway devices of two entries at the same number names neither
+        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_gateway_for_request")
+    if owners:
+        return entry_id in owners
+    # peer and foreign records leave the number itself to name the gateway,
+    # which it can only do when one loaded gateway has that number
+    if list(_gateway_nums.values()).count(gateway_num) > 1:
+        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_gateway_for_request")
+    return True
+
+
 def _is_sender_device(
     registry: dr.DeviceRegistry, entry_id: str, gateway_node: Mapping[str, Any], device_id: str
 ) -> bool:
-    device = registry.async_get(device_id)
-    if device is None:
+    devices = _devices_for_sender(registry, device_id)
+    if devices is None:
         raise ServiceValidationError(
             translation_domain=DOMAIN,
             translation_key="device_not_found",
             translation_placeholders={"device_id": device_id},
         )
-    devices = registry.async_get_devices_for_composite_device_id(device_id) if device.is_composite_device else [device]
-    owners = {d.config_entry_id for d in devices if _device_node_num(d) == gateway_node["num"]}
-    if len(owners - {None}) > 1:
-        # one id standing for the gateway devices of two entries at the same number names neither
-        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_gateway_for_request")
-    return entry_id in owners or owners == {None}
+    return _is_sender_devices(devices, entry_id, gateway_node["num"])
 
 
 def _is_sender(hass: HomeAssistant, entry_id: str, gateway_node: Mapping[str, Any], from_id: str) -> bool:  # noqa: PLR0911
@@ -282,12 +318,14 @@ def _is_sender(hass: HomeAssistant, entry_id: str, gateway_node: Mapping[str, An
 
     entity = er.async_get(hass).async_get(from_id)
     device_id = entity.device_id if entity is not None else None
-    device = registry.async_get(device_id) if device_id else None
-    if entity is not None and device is not None and _device_node_num(device) == gateway_node["num"]:
+    devices = _devices_for_sender(registry, device_id, include_composite_group=True) if device_id else None
+    if entity is not None and devices is not None and any(_device_node_num(d) == gateway_node["num"] for d in devices):
         meshtastic_entries = {e.entry_id for e in hass.config_entries.async_entries(DOMAIN, include_ignore=True)}
         if entity.config_entry_id in meshtastic_entries:
             return entity.config_entry_id == entry_id
-        return device.config_entry_id in (None, entry_id)
+        # another integration's entity names the gateway through the device
+        # it sits on, whose composite group may hold the Meshtastic record
+        return _is_sender_devices(devices, entry_id, gateway_node["num"])
     if len(hass.config_entries.async_entries(DOMAIN, include_ignore=False)) == 1:
         LOGGER.warning("Ignoring '%s' as the sender of an action: it does not name a gateway", from_id)
         return True
