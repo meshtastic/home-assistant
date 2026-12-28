@@ -77,6 +77,7 @@ class FakeClient:
         self.written_channels: list[dict[str, Any]] = []
         self.changed_on_radio: dict[int, dict[str, Any]] = {}  # by another client, not known here yet
         self.hop_limit = 3
+        self.preset_name = "LongFast"
         self.metadata = {"firmwareVersion": "2.7.26.abcdef", "hwModel": "HELTEC_V3", "role": "CLIENT"}
 
     @staticmethod
@@ -141,6 +142,9 @@ class FakeClient:
             raise self.request_error
         if index in self.changed_on_radio:
             self.channels[index] = self.changed_on_radio.pop(index)
+
+    async def async_get_channel_ids(self) -> dict[int, str]:
+        return {i: channel["settings"]["name"] or self.preset_name for i, channel in self.channels.items()}
 
     async def async_write_channel(  # noqa: PLR0913
         self,
@@ -909,6 +913,130 @@ async def test_set_channel(chat_setup: ChatSetup) -> None:
         await set_channel(1, key=base64.b64encode(b"short").decode())
     with pytest.raises(vol.Invalid, match="between 0 and 7"):
         await set_channel(8)
+
+
+async def _set_channel(chat: MeshtasticChat, index: int, **changes: Any) -> dict[str, Any]:
+    expected_url = chat.entry.runtime_data.client.channel_url([index], lora=False)
+    return await chat.async_set_channel(index, expected_url=expected_url, **changes)
+
+
+async def test_a_replaced_channel_gets_another_fingerprint(hass: HomeAssistant) -> None:
+    """The panel keeps unsent text per slot and must not offer it to the channel that takes the slot next."""
+    chat = await async_setup_chat(hass, _make_entry(hass, FakeClient()))
+
+    async def fingerprint() -> str:
+        return next(c["fingerprint"] for c in (await chat.async_targets())["channels"] if c["index"] == 3)
+
+    await _set_channel(chat, 3, name="Hikers", key=base64.b64encode(b"k" * 16).decode())
+    first = await fingerprint()
+
+    await _set_channel(chat, 3, uplink_enabled=True, position_precision=13)
+    assert await fingerprint() == first
+
+    await _set_channel(chat, 3, role="DISABLED")
+    await _set_channel(chat, 3, name="Hikers", key=base64.b64encode(b"q" * 16).decode())
+    second = await fingerprint()
+    assert second != first
+
+    await _set_channel(chat, 3, name="Climbers")
+    assert await fingerprint() not in (first, second)
+
+
+@pytest.mark.parametrize("replacement", [("SECONDARY", "Forest"), ("DISABLED", "")])
+async def test_a_text_is_not_sent_to_the_channel_that_took_the_slot(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, chat_setup: ChatSetup, replacement: tuple[str, str]
+) -> None:
+    entry, chat, client = chat_setup
+    ws = await hass_ws_client(hass)
+    shown = next(c for c in (await chat.async_targets())["channels"] if c["index"] == 1)
+    request = {
+        "type": "meshtastic/chat/send",
+        "entry_id": entry.entry_id,
+        "conversation": "channel:1",
+        "text": "for the channel shown",
+        "fingerprint": shown["fingerprint"],
+    }
+
+    await ws.send_json({"id": 1, **request})
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done()
+
+    role, name = replacement
+    client.channels[1] = client._channel(1, role, name, "Zm9yZXN0Zm9yZXN0Zm9yZXM=")
+    await ws.send_json({"id": 2, **request})
+    response = await ws.receive_json()
+    await hass.async_block_till_done()
+
+    assert not response["success"]
+    assert response["error"]["code"] == "channel_changed"
+    assert len(client.sent) == 1
+    assert len(chat.history("channel:1")) == 1
+
+
+async def test_a_text_is_not_sent_when_its_channel_cannot_be_checked(
+    monkeypatch: pytest.MonkeyPatch, hass: HomeAssistant, hass_ws_client: WebSocketGenerator, chat_setup: ChatSetup
+) -> None:
+    entry, chat, client = chat_setup
+    ws = await hass_ws_client(hass)
+    monkeypatch.setattr(client, "async_get_channels", AsyncMock(side_effect=MeshtasticApiClientError("not ready")))
+
+    await ws.send_json(
+        {
+            "id": 1,
+            "type": "meshtastic/chat/send",
+            "entry_id": entry.entry_id,
+            "conversation": "channel:1",
+            "text": "hi",
+            "fingerprint": "x",
+        }
+    )
+    response = await ws.receive_json()
+
+    assert response["error"] == {"code": "unknown_error", "message": "not ready"}
+    assert client.sent == []
+    assert chat.history("channel:1") == []
+
+
+async def test_the_fingerprint_follows_what_a_channel_takes_from_the_radio(hass: HomeAssistant) -> None:
+    """A channel without a key uses the primary channel's, and one without a name is named after the modem preset."""
+    client = FakeClient()
+    client.channels[1] = client._channel(1, "SECONDARY", "Hikers", "")
+    client.channels[2] = client._channel(2, "SECONDARY", "", base64.b64encode(b"k" * 16).decode())
+    chat = await async_setup_chat(hass, _make_entry(hass, client))
+
+    async def fingerprints() -> list[str]:
+        return [channel["fingerprint"] for channel in (await chat.async_targets())["channels"]]
+
+    primary, no_key, no_name = await fingerprints()
+
+    client.channels[1]["settings"]["psk"] = client.channels[0]["settings"]["psk"]
+    client.channels[2]["settings"]["name"] = "LongFast"
+    assert await fingerprints() == [primary, no_key, no_name]
+    client.channels[1]["settings"]["psk"] = ""
+    client.channels[2]["settings"]["name"] = ""
+
+    client.channels[0]["settings"]["psk"] = base64.b64encode(b"p" * 16).decode()
+    new_primary, other_key, same = await fingerprints()
+    assert new_primary != primary
+    assert other_key != no_key
+    assert same == no_name
+
+    client.preset_name = "MediumFast"
+    assert (await fingerprints())[1] == other_key
+    assert (await fingerprints())[2] != no_name
+
+
+async def test_channels_with_the_same_name_and_key_get_different_fingerprints(hass: HomeAssistant) -> None:
+    """Chat users must not learn from it that private channels with the same name share a key."""
+    fingerprints = set()
+    for _ in range(2):
+        chat = await async_setup_chat(hass, _make_entry(hass, FakeClient()))
+        for index in (3, 4):
+            await _set_channel(chat, index, name="Hikers", key=base64.b64encode(b"k" * 16).decode())
+        channels = (await chat.async_targets())["channels"]
+        fingerprints |= {c["fingerprint"] for c in channels if c["index"] in (3, 4)}
+
+    assert len(fingerprints) == 4
 
 
 @pytest.mark.parametrize(
