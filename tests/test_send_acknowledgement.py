@@ -99,6 +99,21 @@ async def test_an_acknowledgement_that_never_comes_is_an_error(monkeypatch: pyte
     assert error.value.translation_placeholders["error"] == "nothing arrived within 0.05 seconds"
 
 
+@pytest.mark.parametrize("want_ack", [False, True])
+async def test_the_radio_has_as_long_to_take_a_message_with_or_without_ack(
+    monkeypatch: pytest.MonkeyPatch, *, want_ack: bool
+) -> None:
+    """A message holds up the ones behind it until the radio takes it."""
+
+    async def never_handed_over(*_args: Any, **_kwargs: Any) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(api, "SEND_TEXT_TIMEOUT", 0.05)
+    client = api_client(side_effect=never_handed_over)
+
+    assert await asyncio.wait_for(client.send_text("hi", want_ack=want_ack), timeout=5) is False
+
+
 async def test_the_time_for_the_acknowledgement_starts_when_the_radio_has_the_message(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
