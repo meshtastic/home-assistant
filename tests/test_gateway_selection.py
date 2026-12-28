@@ -713,3 +713,39 @@ async def test_a_foreign_entity_from_is_refused_when_its_composite_names_two_gat
     assert error.value.translation_key == "no_gateway_for_request"
     gateway_a.client.send_text.assert_not_awaited()
     gateway_b.client.send_text.assert_not_awaited()
+
+
+async def test_a_foreign_entity_from_for_a_removed_gateway_is_refused(
+    hass: HomeAssistant, gateways: tuple[Gateway, Gateway]
+) -> None:
+    gateway_a, gateway_b = gateways
+    assert await hass.config_entries.async_unload(gateway_b.entry.entry_id)
+    assert await hass.config_entries.async_remove(gateway_b.entry.entry_id)
+    await hass.async_block_till_done()
+
+    with pytest.raises(ServiceValidationError) as error:
+        await send_text(hass, **{"from": foreign_entity_on_gateway_device(hass, GATEWAY_B_NUM)})
+
+    assert error.value.translation_key == "no_gateway_for_request"
+    gateway_a.client.send_text.assert_not_awaited()
+    gateway_b.client.send_text.assert_not_awaited()
+
+
+async def test_a_loaded_gateway_entity_is_not_vetoed_by_an_unloaded_composite_sibling(
+    hass: HomeAssistant,
+) -> None:
+    gateway_a, gateway_b = await setup_shared_number_gateways(hass, bravo_first=False)
+    alpha_entity_id = gateway_a.gateway_entity_id(hass)
+    merge_as_before_the_split(
+        hass,
+        gateway_a.device_id(hass, GATEWAY_NUM),
+        gateway_b.device_id(hass, GATEWAY_NUM),
+        other_has_parent=False,
+    )
+    assert await hass.config_entries.async_unload(gateway_b.entry.entry_id)
+    await hass.async_block_till_done()
+
+    await send_text(hass, **{"from": alpha_entity_id})
+
+    gateway_a.client.send_text.assert_awaited_once()
+    gateway_b.client.send_text.assert_not_awaited()

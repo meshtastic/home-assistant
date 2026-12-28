@@ -354,7 +354,6 @@ def _resolve_sender_entry(
     primary_device: dr.DeviceEntry | dr.ChildDeviceEntry | None = None,
 ) -> str | None:
     """Return the entry whose gateway a device or entity selector names, None when it names no loaded gateway."""
-    _reject_unloaded_gateway_selector(hass, devices, entity_owner_id=entity_owner_id, entity_unique_id=entity_unique_id)
     proven = _proven_gateway_nums(hass)
     named_nums = set().union(*(_device_node_nums(device) for device in devices)) if devices else set()
     matched_nums = named_nums & set(_gateway_nums.values())
@@ -365,9 +364,26 @@ def _resolve_sender_entry(
         # a gateway or channel entity names its own gateway, even when the
         # merged device it sits on also holds a record of another gateway;
         # an entity of a peer node names that node instead, so an automation
-        # naming the peer keeps sending through the gateway it names
+        # naming the peer keeps sending through the gateway it names. This
+        # comes before the unloaded check, so a retained record of an
+        # unloaded gateway in the same merged device cannot veto it
         if owner_num is not None and proven.get(entity_owner_id) == owner_num and primary_matched == {owner_num}:
             return entity_owner_id
+    _reject_unloaded_gateway_selector(hass, devices, entity_owner_id=entity_owner_id, entity_unique_id=entity_unique_id)
+    if primary_device is not None:
+        # an entity whose device carries a Meshtastic number no loaded
+        # gateway owns, on a record no Meshtastic entry owns, names a
+        # gateway that was removed: refusing it keeps the single-gateway
+        # fallback from sending through the gateway that remains. A peer
+        # record an entry owns keeps the number fallback below
+        meshtastic_entries = {e.entry_id for e in hass.config_entries.async_entries(DOMAIN, include_ignore=True)}
+        if any(
+            _device_node_nums(device) - set(_gateway_nums.values())
+            for device in devices
+            if device.config_entry_id not in meshtastic_entries
+        ):
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_gateway_for_request")
+    if entity_owner_id is not None:
         if len(matched_nums) > 1:
             if len(primary_matched) == 1 and owner_num not in primary_matched:
                 return _resolve_sender_by_num(devices, primary_matched.pop(), proven)
