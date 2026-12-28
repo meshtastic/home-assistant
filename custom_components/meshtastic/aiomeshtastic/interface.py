@@ -99,6 +99,27 @@ class _MqttDownlinkQueue(asyncio.Queue):
 _MQTT_PRESET_CHANNEL_IDS = {"LONG_MODERATE": "LongMod"}
 
 
+# the public default key; Channels::fixupChannel in the firmware stores it as the one-byte index
+_DEFAULT_CHANNEL_PSK = bytes.fromhex("d4f1bb3a20290759f0bcffabcf4e6901")
+
+
+def _channel_stored_as_requested(requested: channel_pb2.Channel, stored: channel_pb2.Channel) -> bool:
+    """Say whether a readback holds the channel that was written, allowing firmware normalisation."""
+    # Channels::fixupChannel stores the name "Default" as "" and the full default key as b"\x01"
+    name = "" if requested.settings.name == "Default" else requested.settings.name
+    psk = b"\x01" if requested.settings.psk == _DEFAULT_CHANNEL_PSK else requested.settings.psk
+    return (
+        stored.index == requested.index
+        and stored.role == requested.role
+        and stored.settings.name == name
+        and stored.settings.psk == psk
+        and stored.settings.uplink_enabled == requested.settings.uplink_enabled
+        and stored.settings.downlink_enabled == requested.settings.downlink_enabled
+        and stored.settings.module_settings.is_muted == requested.settings.module_settings.is_muted
+        and stored.settings.module_settings.position_precision == requested.settings.module_settings.position_precision
+    )
+
+
 class MeshInterfaceError(MeshtasticError):
     def __init__(self, message: str) -> None:
         super().__init__(message)
@@ -2403,13 +2424,24 @@ class MeshInterface:
 
         await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
 
-    async def write_channel(self, channel: channel_pb2.Channel, node: int | None = None) -> None:
-        """Store a channel on ``node`` (default: own node); the firmware applies it without a reboot."""
+    async def write_channel(self, channel: channel_pb2.Channel, node: int | None = None) -> channel_pb2.Channel:
+        """
+        Store a channel on ``node`` (default: own node) and return it as the node stored it.
+
+        The firmware applies it without a reboot, but sends no success reply for ``set_channel``
+        (AdminModule::handleSetChannel only stores it), so the delivery acknowledgement alone does
+        not prove the change was accepted: a rejected write can still be acknowledged. The slot is
+        read back and compared before the change counts as saved, and only the readback enters the
+        local copy.
+        """
         admin_message = admin_pb2.AdminMessage()
         admin_message.set_channel.CopyFrom(channel)
         await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
-        if node is None:
-            self._store_connected_node_channel(channel)
+        stored = await self.request_channel(channel.index, node=node)
+        if not _channel_stored_as_requested(channel, stored):
+            msg = f"The node did not store channel {channel.index} as requested"
+            raise MeshInterfaceRequestError(msg)
+        return stored
 
     async def request_channel(self, index: int, node: int | None = None) -> channel_pb2.Channel:
         """Read a channel back from ``node`` (default: own node) and refresh the local copy."""
@@ -2641,13 +2673,20 @@ class MeshInterface:
         packet_id: int | None = None,
         reply_id: int | None = None,
         is_reaction: bool = False,
+        hop_limit: int | None = None,
         on_message_sent: Callable[[Packet], Awaitable[None]] | None = None,
+        on_ack: Callable[[Packet[mesh_pb2.Routing]], Awaitable[None]] | None = None,
+        ack_from_recipient: bool = False,
     ) -> Packet | None:
         """
         Send a text message.
 
         ``reply_id`` is the id of the packet it answers; ``packet_id`` lets the caller choose the id of the new
-        packet (see ``generate_packet_id``) to refer to it before it is acknowledged.
+        packet (see ``generate_packet_id``) to refer to it before it is acknowledged. ``ack_from_recipient`` waits
+        for the recipient of a direct message to acknowledge it; ``on_ack`` is called for every acknowledgement,
+        also for one that only shows that another node repeated the message. ``hop_limit`` sets how many
+        hops this one message may travel; without it the radio's configured limit is used, and the radio's
+        settings are left unchanged either way.
         """
         if isinstance(destination, MeshNode):
             to_node = destination.id
@@ -2691,22 +2730,32 @@ class MeshInterface:
                     msg = f"Channel #{channel_index} is disabled"
                     raise ValueError(msg)
 
-            assert self._connected_node_info is not None  # noqa: S101  # dereferenced in the call below
+            assert self._connected_node_info is not None  # noqa: S101  # dereferenced on the next line
+            own_node = self._connected_node_info.my_node_num
+            has_recipient = to_node not in (self.BROADCAST_NUM, own_node)
             return await self._connection.send_mesh_packet(
                 channel_index=channel_index,
                 to_node=to_node,
-                from_node=self._connected_node_info.my_node_num,
+                from_node=own_node,
                 message=text.encode("utf-8"),
                 port_num=portnums_pb2.PortNum.TEXT_MESSAGE_APP,
                 priority=priority or (MeshPacket.Priority.RELIABLE if want_ack else MeshPacket.Priority.DEFAULT),
                 want_response=False,
                 ack=want_ack,
-                hop_limit=min(self._connected_node_local_config.lora.hop_limit, self.MAX_HOP_LIMIT),
+                hop_limit=min(
+                    self._connected_node_local_config.lora.hop_limit if hop_limit is None else hop_limit,
+                    self.MAX_HOP_LIMIT,
+                ),
                 packet_id=packet_id,
                 reply_id=reply_id,
                 emoji=is_reaction,
                 out_callback=out_callback,
+                ack_callback=on_ack,
+                ack_from=to_node if ack_from_recipient and has_recipient else None,
             )
+
+    def is_write_interrupted(self, packet_id: int) -> bool:
+        return self._connection.is_write_interrupted(packet_id)
 
     def generate_packet_id(self) -> int:
         return self._connection.generate_packet_id()

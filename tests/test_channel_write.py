@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Writing a channel keeps the settings that Home Assistant does not edit."""
+"""Writing a channel keeps unedited settings and only reports a save the radio confirms."""
 
 from __future__ import annotations
 
@@ -12,7 +12,9 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from custom_components.meshtastic.aiomeshtastic.protobuf import channel_pb2
+from custom_components.meshtastic.aiomeshtastic import MeshInterface
+from custom_components.meshtastic.aiomeshtastic.errors import MeshInterfaceRequestError, MeshRoutingError
+from custom_components.meshtastic.aiomeshtastic.protobuf import admin_pb2, channel_pb2, mesh_pb2
 from custom_components.meshtastic.api import MeshtasticApiClient
 
 Role = channel_pb2.Channel.Role
@@ -35,8 +37,7 @@ async def _write(
     client._logger = MagicMock()
     client._interface = SimpleNamespace(
         connected_node_channels=lambda: [channel_pb2.Channel(index=0, role=Role.PRIMARY), stored],
-        write_channel=AsyncMock(),
-        request_channel=AsyncMock(return_value=stored),
+        write_channel=AsyncMock(return_value=stored),
     )
     await client.async_write_channel(
         1,
@@ -89,3 +90,68 @@ async def test_a_new_or_deleted_channel_inherits_nothing(
 
     assert not written.settings.module_settings.is_muted
     assert written.settings.id == 0
+
+
+def _interface(old: channel_pb2.Channel, readback: Any) -> Any:
+    interface = MeshInterface(connection=MagicMock())
+    interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=0x1234)
+    interface._connected_node_channels = [channel_pb2.Channel(index=0, role=Role.PRIMARY), old]
+    interface._connected_node_ready.set()
+    if isinstance(readback, BaseException):
+        answers: list[Any] = [SimpleNamespace(), readback]
+    else:
+        response = SimpleNamespace(app_payload=admin_pb2.AdminMessage())
+        response.app_payload.get_channel_response.CopyFrom(readback)
+        answers = [SimpleNamespace(), response]
+    interface.send_admin_message_await_response = AsyncMock(side_effect=answers)
+    return interface
+
+
+def _channel(name: str, psk: bytes = b"k" * 32) -> channel_pb2.Channel:
+    channel = channel_pb2.Channel(index=1, role=Role.SECONDARY)
+    channel.settings.name = name
+    channel.settings.psk = psk
+    return channel
+
+
+async def test_a_rejected_write_is_not_reported_as_saved() -> None:
+    """A delivery acknowledgement alone does not prove the radio stored the channel."""
+    old = _channel("Old")
+    interface = _interface(old, _channel("Old"))
+
+    with pytest.raises(MeshInterfaceRequestError, match="did not store"):
+        await interface.write_channel(_channel("New"))
+
+    assert interface.connected_node_channels()[1].settings.name == "Old"
+
+
+async def test_a_failed_readback_is_not_reported_as_saved() -> None:
+    old = _channel("Old")
+    interface = _interface(old, MeshRoutingError(mesh_pb2.Routing.Error.BAD_REQUEST))
+
+    with pytest.raises(MeshRoutingError, match="BAD_REQUEST"):
+        await interface.write_channel(_channel("New", b"n" * 32))
+
+    assert interface.connected_node_channels()[1].settings.name == "Old"
+
+
+async def test_a_stored_write_returns_the_readback() -> None:
+    old = _channel("Old")
+    interface = _interface(old, _channel("New"))
+
+    stored = await interface.write_channel(_channel("New"))
+
+    assert stored.settings.name == "New"
+    assert interface.connected_node_channels()[1].settings.name == "New"
+
+
+async def test_firmware_normalised_default_channel_is_saved() -> None:
+    """Channels::fixupChannel stores the name "Default" as "" and the full default key as its index."""
+    old = _channel("Old")
+    readback = _channel("", b"\x01")
+    interface = _interface(old, readback)
+
+    stored = await interface.write_channel(_channel("Default", bytes.fromhex("d4f1bb3a20290759f0bcffabcf4e6901")))
+
+    assert stored.settings.name == ""
+    assert stored.settings.psk == b"\x01"
