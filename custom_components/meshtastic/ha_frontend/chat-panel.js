@@ -681,7 +681,7 @@ class MeshtasticChatPanel extends HTMLElement {
     window.clearTimeout(this._retryTimer);
   }
 
-  async _loadGateways() {
+  async _loadGateways({ keepOnError = false } = {}) {
     this._loadsStarted += 1;
     const load = this._loadsStarted;
     try {
@@ -704,7 +704,7 @@ class MeshtasticChatPanel extends HTMLElement {
         this._retryTimer = window.setTimeout(() => this._loadGateways(), TARGET_RETRY_MS);
       }
     } catch (err) {
-      if (load < this._loadShown) return;
+      if (keepOnError || load < this._loadShown) return;
       this._loadShown = load;
       this._loadError = errorText(err);
       this._gateways = [];
@@ -1546,6 +1546,21 @@ class MeshtasticChatPanel extends HTMLElement {
     }
   }
 
+  // the free slots, and the one this form tried to create a channel in
+  _newChannelSlots(gateway, details) {
+    const free = gateway.free_channel_indexes || [];
+    return isSet(details.triedSlot) ? [...new Set([...free, details.triedSlot])].sort((a, b) => a - b) : free;
+  }
+
+  // choose a free slot when the chosen one is gone; the form shown now moves along, so that its draft is kept
+  _leaveMissingSlot(gateway, details) {
+    const free = gateway.free_channel_indexes || [];
+    if (details.busy || !free.length || this._newChannelSlots(gateway, details).includes(details.id)) return;
+    const form = this._detailsEl.querySelector("form.channel-form");
+    if (form && form.dataset.index === String(details.id)) form.dataset.index = free[0];
+    details.id = free[0];
+  }
+
   // the channel in the slot this form tried to create one in, once the gateway lists it
   _triedSlotChannel(gateway, details) {
     if (!gateway || details.kind !== "new-channel" || details.id !== details.triedSlot) return null;
@@ -1608,8 +1623,12 @@ class MeshtasticChatPanel extends HTMLElement {
     } catch (err) {
       details.busy = null;
       if (details.kind === "new-channel") {
-        if (!["invalid_format", "not_found", "unauthorized"].includes(err?.code)) details.isUnconfirmed = true;
-        if (err?.code === "invalid_format") await this._loadGateways();
+        if (err?.code === "invalid_format") {
+          details.isUnconfirmed = false;
+          await this._loadGateways({ keepOnError: true });
+        } else if (!["not_found", "unauthorized"].includes(err?.code)) {
+          details.isUnconfirmed = true;
+        }
       }
       const isShown = this._details === details;
       if (isShown) this._renderDetails();
@@ -2732,6 +2751,7 @@ class MeshtasticChatPanel extends HTMLElement {
       return;
     }
 
+    if (details.kind === "new-channel") this._leaveMissingSlot(gateway, details);
     const conversation = details.kind === "channel" ? `channel:${details.id}` : `node:${details.id}`;
     const ownGateway = details.kind === "node" && gateway.gateway && details.id === gateway.gateway.num;
     const info = (ownGateway ? gateway.gateway : this._conversationInfo(gateway, conversation)) || {};
@@ -3072,9 +3092,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const creating = !channel;
     const primary = !creating && channel.role === "PRIMARY";
     const busy = details.busy;
-    const freeSlots = creating ? gateway.free_channel_indexes || [] : [];
-    const slots = isSet(details.triedSlot) ? [...new Set([...freeSlots, details.triedSlot])].sort((a, b) => a - b) : freeSlots;
-    const noSlot = creating && !busy && !freeSlots.length;
+    const noSlot = creating && !busy && !(gateway.free_channel_indexes || []).length;
     const isTaken = creating && !busy && !!this._triedSlotChannel(gateway, details);
     const currentBits = creating ? 32 : channel.position_precision_bits || 0;
     const bits = PRECISION_BITS.includes(currentBits) ? PRECISION_BITS : [...PRECISION_BITS, currentBits].sort((a, b) => a - b);
@@ -3086,7 +3104,7 @@ class MeshtasticChatPanel extends HTMLElement {
       .join("");
     const indexField = creating
       ? `<label>Slot
-           <select name="index" ${busy ? "disabled" : ""}>${slots
+           <select name="index" ${busy ? "disabled" : ""}>${this._newChannelSlots(gateway, details)
              .map((i) => `<option value="${i}" ${i === details.id ? "selected" : ""}>Channel ${i}</option>`)
              .join("")}</select>
          </label>${noSlot ? `<p class="hint" role="status">${escapeHtml(this._gatewayNotice(gateway) || NO_SLOT_TEXT)}</p>` : ""}${this._triedSlotNotice(gateway, details)}`
