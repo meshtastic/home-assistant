@@ -277,7 +277,7 @@
         },
         "hop_limit": {
           "name": "Hop Limit",
-          "description": "How many hops this one message may travel, from 0 to 7. Leave it out to use the gateway radio's own hop limit. The radio's settings are not changed."
+          "description": "How many hops this one message may travel, from 0 to 7. Leave it out to use the gateway radio's own hop limit. The radio's settings are not changed. A hop limit of 0 reaches direct neighbours only and cannot be combined with requesting an acknowledgement."
         }
       }
     },
@@ -307,7 +307,7 @@
         },
         "hop_limit": {
           "name": "Hop Limit",
-          "description": "How many hops this one message may travel, from 0 to 7. Leave it out to use the gateway radio's own hop limit. The radio's settings are not changed."
+          "description": "How many hops this one message may travel, from 0 to 7. Leave it out to use the gateway radio's own hop limit. The radio's settings are not changed. A hop limit of 0 reaches direct neighbours only and cannot be combined with requesting an acknowledgement."
         }
       }
     },
@@ -337,7 +337,7 @@
         },
         "hop_limit": {
           "name": "Hop Limit",
-          "description": "How many hops this one message may travel, from 0 to 7. Leave it out to use the gateway radio's own hop limit. The radio's settings are not changed."
+          "description": "How many hops this one message may travel, from 0 to 7. Leave it out to use the gateway radio's own hop limit. The radio's settings are not changed. A hop limit of 0 reaches direct neighbours only and cannot be combined with requesting an acknowledgement."
         }
       }
     },

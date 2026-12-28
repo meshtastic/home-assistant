@@ -90,9 +90,26 @@ async def test_gateway_selection_with_partial_and_complete_metadata(
         (services.SERVICE_BROADCAST_CHANNEL_MESSAGE_SCHEMA, {"channel": "entity", "message": "hi"}),
     ],
 )
-@pytest.mark.parametrize("hop_limit", [0, 7])
-def test_the_send_actions_accept_a_hop_limit(schema: vol.Schema, data: dict[str, Any], hop_limit: int) -> None:
-    assert schema({**data, "hop_limit": hop_limit})["hop_limit"] == hop_limit
+@pytest.mark.parametrize(("hop_limit", "ack"), [(0, False), (1, True), (7, True)])
+def test_the_send_actions_accept_a_hop_limit(
+    schema: vol.Schema, data: dict[str, Any], hop_limit: int, *, ack: bool
+) -> None:
+    assert schema({**data, "hop_limit": hop_limit, "ack": ack})["hop_limit"] == hop_limit
+
+
+@pytest.mark.parametrize(
+    ("schema", "data"),
+    [
+        (services.SERVICE_SEND_TEXT_SCHEMA, {"text": "hi", "ack": True}),
+        # acknowledgement defaults to true for these two, so hop_limit 0 alone is already the unsupported pair
+        (services.SERVICE_SEND_DIRECT_MESSAGE_SCHEMA, {"to": "device", "message": "hi"}),
+        (services.SERVICE_BROADCAST_CHANNEL_MESSAGE_SCHEMA, {"channel": "entity", "message": "hi"}),
+    ],
+)
+def test_the_send_actions_refuse_zero_hops_with_an_acknowledgement(schema: vol.Schema, data: dict[str, Any]) -> None:
+    """Firmware fills in the radio's limit for acknowledged packets, so zero hops cannot be honoured with ack."""
+    with pytest.raises(vol.Invalid, match="hop_limit 0 cannot be combined"):
+        schema({**data, "hop_limit": 0})
 
 
 @pytest.mark.parametrize(

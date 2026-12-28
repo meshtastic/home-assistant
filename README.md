@@ -149,7 +149,7 @@ Polling is only a fallback should the push mechanism stop working.
 Using notification platform and the generated `notify.mesh_*` entities is the recommended way to send messages to the mesh when you don't need control over all the details 
 (which gateway to use, acknowledgements, etc.)
 
-Messages travel as many hops as the gateway radio's own hop limit allows (in its LoRa settings, 3 by default). The `send_text`, `send_direct_message` and `broadcast_channel_message` actions take an optional `hop_limit` from 0 to 7 for that one message, for example one more than the hops a message took to arrive; leaving it out uses the radio's limit, and the radio's settings are not changed.
+Messages travel as many hops as the gateway radio's own hop limit allows (in its LoRa settings, 3 by default). The `send_text`, `send_direct_message` and `broadcast_channel_message` actions take an optional `hop_limit` from 0 to 7 for that one message, for example one more than the hops a message took to arrive; leaving it out uses the radio's limit, and the radio's settings are not changed. A `hop_limit` of 0 reaches direct neighbours only and cannot be combined with requesting an acknowledgement, because the radio fills in its own limit for acknowledged messages.
 
 Depending on your needs, all nodes from the gateway's node database as well as the channels can be made available as notification targets.
 
