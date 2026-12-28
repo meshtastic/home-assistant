@@ -121,6 +121,7 @@ _DEVICE_ID = re.compile(r"[0-9a-f]{32}")
 _ServiceHandler = Callable[[ServiceCall], Awaitable[ServiceResponse | object]]
 _ServiceImplementation = Callable[[ServiceCall, int, int | None], Awaitable[Mapping[str, Any] | None]]
 _service_handlers: dict[str, dict[str, _ServiceHandler]] = defaultdict(dict)
+_gateway_nums: dict[str, int] = {}
 
 SUPPORTED_SERVICES = {
     SERVICE_SEND_TEXT: SupportsResponse.OPTIONAL,
@@ -177,6 +178,7 @@ async def async_register_gateway(hass: HomeAssistant, entry: MeshtasticConfigEnt
 async def async_unregister_gateway(entry: MeshtasticConfigEntry) -> None:
     # the actions stay registered with no gateway loaded and answer with a validation error
     _service_handlers.pop(entry.entry_id, None)
+    _gateway_nums.pop(entry.entry_id, None)
 
 
 def _from_id(call: ServiceCall) -> str:
@@ -368,6 +370,16 @@ async def _setup_service_send_direct_message_handler(
             gateway_node_id = next((int(i[1]) for i in gateway_device_entry.identifiers if i[0] == DOMAIN), None)
             if gateway_node_id != gateway_node["num"]:
                 return _SERVICE_CANT_HANDLE_RESPONSE
+        elif _gateway_nums.get(device_entry.config_entry_id) == to_node_id:
+            # the selected device is a gateway itself, so that gateway cannot be the sender; another
+            # gateway sends instead, unless there is none or the user has to choose between several
+            senders = [num for num in _gateway_nums.values() if num != to_node_id]
+            if not senders:
+                raise ServiceValidationError(translation_domain=DOMAIN, translation_key="direct_message_to_self")
+            if len(senders) > 1:
+                raise ServiceValidationError(translation_domain=DOMAIN, translation_key="direct_message_choose_sender")
+            if to_node_id == gateway_node["num"]:
+                return _SERVICE_CANT_HANDLE_RESPONSE
         if to_node_id == gateway_node["num"]:
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="direct_message_to_self")
 
@@ -381,6 +393,7 @@ async def _setup_service_send_direct_message_handler(
         )
         return None
 
+    _gateway_nums[entry.entry_id] = gateway_node["num"]
     _service_handlers[entry.entry_id][SERVICE_SEND_DIRECT_MESSAGE] = handle_service_call
 
 
