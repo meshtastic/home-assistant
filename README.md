@@ -84,6 +84,8 @@ On Home Assistant OS, an app running `meshtasticd` can announce its TCP gateway 
 
 App authors can list `meshtastic` under `discovery` in the app's `config.yaml` and [send a discovery message](https://contributors.home-assistant.io/apps/guides/services-discovery/#send-a-discovery-message) when the gateway is ready. Send `{"service":"meshtastic","config":{"port":4403}}` to `POST /discovery`. The port defaults to 4403. The integration uses the app's internal hostname from Supervisor, so no host port mapping is needed.
 
+Bluetooth reads, writes and notification changes run one at a time per connection, avoiding GATT Busy errors caused by overlapping operations during setup and packet reception.
+
 A Bluetooth connection never starts by pairing. When the radio rejects the first read, write or notification subscription with a GATT authentication or encryption error, the integration asks the Bluetooth backend to pair once and retries that operation once. If pairing fails, or the retry still reports an authentication or encryption error, the connection error names pairing as the cause. Radios without a PIN never see a pairing request. Home Assistant has no screen to enter a PIN, so pairing completes only where the backend already holds the key or the proxy supplies it:
 
 - **No PIN:** works on a local adapter and through a Bluetooth Proxy.
@@ -723,7 +725,8 @@ channel list gets a **+** to create a channel in a free slot.
 
 - Create: pick the slot, a name of up to 11 characters, the key (a new random AES-256 key by default, AES-128, the
   public default key, none, or a key you paste in base64), MQTT uplink and downlink, and the position precision
-  shared on the channel.
+  shared on the channel. If the reply to a new channel is lost, the form keeps its slot and what you entered. Once the
+  gateway lists a channel in that slot, the form names it and offers to show it instead of creating a second one.
 - Edit: rename, change the key, the MQTT flags or the position precision; disable a secondary channel (the stored
   history stays). Every change is summarised in a confirmation dialog before it is sent, and the gateway applies it
   immediately without a reboot. If the slot holds a different channel by then, nothing is changed and you are asked

@@ -31,6 +31,7 @@ _T = TypeVar("_T")
 # GATT status codes a bond can cure: insufficient authentication and insufficient encryption
 _AUTH_ATT_CODES = frozenset({0x05, 0x0F})
 _PAIR_TIMEOUT = 30
+_NOTIFY_TIMEOUT = 30
 
 
 class BluetoothConnectionError(ClientApiConnectionError):
@@ -100,7 +101,7 @@ class BluetoothConnection(ClientApiConnection):
         self._ble_to_radio: BleakGATTCharacteristic
         self._ble_from_num: BleakGATTCharacteristic
         self._ble_log: BleakGATTCharacteristic
-        self._write_lock = asyncio.Lock()
+        self._gatt_lock = asyncio.Lock()
         self._last_packet_number = None
         self._force_read_event = asyncio.Event()
         self._pair_lock = asyncio.Lock()
@@ -114,22 +115,24 @@ class BluetoothConnection(ClientApiConnection):
 
     async def _gatt(self, operation: Callable[[], Awaitable[_T]]) -> _T:
         """
-        Run a GATT operation, pairing once and retrying once if the radio demands authentication.
+        Serialize GATT operations, pairing and retrying once if the radio demands authentication.
 
         A radio without a PIN never fails with an authentication error, so it is never asked to pair.
         """
-        try:
-            return await operation()
-        except bleak.BleakError as err:
-            if not _is_auth_error(err):
+        # Some backends and proxies accept only one pending GATT operation per connection.
+        async with self._gatt_lock:
+            try:
+                return await operation()
+            except bleak.BleakError as err:
+                if not _is_auth_error(err):
+                    raise
+                await self._pair_once(err)
+            try:
+                return await operation()
+            except bleak.BleakError as err:
+                if _is_auth_error(err):
+                    raise BluetoothPairingRequiredError from err
                 raise
-            await self._pair_once(err)
-        try:
-            return await operation()
-        except bleak.BleakError as err:
-            if _is_auth_error(err):
-                raise BluetoothPairingRequiredError from err
-            raise
 
     async def _pair_once(self, cause: BaseException) -> None:
         async with self._pair_lock:  # concurrent operations fail together; only the first pairs
@@ -258,11 +261,18 @@ class BluetoothConnection(ClientApiConnection):
 
         return continue_active_read, notify_timeout_count
 
-    async def _packet_stream(self) -> AsyncGenerator[mesh_pb2.FromRadio, Any]:
+    async def _stop_notify(self) -> None:
+        # Teardown must also wait for other GATT operations, but must not initiate pairing.
+        # Bound the lock wait too, so a stalled operation cannot block cleanup indefinitely.
+        async with asyncio.timeout(_NOTIFY_TIMEOUT), self._gatt_lock:
+            await self._bleak_client.stop_notify(self._ble_from_num)
+
+    async def _packet_stream(self) -> AsyncGenerator[mesh_pb2.FromRadio, Any]:  # noqa: PLR0915
         if not self.is_connected:
             return
         packet_num_queue: asyncio.Queue[int] = asyncio.Queue()
         force_read_event = self._force_read_event
+        notification_start_attempted = False
 
         def notification_handler(_: BleakGATTCharacteristic, data: bytearray) -> None:
             nums = struct.unpack("<I", data)
@@ -278,24 +288,24 @@ class BluetoothConnection(ClientApiConnection):
         try:
 
             async def start_notify() -> None:
-                await self._gatt(
-                    lambda: asyncio.wait_for(
-                        self._bleak_client.start_notify(self._ble_from_num, notification_handler), timeout=30
-                    )
+                nonlocal notification_start_attempted
+                # Backends can register callbacks before awaiting the native subscription.
+                notification_start_attempted = True
+                await asyncio.wait_for(
+                    self._bleak_client.start_notify(self._ble_from_num, notification_handler), timeout=_NOTIFY_TIMEOUT
                 )
 
-            async def stop_notify() -> None:
-                await asyncio.wait_for(self._bleak_client.stop_notify(self._ble_from_num), timeout=30)
-
             async def restart_notify() -> None:
+                nonlocal notification_start_attempted
                 try:
                     with suppress(Exception):
-                        await stop_notify()
-                    await start_notify()
+                        await self._stop_notify()
+                        notification_start_attempted = False
+                    await self._gatt(start_notify)
                 except Exception:
                     self._logger.debug("Restart notify failed", exc_info=True)
 
-            await start_notify()
+            await self._gatt(start_notify)
 
             notify_timeout_count = 0
             notify_timeout_duration = 300
@@ -335,8 +345,9 @@ class BluetoothConnection(ClientApiConnection):
         except bleak.BleakError as e:
             raise BluetoothConnectionError from e
         finally:
-            with suppress(bleak.BleakError):
-                await self._bleak_client.stop_notify(self._ble_from_num)
+            if notification_start_attempted:
+                with suppress(bleak.BleakError, TimeoutError):
+                    await self._stop_notify()
 
     async def _send_packet(self, data: bytes) -> bool:
         if not self._bleak_client.is_connected:
@@ -362,11 +373,10 @@ class BluetoothConnection(ClientApiConnection):
                 self._interrupted_writes.append(to_radio.packet.id)
                 raise
 
-        async with self._write_lock:
-            try:
-                await self._gatt(write)
-            except bleak.BleakError:
-                self._logger.debug("Failed to send data", exc_info=True)
-                return False
-            else:
-                return True
+        try:
+            await self._gatt(write)
+        except bleak.BleakError:
+            self._logger.debug("Failed to send data", exc_info=True)
+            return False
+        else:
+            return True
