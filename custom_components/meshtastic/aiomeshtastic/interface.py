@@ -178,6 +178,8 @@ _REBOOT_CONFIG_TIMEOUT_S = 60.0
 _CONFIG_EXCHANGE_TIMEOUT_S = 60.0
 _CHANNEL_READ_TIMEOUT_S = 15.0
 _CHANNEL_READ_RETRY_S = 5.0
+_MAX_PUBLIC_POSITION_PRECISION = 15
+_DEFAULT_PSK = bytes.fromhex("d4f1bb3a20290759f0bcffabcf4e6901")
 # a processing loop that died restarts after this long
 _PROCESS_RESTART_DELAY_S = 5.0
 # a startup exchange that failed (the packet loop died under it, the stream
@@ -214,6 +216,30 @@ def _read_tzif(zone: str) -> bytes:
 
 
 _RESTART_TIMERS = {"reboot_seconds": "reboot", "reboot_ota_seconds": "reboot", "shutdown_seconds": "shutdown"}
+
+
+def _is_public_key(key: bytes) -> bool:
+    """Say whether anyone can read a channel with this key (``Channels::usesPublicKey``)."""
+    return len(key) <= 1 or (len(key) == len(_DEFAULT_PSK) and key[:-1] == _DEFAULT_PSK[:-1])
+
+
+def _as_stored(channel: channel_pb2.Channel, *, limits_precision: bool, keeps_aead: bool) -> channel_pb2.Channel:
+    """
+    Return a channel with the changes the firmware makes when it stores one.
+
+    ``Channels::fixupChannel`` empties the name "Default" and, since 2.8, clears ``use_aead`` without a key. Firmware
+    2.8 also limits the position precision of a public channel to ``MAX_POSITION_PRECISION_PUBLIC_KEY``.
+    """
+    stored = channel_pb2.Channel()
+    stored.CopyFrom(channel)
+    if stored.settings.name == "Default":
+        stored.settings.name = ""
+    if not keeps_aead:
+        stored.settings.use_aead = False
+    module_settings = stored.settings.module_settings
+    if limits_precision and module_settings.position_precision > _MAX_PUBLIC_POSITION_PRECISION:
+        module_settings.position_precision = _MAX_PUBLIC_POSITION_PRECISION
+    return stored
 
 
 @dataclass
@@ -2434,6 +2460,7 @@ class MeshInterface:
         if node is not None:
             await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
             return
+        before = next((c for c in self._connected_node_channels or [] if c.index == channel.index), None)
         self._start_channel_write(channel)
         try:
             await self._send_channel_write(admin_message)
@@ -2446,11 +2473,31 @@ class MeshInterface:
         except Exception:
             read_back = self._start_channel_read_back(channel.index)
             done, _ = await asyncio.wait([read_back], timeout=_CHANNEL_READ_TIMEOUT_S)
-            if not done or read_back.cancelled() or read_back.result() != channel:
+            stored = read_back.result() if done and not read_back.cancelled() else None
+            if stored is None or not self._has_stored(channel, stored, before):
                 raise
             self._logger.debug("Channel %s was changed, but its confirmation got lost", channel.index)
         else:
             self._store_connected_node_channel(channel)
+
+    def _has_stored(
+        self, channel: channel_pb2.Channel, stored: channel_pb2.Channel, before: channel_pb2.Channel | None
+    ) -> bool:
+        """
+        Say whether ``stored`` is what the own node made of ``channel``.
+
+        A limited position precision only counts when the slot is not as it was ``before``: older firmware keeps the
+        requested one, so an unchanged slot means that the change got lost.
+        """
+        _, key = self._channel_identity(channel.index) or ("", b"")
+        expected = _as_stored(
+            channel,
+            limits_precision=stored != before
+            and _is_public_key(key)
+            and stored.settings.module_settings.position_precision == _MAX_PUBLIC_POSITION_PRECISION,
+            keeps_aead=key not in (b"", b"\x00") or stored.settings.use_aead,
+        )
+        return stored == expected
 
     async def _send_channel_write(self, message: admin_pb2.AdminMessage) -> None:
         """Send a change to the own node; a connection that ended without an answer has not confirmed it."""

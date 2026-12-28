@@ -34,11 +34,12 @@ Role = channel_pb2.Channel.Role
 ACK_TIMEOUT = 0.2
 
 
-def _channel(index: int, name: str, psk: bytes, **settings: bool) -> channel_pb2.Channel:
+def _channel(index: int, name: str, psk: bytes, *, precision: int = 0, **settings: bool) -> channel_pb2.Channel:
+    module_settings = channel_pb2.ModuleSettings(position_precision=precision)
     return channel_pb2.Channel(
         index=index,
         role=Role.SECONDARY if index else Role.PRIMARY,
-        settings=channel_pb2.ChannelSettings(name=name, psk=psk, **settings),
+        settings=channel_pb2.ChannelSettings(name=name, psk=psk, module_settings=module_settings, **settings),
     )
 
 
@@ -47,6 +48,7 @@ FAMILY = _channel(1, "family", b"f" * 32)
 OPEN = _channel(1, "open", b"\x01")
 FAMILY_WITH_UPLINK = _channel(1, "family", b"f" * 32, uplink_enabled=True)
 HIKERS = _channel(2, "hikers", b"h" * 32)
+DEFAULT_PSK = bytes.fromhex("d4f1bb3a20290759f0bcffabcf4e6901")
 KEYLESS = _channel(2, "hikers", b"")
 
 
@@ -62,6 +64,7 @@ class SlotRadio(FakeRadio):
         self.answers_reads = True
         self.breaks_on_write = False
         self.streams_old_channels = False
+        self.stores_as: channel_pb2.Channel | None = None
         self.wrote = asyncio.Event()
         self.asked = asyncio.Event()
         self.unanswered: asyncio.Queue[mesh_pb2.MeshPacket] = asyncio.Queue()
@@ -93,7 +96,7 @@ class SlotRadio(FakeRadio):
                 self.confirm(request, mesh_pb2.Routing.Error.NOT_AUTHORIZED)
                 return
             if not self.loses_writes:
-                self.slots[admin.set_channel.index] = admin.set_channel
+                self.slots[admin.set_channel.index] = self.stores_as or admin.set_channel
             if self.breaks_on_write:
                 self._connected = False
                 raise ClientApiConnectionInterruptedError
@@ -180,6 +183,80 @@ async def test_a_change_that_got_lost_fails_and_the_channel_stays(radio: SlotRad
     assert _known(interface) == FAMILY
     await asyncio.wait_for(interface.send_text_message("hello", channel_index=1), timeout=5)
     assert radio.texts == [b"hello"]
+
+
+@pytest.mark.parametrize(
+    ("requested", "stored"),
+    [
+        pytest.param(_channel(1, "Default", b"n" * 32), _channel(1, "", b"n" * 32), id="name"),
+        pytest.param(
+            _channel(1, "open", b"\x01", precision=32), _channel(1, "open", b"\x01", precision=15), id="precision"
+        ),
+        pytest.param(
+            _channel(1, "open", DEFAULT_PSK, precision=32),
+            _channel(1, "open", DEFAULT_PSK, precision=15),
+            id="precision-full-default-key",
+        ),
+        pytest.param(
+            _channel(1, "open", b"", precision=32), _channel(1, "open", b"", precision=15), id="precision-inherited-key"
+        ),
+        pytest.param(_channel(1, "open", b"\x00", use_aead=True), _channel(1, "open", b"\x00"), id="aead-without-key"),
+    ],
+)
+async def test_a_change_that_the_firmware_stores_differently_succeeds(
+    radio: SlotRadio, interface: MeshInterface, requested: channel_pb2.Channel, stored: channel_pb2.Channel
+) -> None:
+    radio.confirms_writes = False
+    radio.stores_as = stored
+
+    await interface.write_channel(requested)
+
+    assert _known(interface) == stored
+
+
+@pytest.mark.parametrize(
+    ("requested", "stored"),
+    [
+        pytest.param(_channel(1, "Default", b"n" * 32), _channel(1, "", b"o" * 32), id="other-key"),
+        pytest.param(_channel(1, "Default", b"n" * 32), _channel(1, "other", b"n" * 32), id="other-name"),
+        pytest.param(_channel(1, "open", b"n" * 32), _channel(1, "", b"n" * 32), id="name-missing"),
+        pytest.param(_channel(1, "open", b"n" * 32), _channel(1, "open", b""), id="key-missing"),
+        pytest.param(
+            _channel(1, "open", b"\x01", precision=32), _channel(1, "open", b"\x01", precision=10), id="other-precision"
+        ),
+        pytest.param(
+            _channel(1, "open", b"n" * 32, precision=32),
+            _channel(1, "open", b"n" * 32, precision=15),
+            id="precision-private-key",
+        ),
+        pytest.param(_channel(1, "open", b"n" * 32, use_aead=True), _channel(1, "open", b"n" * 32), id="aead-missing"),
+        pytest.param(
+            _channel(1, "open", b"", use_aead=True), _channel(1, "open", b""), id="aead-missing-inherited-key"
+        ),
+    ],
+)
+async def test_an_unconfirmed_change_fails_when_the_slot_holds_another_channel(
+    radio: SlotRadio, interface: MeshInterface, requested: channel_pb2.Channel, stored: channel_pb2.Channel
+) -> None:
+    radio.confirms_writes = False
+    radio.stores_as = stored
+
+    with pytest.raises(MeshInterfaceRequestError, match="No acknowledgement"):
+        await interface.write_channel(requested)
+
+    assert _known(interface) == stored
+
+
+async def test_a_lost_change_of_the_precision_fails(radio: SlotRadio, interface: MeshInterface) -> None:
+    before = _channel(1, "open", b"\x01", precision=15)
+    await interface.write_channel(before)
+    radio.confirms_writes = False
+    radio.loses_writes = True
+
+    with pytest.raises(MeshInterfaceRequestError, match="No acknowledgement"):
+        await interface.write_channel(_channel(1, "open", b"\x01", precision=32))
+
+    assert _known(interface) == before
 
 
 async def test_a_refused_change_is_not_read_back(radio: SlotRadio, interface: MeshInterface) -> None:
