@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from pytest_homeassistant.common import MockConfigEntry
 
 ALPHA = {"index": 0, "role": "PRIMARY", "settings": {"name": "Alpha", "psk": "AQ=="}}
+SENT = SimpleNamespace(mesh_packet=SimpleNamespace(id=1, to=PEER_NUM, channel=0))
 
 
 def routing_reply(error: mesh_pb2.Routing.Error.ValueType) -> Packet:
@@ -85,27 +86,47 @@ async def test_a_missing_acknowledgement_is_an_error(send: dict[str, Any], reaso
 
 async def test_an_acknowledgement_that_never_comes_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
     async def hand_over_and_wait(*_args: Any, on_message_sent: Any, **_kwargs: Any) -> None:
-        await on_message_sent(SimpleNamespace(mesh_packet=SimpleNamespace(id=1)))
+        await on_message_sent(SENT)
         await asyncio.Event().wait()
 
     monkeypatch.setattr(api, "CHAT_ACK_TIMEOUT", 0.05)
     client = api_client(side_effect=hand_over_and_wait)
     client._publish_event_text_message_out = AsyncMock()
 
-    with pytest.raises(MeshtasticApiNoAckError):
+    with pytest.raises(MeshtasticApiNoAckError) as error:
         await client.send_text("hi", want_ack=True)
+
+    assert error.value.translation_placeholders["error"] == "nothing arrived within 0.05 seconds"
+
+
+async def test_the_time_for_the_acknowledgement_starts_when_the_radio_has_the_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def wait_hand_over_and_wait(*_args: Any, on_message_sent: Any, **_kwargs: Any) -> Any:
+        await asyncio.sleep(0.2)
+        await on_message_sent(SENT)
+        await asyncio.sleep(0.2)
+        return routing_reply(mesh_pb2.Routing.Error.NONE)
+
+    monkeypatch.setattr(api, "CHAT_ACK_TIMEOUT", 0.3)
+    client = api_client(side_effect=wait_hand_over_and_wait)
+    client._publish_event_text_message_out = AsyncMock()
+
+    assert await client.send_text("hi", want_ack=True) is True
 
 
 async def test_a_connection_lost_after_the_message_was_sent_is_a_missing_acknowledgement() -> None:
     async def hand_over_and_fail(*_args: Any, on_message_sent: Any, **_kwargs: Any) -> None:
-        await on_message_sent(SimpleNamespace(mesh_packet=SimpleNamespace(id=1)))
+        await on_message_sent(SENT)
         raise MeshtasticError
 
     client = api_client(side_effect=hand_over_and_fail)
     client._publish_event_text_message_out = AsyncMock()
 
-    with pytest.raises(MeshtasticApiNoAckError):
+    with pytest.raises(MeshtasticApiNoAckError) as error:
         await client.send_text("hi", want_ack=True)
+
+    assert isinstance(error.value.__cause__, MeshtasticError)
 
 
 async def test_a_connection_lost_before_the_message_was_sent_says_why() -> None:
