@@ -126,10 +126,12 @@
         "data": {
           "enable": "Enable TCP Proxy",
           "advertise_zeroconf": "Advertise proxy over zeroconf",
-          "port": "TCP Port"
+          "port": "TCP Port",
+          "password": "Password"
         },
         "data_description": {
-          "advertise_zeroconf": "Off by default. When on, the proxy is advertised over zeroconf like a radio for service discovery. The proxy has no authentication and listens on every network interface, and the advertisement goes out on every address Home Assistant announces on, so anyone who can reach Home Assistant on those networks can use the proxy and control the gateway. Older versions of this integration do not check the proxy marker and may offer an advertised proxy as a new gateway."
+          "advertise_zeroconf": "Off by default. When on, the proxy is advertised over zeroconf like a radio for service discovery. The proxy listens on every network interface, and the advertisement goes out on every address Home Assistant announces on, so without a password anyone who can reach Home Assistant on those networks can use the proxy and control the gateway. Older versions of this integration do not check the proxy marker and may offer an advertised proxy as a new gateway.",
+          "password": "Optional, 8 to 32 bytes. Leave empty for no password. When set, clients must send it before they can use the proxy: the Meshtastic Android app asks for it as the passphrase, clients that cannot send one, such as the Python CLI, are refused. The connection is not encrypted, so use the proxy only on networks you trust or over a VPN."
         }
       },
       "chat": {
@@ -157,7 +159,8 @@
       "invalid_node": "Invalid node",
       "invalid_connection_type": "Invalid connection type",
       "reconfigure_not_possible": "Reconfiguration currently not possible",
-      "port_in_use": "Port already in use"
+      "port_in_use": "Port already in use",
+      "password_length": "The password must be 8 to 32 bytes long"
     },
     "abort": {
       "already_configured": "Meshtastic device is already configured",
@@ -198,14 +201,16 @@
           },
           "tcp_proxy": {
             "name": "Meshtastic TCP Proxy",
-            "description": "Experimental: You can enable meshtastic tcp proxy if you like to interact with your gateway manually as well.  IMPORTANT SECURITY CONSIDERATION: Meshtastic protocol is unauthenticated, enabling this option gives everybody control over your gateway that can reach your Home Assistant installation. Note that meshtastic devices only allow one single connection, so this integration will pose as a meshtastic device and the tcp client will connect to home assistant rather directly to the device. Connecting directly to the meshtastic device will interrupt the home assistant connection. Using python cli, use 'meshtastic --host homeassistant:port'",
+            "description": "Experimental: You can enable meshtastic tcp proxy if you like to interact with your gateway manually as well.  IMPORTANT SECURITY CONSIDERATION: Meshtastic protocol is unauthenticated, enabling this option without a password gives everybody control over your gateway that can reach your Home Assistant installation. Note that meshtastic devices only allow one single connection, so this integration will pose as a meshtastic device and the tcp client will connect to home assistant rather directly to the device. Connecting directly to the meshtastic device will interrupt the home assistant connection. Using python cli, use 'meshtastic --host homeassistant:port'",
             "data": {
               "enable": "Enable TCP Proxy",
               "advertise_zeroconf": "Advertise proxy over zeroconf",
-              "port": "TCP Port"
+              "port": "TCP Port",
+              "password": "Password"
             },
             "data_description": {
-              "advertise_zeroconf": "Off by default. When on, the proxy is advertised over zeroconf like a radio for service discovery. The proxy has no authentication and listens on every network interface, and the advertisement goes out on every address Home Assistant announces on, so anyone who can reach Home Assistant on those networks can use the proxy and control the gateway. Older versions of this integration do not check the proxy marker and may offer an advertised proxy as a new gateway."
+              "advertise_zeroconf": "Off by default. When on, the proxy is advertised over zeroconf like a radio for service discovery. The proxy listens on every network interface, and the advertisement goes out on every address Home Assistant announces on, so without a password anyone who can reach Home Assistant on those networks can use the proxy and control the gateway. Older versions of this integration do not check the proxy marker and may offer an advertised proxy as a new gateway.",
+              "password": "Optional, 8 to 32 bytes. Leave empty for no password. When set, clients must send it before they can use the proxy: the Meshtastic Android app asks for it as the passphrase, clients that cannot send one, such as the Python CLI, are refused. The connection is not encrypted, so use the proxy only on networks you trust or over a VPN."
             }
           },
           "chat": {
@@ -235,7 +240,8 @@
       "invalid_node": "The node to add is no longer in the radio's node list.",
       "nodes_changed": "The selected nodes changed while this form was open. Check them and submit again.",
       "option_invalid": "Option configuration invalid",
-      "port_in_use": "Port already in use"
+      "port_in_use": "Port already in use",
+      "password_length": "The password must be 8 to 32 bytes long"
     }
   },
   "services": {

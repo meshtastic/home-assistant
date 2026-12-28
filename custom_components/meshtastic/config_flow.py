@@ -20,6 +20,9 @@ from homeassistant.helpers.selector import (
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
 )
 
 from . import CONF_OPTION_WEB_CLIENT, CURRENT_CONFIG_VERSION_MINOR
@@ -64,6 +67,7 @@ from .const import (
     CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT,
     CONF_OPTION_TCP_PROXY_ENABLE,
     CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT,
+    CONF_OPTION_TCP_PROXY_PASSWORD,
     CONF_OPTION_TCP_PROXY_PORT,
     CONF_OPTION_TCP_PROXY_PORT_DEFAULT,
     CONF_OPTION_WEB_CLIENT_ENABLE,
@@ -75,6 +79,7 @@ from .const import (
     ConfigOptionNotifyPlatformNodes,
     ConnectionType,
 )
+from .meshtastic_tcp.auth import PASSWORD_MAX_BYTES, PASSWORD_MIN_BYTES
 from .renumber import (
     gateway_entity_nums,
     gateway_evidence_conflicted,
@@ -98,6 +103,8 @@ if TYPE_CHECKING:
 _LOGGER = LOGGER.getChild(__name__)
 
 _PORT_PROBE_TIMEOUT_SECONDS = 2
+# stands for the stored proxy password in forms
+_PASSWORD_UNCHANGED = "__**password_not_changed**__"  # noqa: S105
 
 CONNECTION_DATA_KEYS = (
     CONF_CONNECTION_TCP_HOST,
@@ -215,6 +222,20 @@ def _build_meshtastic_web_schema(
     )
 
 
+def _take_proxy_password(proxy: dict[str, Any], stored: str | None) -> dict[str, Any]:
+    """Return the proxy options with the stored password for an unchanged field, and none for an empty one."""
+    password = proxy.get(CONF_OPTION_TCP_PROXY_PASSWORD)
+    if password == _PASSWORD_UNCHANGED:
+        password = stored
+    proxy = {key: value for key, value in proxy.items() if key != CONF_OPTION_TCP_PROXY_PASSWORD}
+    return {**proxy, CONF_OPTION_TCP_PROXY_PASSWORD: password} if password else proxy
+
+
+def _is_proxy_password_valid(proxy: dict[str, Any]) -> bool:
+    password = proxy.get(CONF_OPTION_TCP_PROXY_PASSWORD)
+    return not password or PASSWORD_MIN_BYTES <= len(password.encode()) <= PASSWORD_MAX_BYTES
+
+
 def _build_meshtastic_tcp_schema(
     options: dict[str, Any],
 ) -> vol.Schema:
@@ -237,6 +258,13 @@ def _build_meshtastic_tcp_schema(
                 # port to the server; show that effective port, not 0
                 default=options.get(CONF_OPTION_TCP_PROXY_PORT) or CONF_OPTION_TCP_PROXY_PORT_DEFAULT,
             ): cv.port,
+            vol.Optional(
+                CONF_OPTION_TCP_PROXY_PASSWORD,
+                # a placeholder, so the stored password is not sent to the browser
+                description={
+                    "suggested_value": _PASSWORD_UNCHANGED if options.get(CONF_OPTION_TCP_PROXY_PASSWORD) else ""
+                },
+            ): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD, autocomplete="new-password")),
         }
     )
 
@@ -783,11 +811,16 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_tcp_proxy(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
+            stored = self.options.get(CONF_OPTION_TCP_PROXY, {}).get(CONF_OPTION_TCP_PROXY_PASSWORD)
+            user_input = _take_proxy_password(user_input, stored)
+            # kept for a form shown again, which only carries the placeholder
+            self.options[CONF_OPTION_TCP_PROXY] = user_input
+            if not _is_proxy_password_valid(user_input):
+                errors[CONF_OPTION_TCP_PROXY_PASSWORD] = "password_length"
             if not await validate_tcp_proxy_port(self.hass, None, {CONF_OPTION_TCP_PROXY: user_input}):
                 errors[CONF_OPTION_TCP_PROXY_PORT] = "port_in_use"
 
             if not errors:
-                self.options[CONF_OPTION_TCP_PROXY] = user_input
                 return await self.async_step_chat()
 
         schema = _build_meshtastic_tcp_schema(user_input or {})
@@ -1041,6 +1074,18 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             if node_id not in self.picked_nodes and (node_id in kept or node_id in added_elsewhere)
         ] + list(self.picked_nodes.values())
 
+    def _with_proxy_password(
+        self, user_input: dict[str, Any], previous_options: dict[str, Any], errors: dict[str, str]
+    ) -> dict[str, Any]:
+        if CONF_OPTION_TCP_PROXY not in user_input:
+            return user_input
+        previous = previous_options.get(CONF_OPTION_TCP_PROXY, self.config_entry.options.get(CONF_OPTION_TCP_PROXY, {}))
+        proxy = _take_proxy_password(user_input[CONF_OPTION_TCP_PROXY], previous.get(CONF_OPTION_TCP_PROXY_PASSWORD))
+        if not _is_proxy_password_valid(proxy):
+            errors["base"] = "option_invalid"
+            errors["tcp_proxy"] = "password_length"
+        return {**user_input, CONF_OPTION_TCP_PROXY: proxy}
+
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Edit selected nodes and gateway options using available node metadata."""
         errors: dict[str, str] = {}
@@ -1081,6 +1126,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                 *(el for k, el in previous_nodes.items() if k not in kept and el.get("public_key") not in picked_keys),
                 *(el for node_id, el in previous_picks.items() if node_id not in picks),
             ]
+
+            user_input = self._with_proxy_password(user_input, previous_options, errors)
 
             add_another_node = user_input.get(CONF_OPTION_ADD_ANOTHER_NODE, False)
             if not add_another_node and not await validate_tcp_proxy_port(self.hass, self.config_entry, user_input):
