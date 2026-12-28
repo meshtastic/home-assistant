@@ -111,9 +111,18 @@ class FakeClient:
         ack_timeout: float = 60,
         packet_id: int | None = None,
         reply_id: int | None = None,
+        hop_limit: int | None = None,
         on_sent: Callable[[], None] | None = None,
     ) -> tuple[int | None, str | None]:
-        self.sent.append({"text": text, "to": destination_id, "channel": channel_index, "timeout": ack_timeout})
+        self.sent.append(
+            {
+                "text": text,
+                "to": destination_id,
+                "channel": channel_index,
+                "timeout": ack_timeout,
+                "hop_limit": hop_limit,
+            }
+        )
         self.sent_ids.append((packet_id, reply_id))
         if isinstance(self.ack, Exception):
             raise self.ack
@@ -132,8 +141,11 @@ class FakeClient:
         reply_id: int | None = None,
         is_reaction: bool = False,  # noqa: ARG002
         accept_repeat: bool = False,  # noqa: ARG002
+        hop_limit: int | None = None,
     ) -> bool:
-        self.sent.append({"text": text, "to": destination_id, "channel": channel_index, "ack": want_ack})
+        self.sent.append(
+            {"text": text, "to": destination_id, "channel": channel_index, "ack": want_ack, "hop_limit": hop_limit}
+        )
         self.sent_ids.append((packet_id, reply_id))
         if self.send_error is not None:
             raise self.send_error
@@ -1514,6 +1526,28 @@ async def test_message_without_acknowledgement_uses_the_hop_limit_of_the_radio(c
 
     await interface.send_text_message("hi")
     assert (sent[-1].want_ack, sent[-1].hop_limit) == (False, sent_with)
+
+
+@pytest.mark.parametrize(("requested", "sent_with"), [(0, 0), (5, 5), (7, 7), (9, 7)])
+async def test_a_requested_hop_limit_is_used_for_that_message_only(requested: int, sent_with: int) -> None:
+    """A reply can ask for more hops than the radio is set to, without changing the radio's setting."""
+    sent: list[mesh_pb2.MeshPacket] = []
+
+    class Connection(ClientApiConnection):
+        async def send_packet(self, to_radio: mesh_pb2.ToRadio) -> bool:
+            sent.append(to_radio.packet)
+            return True
+
+    interface = MeshInterface(connection=Connection())
+    interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY)
+    interface._connected_node_local_config.lora.hop_limit = 3
+
+    await interface.send_text_message("hi", hop_limit=requested)
+    assert sent[-1].hop_limit == sent_with
+    assert interface._connected_node_local_config.lora.hop_limit == 3
+
+    await interface.send_text_message("hi again")
+    assert sent[-1].hop_limit == 3
 
 
 async def test_reply_is_sent_with_the_packet_id_and_kept_with_the_quote(

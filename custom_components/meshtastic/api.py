@@ -495,6 +495,7 @@ class MeshtasticApiClient:
         reply_id: int | None = None,
         is_reaction: bool = False,
         accept_repeat: bool = False,
+        hop_limit: int | None = None,
     ) -> bool:
         """
         Send a text message, and with ``want_ack`` wait for its acknowledgement.
@@ -543,6 +544,7 @@ class MeshtasticApiClient:
                 packet_id=packet_id,
                 reply_id=reply_id,
                 is_reaction=is_reaction,
+                hop_limit=hop_limit,
                 on_message_sent=_on_message_sent,
                 on_ack=_on_ack,
                 ack_from_recipient=not accept_repeat,
@@ -591,6 +593,7 @@ class MeshtasticApiClient:
         ack_timeout: float = 60,
         packet_id: int | None = None,
         reply_id: int | None = None,
+        hop_limit: int | None = None,
         on_sent: Callable[[], None] | None = None,
     ) -> tuple[int | None, str | None]:
         """
@@ -617,6 +620,7 @@ class MeshtasticApiClient:
                 channel_index=channel_index,
                 packet_id=packet_id,
                 reply_id=reply_id,
+                hop_limit=hop_limit,
                 on_message_sent=_on_message_sent,
             )
         except TimeoutError:

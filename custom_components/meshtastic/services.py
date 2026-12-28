@@ -42,6 +42,7 @@ from .const import (
     ATTR_SERVICE_DATA_ACK,
     ATTR_SERVICE_DATA_CHANNEL,
     ATTR_SERVICE_DATA_FROM,
+    ATTR_SERVICE_DATA_HOP_LIMIT,
     ATTR_SERVICE_DATA_IS_REACTION,
     ATTR_SERVICE_DATA_REPLY_ID,
     ATTR_SERVICE_DATA_TO,
@@ -65,40 +66,69 @@ from .data import DATA_COMPONENT, MeshtasticConfigEntry
 # a mesh packet id is never 0; 0 in the protobuf means "not a reply", so it would send a plain message or a reaction to
 # no message
 _REPLY_ID_SCHEMA = vol.All(vol.Coerce(int), vol.Range(min=1))
+# the firmware hop limit is three bits, so 7 is the most a message can ask for
+_HOP_LIMIT_SCHEMA = vol.All(vol.Coerce(int), vol.Range(min=0, max=7))
 
-SERVICE_SEND_TEXT_SCHEMA = vol.Schema(
-    {
-        vol.Required(ATTR_SERVICE_SEND_TEXT_DATA_TEXT): cv.string,
-        vol.Optional(ATTR_SERVICE_DATA_TO): cv.string,
-        vol.Optional(ATTR_SERVICE_DATA_FROM): cv.string,
-        vol.Optional(ATTR_SERVICE_DATA_CHANNEL): cv.string,
-        vol.Required(ATTR_SERVICE_DATA_ACK, default=False): cv.boolean,
-        vol.Optional(ATTR_SERVICE_DATA_ACCEPT_REPEAT, default=False): cv.boolean,
-        vol.Optional(ATTR_SERVICE_SEND_TEXT_DATA_SENT_BY): vol.All(cv.string, vol.Length(max=CHAT_SENT_BY_MAX_LENGTH)),
-        vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): _REPLY_ID_SCHEMA,
-        vol.Optional(ATTR_SERVICE_DATA_IS_REACTION, default=False): cv.boolean,
-    }
+
+def _validate_hop_limit_ack(data: dict[str, Any]) -> dict[str, Any]:
+    # a hop limit of 0 on the wire is the same as leaving it out: without an acknowledgement only direct
+    # neighbours receive the message, but firmware fills in the radio's configured limit when an
+    # acknowledgement is requested, so zero hops and an acknowledgement cannot both be honoured
+    if data.get(ATTR_SERVICE_DATA_HOP_LIMIT) == 0 and data.get(ATTR_SERVICE_DATA_ACK):
+        msg = (
+            "hop_limit 0 cannot be combined with an acknowledgement; set ack to false or use a hop limit of at least 1"
+        )
+        raise vol.Invalid(msg)
+    return data
+
+
+SERVICE_SEND_TEXT_SCHEMA: vol.All[dict[str, Any]] = vol.All(
+    vol.Schema(
+        {
+            vol.Required(ATTR_SERVICE_SEND_TEXT_DATA_TEXT): cv.string,
+            vol.Optional(ATTR_SERVICE_DATA_TO): cv.string,
+            vol.Optional(ATTR_SERVICE_DATA_FROM): cv.string,
+            vol.Optional(ATTR_SERVICE_DATA_CHANNEL): cv.string,
+            vol.Required(ATTR_SERVICE_DATA_ACK, default=False): cv.boolean,
+            vol.Optional(ATTR_SERVICE_DATA_ACCEPT_REPEAT, default=False): cv.boolean,
+            vol.Optional(ATTR_SERVICE_SEND_TEXT_DATA_SENT_BY): vol.All(
+                cv.string, vol.Length(max=CHAT_SENT_BY_MAX_LENGTH)
+            ),
+            vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): _REPLY_ID_SCHEMA,
+            vol.Optional(ATTR_SERVICE_DATA_IS_REACTION, default=False): cv.boolean,
+            vol.Optional(ATTR_SERVICE_DATA_HOP_LIMIT): _HOP_LIMIT_SCHEMA,
+        }
+    ),
+    _validate_hop_limit_ack,
 )
 
-SERVICE_SEND_DIRECT_MESSAGE_SCHEMA = vol.Schema(
-    {
-        vol.Required(ATTR_SERVICE_DATA_TO): cv.string,
-        vol.Required(ATTR_SERVICE_SEND_DIRECT_MESSAGE_DATA_MESSAGE): cv.string,
-        vol.Required(ATTR_SERVICE_DATA_ACK, default=True): cv.boolean,
-        vol.Optional(ATTR_SERVICE_DATA_ACCEPT_REPEAT, default=False): cv.boolean,
-        vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): _REPLY_ID_SCHEMA,
-        vol.Optional(ATTR_SERVICE_DATA_IS_REACTION, default=False): cv.boolean,
-    }
+SERVICE_SEND_DIRECT_MESSAGE_SCHEMA: vol.All[dict[str, Any]] = vol.All(
+    vol.Schema(
+        {
+            vol.Required(ATTR_SERVICE_DATA_TO): cv.string,
+            vol.Required(ATTR_SERVICE_SEND_DIRECT_MESSAGE_DATA_MESSAGE): cv.string,
+            vol.Required(ATTR_SERVICE_DATA_ACK, default=True): cv.boolean,
+            vol.Optional(ATTR_SERVICE_DATA_ACCEPT_REPEAT, default=False): cv.boolean,
+            vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): _REPLY_ID_SCHEMA,
+            vol.Optional(ATTR_SERVICE_DATA_IS_REACTION, default=False): cv.boolean,
+            vol.Optional(ATTR_SERVICE_DATA_HOP_LIMIT): _HOP_LIMIT_SCHEMA,
+        }
+    ),
+    _validate_hop_limit_ack,
 )
 
-SERVICE_BROADCAST_CHANNEL_MESSAGE_SCHEMA = vol.Schema(
-    {
-        vol.Required(ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_CHANNEL): cv.string,
-        vol.Required(ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_MESSAGE): cv.string,
-        vol.Required(ATTR_SERVICE_DATA_ACK, default=True): cv.boolean,
-        vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): _REPLY_ID_SCHEMA,
-        vol.Optional(ATTR_SERVICE_DATA_IS_REACTION, default=False): cv.boolean,
-    }
+SERVICE_BROADCAST_CHANNEL_MESSAGE_SCHEMA: vol.All[dict[str, Any]] = vol.All(
+    vol.Schema(
+        {
+            vol.Required(ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_CHANNEL): cv.string,
+            vol.Required(ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_MESSAGE): cv.string,
+            vol.Required(ATTR_SERVICE_DATA_ACK, default=True): cv.boolean,
+            vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): _REPLY_ID_SCHEMA,
+            vol.Optional(ATTR_SERVICE_DATA_IS_REACTION, default=False): cv.boolean,
+            vol.Optional(ATTR_SERVICE_DATA_HOP_LIMIT): _HOP_LIMIT_SCHEMA,
+        }
+    ),
+    _validate_hop_limit_ack,
 )
 
 SERVICE_BASE_REQUEST_SCHEMA = vol.Schema(
@@ -135,7 +165,7 @@ SUPPORTED_SERVICES = {
     SERVICE_REQUEST_TRACEROUTE: SupportsResponse.OPTIONAL,
 }
 
-SERVICE_TO_SCHEMA = {
+SERVICE_TO_SCHEMA: dict[str, vol.Schema | vol.All[Any]] = {
     SERVICE_SEND_TEXT: SERVICE_SEND_TEXT_SCHEMA,
     SERVICE_SEND_DIRECT_MESSAGE: SERVICE_SEND_DIRECT_MESSAGE_SCHEMA,
     SERVICE_BROADCAST_CHANNEL_MESSAGE: SERVICE_BROADCAST_CHANNEL_MESSAGE_SCHEMA,
@@ -399,6 +429,7 @@ async def _setup_service_send_direct_message_handler(
             reply_id=call.data.get(ATTR_SERVICE_DATA_REPLY_ID, None),
             is_reaction=call.data.get(ATTR_SERVICE_DATA_IS_REACTION, False),
             accept_repeat=call.data[ATTR_SERVICE_DATA_ACCEPT_REPEAT],
+            hop_limit=call.data.get(ATTR_SERVICE_DATA_HOP_LIMIT),
         )
         _require_sent(sent=sent)
         return None
@@ -444,6 +475,7 @@ async def _setup_service_broadcast_channel_message_handler(
             want_ack=call.data[ATTR_SERVICE_DATA_ACK],
             reply_id=call.data.get(ATTR_SERVICE_DATA_REPLY_ID, None),
             is_reaction=call.data.get(ATTR_SERVICE_DATA_IS_REACTION, False),
+            hop_limit=call.data.get(ATTR_SERVICE_DATA_HOP_LIMIT),
         )
         _require_sent(sent=sent)
         return None
@@ -513,6 +545,7 @@ async def _setup_service_send_text_handler(
                     channel_index=channel_index,
                     want_ack=call.data[ATTR_SERVICE_DATA_ACK],
                     raise_on_error=True,
+                    hop_limit=call.data.get(ATTR_SERVICE_DATA_HOP_LIMIT),
                 )
             except vol.Invalid as e:
                 raise ServiceValidationError(str(e)) from e
@@ -526,6 +559,7 @@ async def _setup_service_send_text_handler(
             reply_id=call.data.get(ATTR_SERVICE_DATA_REPLY_ID, None),
             is_reaction=call.data.get(ATTR_SERVICE_DATA_IS_REACTION, False),
             accept_repeat=call.data[ATTR_SERVICE_DATA_ACCEPT_REPEAT],
+            hop_limit=call.data.get(ATTR_SERVICE_DATA_HOP_LIMIT),
         )
         _require_sent(sent=sent)
 

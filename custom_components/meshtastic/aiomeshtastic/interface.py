@@ -2641,6 +2641,7 @@ class MeshInterface:
         packet_id: int | None = None,
         reply_id: int | None = None,
         is_reaction: bool = False,
+        hop_limit: int | None = None,
         on_message_sent: Callable[[Packet], Awaitable[None]] | None = None,
         on_ack: Callable[[Packet[mesh_pb2.Routing]], Awaitable[None]] | None = None,
         ack_from_recipient: bool = False,
@@ -2651,7 +2652,9 @@ class MeshInterface:
         ``reply_id`` is the id of the packet it answers; ``packet_id`` lets the caller choose the id of the new
         packet (see ``generate_packet_id``) to refer to it before it is acknowledged. ``ack_from_recipient`` waits
         for the recipient of a direct message to acknowledge it; ``on_ack`` is called for every acknowledgement,
-        also for one that only shows that another node repeated the message.
+        also for one that only shows that another node repeated the message. ``hop_limit`` sets how many
+        hops this one message may travel; without it the radio's configured limit is used, and the radio's
+        settings are left unchanged either way.
         """
         if isinstance(destination, MeshNode):
             to_node = destination.id
@@ -2707,7 +2710,10 @@ class MeshInterface:
                 priority=priority or (MeshPacket.Priority.RELIABLE if want_ack else MeshPacket.Priority.DEFAULT),
                 want_response=False,
                 ack=want_ack,
-                hop_limit=min(self._connected_node_local_config.lora.hop_limit, self.MAX_HOP_LIMIT),
+                hop_limit=min(
+                    self._connected_node_local_config.lora.hop_limit if hop_limit is None else hop_limit,
+                    self.MAX_HOP_LIMIT,
+                ),
                 packet_id=packet_id,
                 reply_id=reply_id,
                 emoji=is_reaction,

@@ -948,6 +948,7 @@ class MeshtasticChat:
         fingerprint: str | None = None,
         want_ack: bool = True,
         raise_on_error: bool = False,
+        hop_limit: int | None = None,
     ) -> dict[str, Any]:
         """
         Send a message and keep it in the history.
@@ -963,7 +964,8 @@ class MeshtasticChat:
         only handed to the mesh and shown as sent.
         ``raise_on_error`` makes the call wait until the radio has taken the message and raise the error when it
         could not be sent, like sending without the chat does; the delivery itself still runs in the background.
-        The failed message stays in the history.
+        The failed message stays in the history. ``hop_limit`` sets how many hops this one message may
+        travel; without it the radio's configured limit is used.
         """
         kind, target = parse_conversation(conversation)
         prefix = self.prefix_for(user)
@@ -1017,7 +1019,13 @@ class MeshtasticChat:
         handed_over: asyncio.Future[None] | None = self.hass.loop.create_future() if raise_on_error else None
         task = self.hass.async_create_background_task(
             self._async_deliver(
-                conversation, message, destination, channel_index, want_ack=want_ack, handed_over=handed_over
+                conversation,
+                message,
+                destination,
+                channel_index,
+                want_ack=want_ack,
+                handed_over=handed_over,
+                hop_limit=hop_limit,
             ),
             name=f"{DOMAIN}_chat_send_{message['id']}",
         )
@@ -1038,6 +1046,7 @@ class MeshtasticChat:
         *,
         want_ack: bool = True,
         handed_over: asyncio.Future[None] | None = None,
+        hop_limit: int | None = None,
     ) -> None:
         client = self.entry.runtime_data.client
 
@@ -1058,6 +1067,7 @@ class MeshtasticChat:
                     ack_timeout=CHAT_ACK_TIMEOUT,
                     packet_id=message["packet_id"],
                     reply_id=message["reply_to"],
+                    hop_limit=hop_limit,
                     on_sent=_handed_over,
                 )
             else:
@@ -1068,6 +1078,7 @@ class MeshtasticChat:
                     channel_index=channel_index,
                     packet_id=message["packet_id"],
                     reply_id=message["reply_to"],
+                    hop_limit=hop_limit,
                 )
         except asyncio.CancelledError:
             if client.is_write_interrupted(message["packet_id"]):
