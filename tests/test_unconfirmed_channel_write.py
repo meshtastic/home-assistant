@@ -1,0 +1,433 @@
+# SPDX-FileCopyrightText: 2026 Meshtastic Home Assistant contributors
+#
+# SPDX-License-Identifier: MIT
+
+"""A channel change without a confirmation is read back, and no text goes out on the channel until it is known."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+from typing import TYPE_CHECKING
+
+import pytest
+
+from custom_components.meshtastic.aiomeshtastic import MeshInterface
+from custom_components.meshtastic.aiomeshtastic import interface as interface_module
+from custom_components.meshtastic.aiomeshtastic.connection.errors import ClientApiConnectionInterruptedError
+from custom_components.meshtastic.aiomeshtastic.errors import (
+    MeshInterfaceRequestError,
+    MeshRoutingError,
+    MeshtasticError,
+)
+from custom_components.meshtastic.aiomeshtastic.protobuf import admin_pb2, channel_pb2, mesh_pb2, portnums_pb2
+
+from .conftest import GATEWAY_NUM, PEER_NUM
+from .test_interface_reboot import FakeRadio, settle
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
+    from google.protobuf.message import Message
+
+Role = channel_pb2.Channel.Role
+ACK_TIMEOUT = 0.2
+
+
+def _channel(index: int, name: str, psk: bytes, **settings: bool) -> channel_pb2.Channel:
+    return channel_pb2.Channel(
+        index=index,
+        role=Role.SECONDARY if index else Role.PRIMARY,
+        settings=channel_pb2.ChannelSettings(name=name, psk=psk, **settings),
+    )
+
+
+PRIMARY = _channel(0, "main", b"\x01")
+FAMILY = _channel(1, "family", b"f" * 32)
+OPEN = _channel(1, "open", b"\x01")
+FAMILY_WITH_UPLINK = _channel(1, "family", b"f" * 32, uplink_enabled=True)
+HIKERS = _channel(2, "hikers", b"h" * 32)
+KEYLESS = _channel(2, "hikers", b"")
+
+
+class SlotRadio(FakeRadio):
+    """Radio that stores the channels written to it, and can lose a write or its answers."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.slots = {channel.index: channel for channel in (PRIMARY, FAMILY, HIKERS)}
+        self.loses_writes = False
+        self.confirms_writes = True
+        self.refuses_writes = False
+        self.answers_reads = True
+        self.breaks_on_write = False
+        self.streams_old_channels = False
+        self.wrote = asyncio.Event()
+        self.asked = asyncio.Event()
+        self.unanswered: asyncio.Queue[mesh_pb2.MeshPacket] = asyncio.Queue()
+        self.texts: list[bytes] = []
+
+    async def _send_packet(self, packet: bytes) -> bool:
+        to_radio = mesh_pb2.ToRadio.FromString(packet)
+        if to_radio.HasField("want_config_id"):
+            self.receive(mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM)))
+            stored = {**self.slots, FAMILY.index: FAMILY} if self.streams_old_channels else self.slots
+            for channel in stored.values():
+                self.receive(mesh_pb2.FromRadio(channel=channel))
+        if not to_radio.HasField("packet"):
+            return await super()._send_packet(packet)
+        sent = to_radio.packet
+        if sent.decoded.portnum == portnums_pb2.PortNum.TEXT_MESSAGE_APP:
+            self.texts.append(sent.decoded.payload)
+        elif sent.decoded.portnum == portnums_pb2.PortNum.ADMIN_APP:
+            self._handle_admin(sent, admin_pb2.AdminMessage.FromString(sent.decoded.payload))
+        return True
+
+    def _handle_admin(self, request: mesh_pb2.MeshPacket, admin: admin_pb2.AdminMessage) -> None:
+        variant = admin.WhichOneof("payload_variant")
+        if variant == "set_channel":
+            self.wrote.set()
+            if self.refuses_writes:
+                self.confirm(request, mesh_pb2.Routing.Error.NOT_AUTHORIZED)
+                return
+            if not self.loses_writes:
+                self.slots[admin.set_channel.index] = admin.set_channel
+            if self.breaks_on_write:
+                self._connected = False
+                raise ClientApiConnectionInterruptedError
+            if self.confirms_writes:
+                self.confirm(request)
+        elif variant == "get_channel_request":
+            self.asked.set()
+            if not self.answers_reads:
+                self.unanswered.put_nowait(request)
+                return
+            self.answer_read(request, self.slots[admin.get_channel_request - 1])
+
+    def answer_read(self, request: mesh_pb2.MeshPacket, channel: channel_pb2.Channel) -> None:
+        self.confirm(request)
+        response = admin_pb2.AdminMessage(get_channel_response=channel)
+        self._answer(request, portnums_pb2.PortNum.ADMIN_APP, response)
+
+    def confirm(
+        self,
+        request: mesh_pb2.MeshPacket,
+        error: mesh_pb2.Routing.Error.ValueType = mesh_pb2.Routing.Error.NONE,
+    ) -> None:
+        self._answer(request, portnums_pb2.PortNum.ROUTING_APP, mesh_pb2.Routing(error_reason=error))
+
+    def _answer(self, request: mesh_pb2.MeshPacket, port: portnums_pb2.PortNum.ValueType, message: Message) -> None:
+        answer = mesh_pb2.FromRadio()
+        setattr(answer.packet, "from", GATEWAY_NUM)
+        answer.packet.decoded.portnum = port
+        answer.packet.decoded.payload = message.SerializeToString()
+        answer.packet.decoded.request_id = request.id
+        self.receive(answer)
+
+
+@pytest.fixture(autouse=True)
+def _fast(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(interface_module, "_CHANNEL_READ_TIMEOUT_S", ACK_TIMEOUT, raising=False)
+
+
+@pytest.fixture
+async def radio() -> SlotRadio:
+    return SlotRadio()
+
+
+@pytest.fixture
+async def interface(radio: SlotRadio) -> AsyncIterator[MeshInterface]:
+    interface = MeshInterface(
+        connection=radio,
+        no_nodes=True,
+        enable_mqtt_proxy=False,
+        acknowledgement_timeout=dt.timedelta(seconds=ACK_TIMEOUT),
+    )
+    await interface.start()
+    await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+    yield interface
+    await interface.stop()
+
+
+def _known(interface: MeshInterface, index: int = 1) -> channel_pb2.Channel:
+    return next(channel for channel in interface.connected_node_channels() or [] if channel.index == index)
+
+
+async def _start_write(radio: SlotRadio, interface: MeshInterface, channel: channel_pb2.Channel) -> asyncio.Task[None]:
+    write = asyncio.create_task(interface.write_channel(channel))
+    await asyncio.wait_for(radio.wrote.wait(), timeout=5)
+    return write
+
+
+async def test_a_change_whose_confirmation_got_lost_succeeds(radio: SlotRadio, interface: MeshInterface) -> None:
+    radio.confirms_writes = False
+
+    await interface.write_channel(OPEN)
+
+    assert _known(interface) == OPEN
+
+
+async def test_a_change_that_got_lost_fails_and_the_channel_stays(radio: SlotRadio, interface: MeshInterface) -> None:
+    radio.confirms_writes = False
+    radio.loses_writes = True
+
+    with pytest.raises(MeshInterfaceRequestError, match="No acknowledgement"):
+        await interface.write_channel(OPEN)
+
+    assert _known(interface) == FAMILY
+    await asyncio.wait_for(interface.send_text_message("hello", channel_index=1), timeout=5)
+    assert radio.texts == [b"hello"]
+
+
+async def test_a_refused_change_is_not_read_back(radio: SlotRadio, interface: MeshInterface) -> None:
+    radio.refuses_writes = True
+    radio.answers_reads = False
+
+    with pytest.raises(MeshRoutingError, match="NOT_AUTHORIZED"):
+        await interface.write_channel(OPEN)
+
+    await asyncio.wait_for(interface.send_text_message("hello", channel_index=1), timeout=5)
+    assert radio.texts == [b"hello"]
+    assert radio.connects == 1
+
+
+@pytest.mark.parametrize("is_confirmed", [True, False], ids=["confirmed", "confirmation-lost"])
+async def test_a_text_for_a_channel_being_replaced_is_not_sent(
+    radio: SlotRadio, interface: MeshInterface, *, is_confirmed: bool
+) -> None:
+    radio.confirms_writes = is_confirmed
+    write = await _start_write(radio, interface, OPEN)
+    text = asyncio.create_task(interface.send_text_message("secret", channel_index=1))
+
+    with pytest.raises(ValueError, match="Channel #1 changed"):
+        await asyncio.wait_for(text, timeout=5)
+    await write
+    assert radio.texts == []
+
+
+async def test_a_text_that_waits_for_its_turn_is_not_sent_on_a_channel_being_replaced(
+    radio: SlotRadio, interface: MeshInterface, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("custom_components.meshtastic.aiomeshtastic.connection.TEXT_MESSAGE_INTERVAL", 0.05)
+    radio.confirms_writes = False
+    await interface.send_text_message("first", channel_index=2)
+    text = asyncio.create_task(interface.send_text_message("secret", channel_index=1))
+    await settle()
+    write = await _start_write(radio, interface, OPEN)
+
+    with pytest.raises(ValueError, match="Channel #1 changed"):
+        await asyncio.wait_for(text, timeout=5)
+    await write
+    assert radio.texts == [b"first"]
+
+
+async def test_a_text_waits_for_a_lost_change_and_is_sent(radio: SlotRadio, interface: MeshInterface) -> None:
+    radio.confirms_writes = False
+    radio.loses_writes = True
+    write = await _start_write(radio, interface, OPEN)
+    text = asyncio.create_task(interface.send_text_message("hello", channel_index=1))
+    await asyncio.sleep(ACK_TIMEOUT / 2)
+    assert radio.texts == []
+
+    with pytest.raises(MeshInterfaceRequestError):
+        await write
+    await asyncio.wait_for(text, timeout=5)
+    assert radio.texts == [b"hello"]
+
+
+@pytest.mark.parametrize(
+    ("written", "target"),
+    [
+        (OPEN, {"channel_index": 2}),
+        (OPEN, {"destination": PEER_NUM}),
+        (FAMILY_WITH_UPLINK, {"channel_index": 1}),
+    ],
+    ids=["other-channel", "direct", "other-option"],
+)
+async def test_a_text_that_the_change_does_not_affect_does_not_wait(
+    radio: SlotRadio, interface: MeshInterface, written: channel_pb2.Channel, target: dict[str, int]
+) -> None:
+    radio.confirms_writes = False
+    write = await _start_write(radio, interface, written)
+
+    await asyncio.wait_for(interface.send_text_message("hello", **target), timeout=ACK_TIMEOUT / 2)
+
+    assert radio.texts == [b"hello"]
+    assert not write.done()
+    await write
+
+
+async def test_a_text_on_a_channel_without_a_key_waits_for_the_key_of_the_primary_channel(
+    radio: SlotRadio, interface: MeshInterface
+) -> None:
+    await interface.write_channel(KEYLESS)
+    radio.wrote.clear()
+    radio.confirms_writes = False
+    write = await _start_write(radio, interface, _channel(0, "main", b"n" * 32))
+
+    with pytest.raises(ValueError, match="Channel #2 changed"):
+        await asyncio.wait_for(interface.send_text_message("secret", channel_index=2), timeout=5)
+    await write
+    assert radio.texts == []
+
+
+async def test_a_channel_that_cannot_be_read_back_is_learned_by_reconnecting(
+    radio: SlotRadio, interface: MeshInterface
+) -> None:
+    radio.confirms_writes = False
+    radio.answers_reads = False
+    write = await _start_write(radio, interface, OPEN)
+    text = asyncio.create_task(interface.send_text_message("secret", channel_index=1))
+
+    with pytest.raises(MeshInterfaceRequestError, match="No acknowledgement"):
+        await write
+    with pytest.raises(ValueError, match="Channel #1 changed"):
+        await asyncio.wait_for(text, timeout=5)
+
+    assert radio.connects > 1
+    assert _known(interface) == OPEN
+    assert radio.texts == []
+
+
+async def test_a_change_during_which_the_connection_broke_is_read_back(
+    radio: SlotRadio, interface: MeshInterface
+) -> None:
+    radio.breaks_on_write = True
+
+    await interface.write_channel(OPEN)
+
+    assert _known(interface) == OPEN
+
+
+async def test_a_reconnect_that_still_reports_the_old_channel_does_not_settle_a_change(
+    radio: SlotRadio, interface: MeshInterface
+) -> None:
+    radio.breaks_on_write = True
+    radio.streams_old_channels = True
+    write = await _start_write(radio, interface, OPEN)
+    text = asyncio.create_task(interface.send_text_message("secret", channel_index=1))
+
+    await write
+    with pytest.raises(ValueError, match="Channel #1 changed"):
+        await asyncio.wait_for(text, timeout=5)
+
+    assert _known(interface) == OPEN
+    assert radio.texts == []
+
+
+async def test_texts_are_sent_again_after_a_restart_during_a_change(radio: SlotRadio, interface: MeshInterface) -> None:
+    radio.confirms_writes = False
+    write = await _start_write(radio, interface, OPEN)
+
+    await interface.stop()
+    with pytest.raises(MeshtasticError):
+        await asyncio.wait_for(write, timeout=5)
+    await interface.start()
+    await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+
+    await asyncio.wait_for(interface.send_text_message("hello", channel_index=1), timeout=5)
+    assert _known(interface) == OPEN
+    assert radio.texts == [b"hello"]
+
+
+async def test_a_cancelled_change_is_read_back(radio: SlotRadio, interface: MeshInterface) -> None:
+    radio.confirms_writes = False
+    write = await _start_write(radio, interface, OPEN)
+    text = asyncio.create_task(interface.send_text_message("secret", channel_index=1))
+    await settle()
+    write.cancel()
+
+    with pytest.raises(ValueError, match="Channel #1 changed"):
+        await asyncio.wait_for(text, timeout=5)
+
+    assert _known(interface) == OPEN
+    assert radio.texts == []
+
+
+async def test_a_change_cancelled_while_it_is_read_back_holds_texts_until_it_is_known(
+    radio: SlotRadio, interface: MeshInterface
+) -> None:
+    radio.confirms_writes = False
+    radio.answers_reads = False
+    write = await _start_write(radio, interface, OPEN)
+    text = asyncio.create_task(interface.send_text_message("secret", channel_index=1))
+    await asyncio.wait_for(radio.asked.wait(), timeout=5)
+    write.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await write
+    with pytest.raises(ValueError, match="Channel #1 changed"):
+        await asyncio.wait_for(text, timeout=5)
+
+    assert _known(interface) == OPEN
+    assert radio.texts == []
+
+
+async def test_stopping_while_a_change_is_read_back_fails_the_change(
+    radio: SlotRadio, interface: MeshInterface
+) -> None:
+    radio.confirms_writes = False
+    radio.answers_reads = False
+    write = await _start_write(radio, interface, OPEN)
+    await asyncio.wait_for(radio.asked.wait(), timeout=5)
+
+    await interface.stop()
+
+    with pytest.raises(MeshInterfaceRequestError, match="No acknowledgement"):
+        await asyncio.wait_for(write, timeout=5)
+
+
+async def test_stopping_while_a_change_waits_for_its_confirmation_fails_the_change(
+    radio: SlotRadio, interface: MeshInterface
+) -> None:
+    radio.confirms_writes = False
+    write = await _start_write(radio, interface, OPEN)
+
+    await interface.stop()
+
+    with pytest.raises(MeshtasticError):
+        await asyncio.wait_for(write, timeout=5)
+
+
+@pytest.mark.parametrize("is_answered", [True, False], ids=["late-answer", "no-answer"])
+async def test_the_read_back_of_an_earlier_change_does_not_settle_a_newer_one(
+    radio: SlotRadio, interface: MeshInterface, *, is_answered: bool
+) -> None:
+    radio.confirms_writes = radio.answers_reads = False
+    radio.loses_writes = True
+    with pytest.raises(MeshInterfaceRequestError):
+        await interface.write_channel(OPEN)
+    async with asyncio.timeout(5):
+        await radio.unanswered.get()
+        second_read = await radio.unanswered.get()
+
+    radio.loses_writes = False
+    radio.wrote.clear()
+    interface._ack_timeout = 5 * ACK_TIMEOUT
+    write = await _start_write(radio, interface, OPEN)
+    text = asyncio.create_task(interface.send_text_message("secret", channel_index=1))
+    if is_answered:
+        radio.answer_read(second_read, FAMILY)
+    await asyncio.sleep(3 * ACK_TIMEOUT)
+    assert radio.texts == []
+    assert not text.done()
+
+    radio.answers_reads = True
+    await asyncio.wait_for(write, timeout=5)
+    with pytest.raises(ValueError, match="Channel #1 changed"):
+        await asyncio.wait_for(text, timeout=5)
+    assert radio.texts == []
+
+
+async def test_a_change_held_by_a_reconnect_still_holds_texts(radio: SlotRadio, interface: MeshInterface) -> None:
+    radio.confirms_writes = False
+    reconnect = asyncio.create_task(interface._reconnect_while_running(force=True))
+    await settle()
+    write = asyncio.create_task(interface.write_channel(OPEN))
+    await asyncio.wait_for(reconnect, timeout=5)
+    await asyncio.wait_for(radio.wrote.wait(), timeout=5)
+
+    with pytest.raises(ValueError, match="Channel #1 changed"):
+        await asyncio.wait_for(interface.send_text_message("secret", channel_index=1), timeout=5)
+    await write
+    assert radio.texts == []

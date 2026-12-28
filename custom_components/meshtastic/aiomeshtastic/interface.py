@@ -176,6 +176,8 @@ _REBOOT_CONFIG_TIMEOUT_S = 60.0
 # a config exchange, startup or reconnect, gets this long to complete; the callers that
 # wait on readiness (api connect, reboot restart) already give up after the same 60 s
 _CONFIG_EXCHANGE_TIMEOUT_S = 60.0
+_CHANNEL_READ_TIMEOUT_S = 15.0
+_CHANNEL_READ_ATTEMPTS = 2
 # a processing loop that died restarts after this long
 _PROCESS_RESTART_DELAY_S = 5.0
 # a startup exchange that failed (the packet loop died under it, the stream
@@ -212,6 +214,18 @@ def _read_tzif(zone: str) -> bytes:
 
 
 _RESTART_TIMERS = {"reboot_seconds": "reboot", "reboot_ota_seconds": "reboot", "shutdown_seconds": "shutdown"}
+
+
+@dataclass
+class _ChannelWrite:
+    """
+    A channel change whose outcome is not known yet.
+
+    ``replaces`` holds the channels that have another name or key on air once the radio applies the change.
+    """
+
+    replaces: set[int] = field(default_factory=set)
+    settled: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 @dataclass
@@ -277,6 +291,7 @@ class MeshInterface:
         self._connected_node_info: mesh_pb2.MyNodeInfo | None = None
         self._connected_node_metadata: mesh_pb2.DeviceMetadata | None = None
         self._connected_node_channels: list[channel_pb2.Channel] | None = None
+        self._channel_writes: dict[int, _ChannelWrite] = {}
         self._connected_node_queue_status: mesh_pb2.QueueStatus | None = None
         self._connected_node_local_config = localonly_pb2.LocalConfig()
         self._connected_node_module_config = localonly_pb2.LocalModuleConfig()
@@ -802,6 +817,8 @@ class MeshInterface:
             raise MeshGatewayIdentityError(msg)
         self._connection.on_write = self._on_write
         await self._connection.connect()
+        for index in list(self._channel_writes):
+            self._settle_channel_write(index)
         self._is_running.set()
         self._is_stopped.clear()
 
@@ -2330,7 +2347,7 @@ class MeshInterface:
                 self._logger.debug("Config exchange did not complete, node not ready")
             await self._pulse_identity_confirmation()
 
-    def _add_background_task(self, coro: Awaitable[None], name: str | None = None) -> asyncio.Task:
+    def _add_background_task(self, coro: Awaitable[Any], name: str | None = None) -> asyncio.Task:
         task = asyncio.create_task(cast("Coroutine[Any, Any, None]", coro), name=name)
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
@@ -2404,24 +2421,114 @@ class MeshInterface:
         await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
 
     async def write_channel(self, channel: channel_pb2.Channel, node: int | None = None) -> None:
-        """Store a channel on ``node`` (default: own node); the firmware applies it without a reboot."""
+        """
+        Store a channel on ``node`` (default: own node); the firmware applies it without a reboot.
+
+        When the own node does not confirm the change, the channel is read back, and the change only fails if the node
+        does not have it. Until the outcome is known, texts wait that would go out on a channel the change replaces.
+        """
         admin_message = admin_pb2.AdminMessage()
         admin_message.set_channel.CopyFrom(channel)
-        await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
-        if node is None:
+        if node is not None:
+            await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
+            return
+        self._start_channel_write(channel)
+        try:
+            await self._send_channel_write(admin_message)
+        except (MeshRoutingError, MeshGatewayIdentityError):
+            self._settle_channel_write(channel.index)
+            raise
+        except asyncio.CancelledError:
+            self._start_channel_read_back(channel.index)
+            raise
+        except Exception:
+            read_back = self._start_channel_read_back(channel.index)
+            done, _ = await asyncio.wait([read_back], timeout=_CHANNEL_READ_TIMEOUT_S)
+            if not done or read_back.cancelled() or read_back.result() != channel:
+                raise
+            self._logger.debug("Channel %s was changed, but its confirmation got lost", channel.index)
+        else:
             self._store_connected_node_channel(channel)
 
-    async def request_channel(self, index: int, node: int | None = None) -> channel_pb2.Channel:
-        """Read a channel back from ``node`` (default: own node) and refresh the local copy."""
+    async def _send_channel_write(self, message: admin_pb2.AdminMessage) -> None:
+        """Send a change to the own node; a connection that ended without an answer has not confirmed it."""
+        answer = await self.send_admin_message_await_response(node=None, message=message, expect_response=False)
+        if answer is None:
+            msg = "The connection ended before the change was acknowledged"
+            raise MeshInterfaceRequestError(msg)
+
+    def _start_channel_write(self, channel: channel_pb2.Channel) -> None:
+        before = self._connected_node_channels or []
+        after = [*(c for c in before if c.index != channel.index), channel]
+        replaces = {
+            c.index for c in after if self._channel_identity(c.index, after) != self._channel_identity(c.index, before)
+        }
+        earlier = self._channel_writes.get(channel.index)
+        if earlier is not None:
+            replaces |= earlier.replaces
+            self._settle_channel_write(channel.index)
+        self._channel_writes[channel.index] = _ChannelWrite(replaces)
+
+    def _settle_channel_write(self, index: int) -> None:
+        write = self._channel_writes.pop(index, None)
+        if write is not None:
+            write.settled.set()
+
+    def _channel_write_replacing(self, index: int) -> _ChannelWrite | None:
+        return next((write for write in self._channel_writes.values() if index in write.replaces), None)
+
+    def _start_channel_read_back(self, index: int) -> asyncio.Task[channel_pb2.Channel | None]:
+        """Read what a channel became, in a task of its own that also finishes when the change is cancelled."""
+        return self._add_background_task(self._read_channel_back(index), name="channel-read-back")
+
+    async def _read_channel_back(self, index: int) -> channel_pb2.Channel | None:
+        """
+        Read what a channel became after an unconfirmed change, reconnecting if the radio doesn't answer.
+
+        Right after a change, the channels a reconnect reports can still be the old ones: firmware queues the change
+        (``Router::enqueueReceivedMessage``), but not the config request. It queues a read of the channel too, so that
+        one is answered after the change. If even the second read fails, what the reconnect reported has to do.
+        A newer change of the channel ends this, as it has a read-back of its own.
+        """
+        write = self._channel_writes.get(index)
+        for _ in range(_CHANNEL_READ_ATTEMPTS):
+            if not self.is_running:
+                return None
+            try:
+                return await self.request_channel(index, timeout=_CHANNEL_READ_TIMEOUT_S)
+            except Exception:
+                self._logger.info("Could not read channel %s back", index, exc_info=True)
+            if self._channel_writes.get(index) is not write:
+                return None
+            await self._reconnect_while_running(force=True)
+            if self._channel_writes.get(index) is not write:
+                return None
+        self._settle_channel_write(index)
+        return None
+
+    async def request_channel(
+        self,
+        index: int,
+        node: int | None = None,
+        *,
+        timeout: float = UNDEFINED,  # noqa: ASYNC109
+    ) -> channel_pb2.Channel:
+        """
+        Read a channel back from ``node`` (default: own node) and refresh the local copy.
+
+        The copy stays as it is when a change of the channel started meanwhile, as the answer can be from before it.
+        """
+        write = self._channel_writes.get(index)
         admin_message = admin_pb2.AdminMessage()
         admin_message.get_channel_request = index + 1
-        response = await self.send_admin_message_await_response(node=node, message=admin_message)
+        response = await self.send_admin_message_await_response(node=node, message=admin_message, timeout=timeout)
         channel = response.app_payload.get_channel_response
-        if node is None:
+        if node is None and self._channel_writes.get(index) is write:
             self._store_connected_node_channel(channel)
         return channel
 
     def _store_connected_node_channel(self, channel: channel_pb2.Channel) -> None:
+        self._settle_channel_write(channel.index)
         if self._connected_node_channels is None:
             return
         while len(self._connected_node_channels) <= channel.index:
@@ -2597,10 +2704,13 @@ class MeshInterface:
                 return c.index
         return 0
 
-    def _channel_identity(self, index: int) -> tuple[str, bytes] | None:
+    def _channel_identity(
+        self, index: int, channels: list[channel_pb2.Channel] | None = None
+    ) -> tuple[str, bytes] | None:
         """Return the name and key a channel uses on air: a secondary one without a key has that of the primary."""
         roles = channel_pb2.Channel.Role
-        enabled = [c for c in self._connected_node_channels or [] if c.role != roles.DISABLED]
+        known = self._connected_node_channels if channels is None else channels
+        enabled = [c for c in known or [] if c.role != roles.DISABLED]
         channel = next((c for c in enabled if c.index == index), None)
         if channel is None:
             return None
@@ -2610,7 +2720,7 @@ class MeshInterface:
     @contextlib.asynccontextmanager
     async def _text_turn(self, index: int) -> AsyncIterator[Callable[[], None]]:
         """
-        Wait for the turn of a text and hold while a reconnect confirms the gateway.
+        Wait for the turn of a text and hold while a reconnect confirms the gateway or its slot is being changed.
 
         Refuses the text when its slot got another channel meanwhile. The turn ends as for the connection's
         ``text_turn``.
@@ -2619,16 +2729,22 @@ class MeshInterface:
         before = self._channel_identity(index)
 
         def check() -> None:
-            if self._channel_identity(index) != before:
+            if self._channel_write_replacing(index) is not None or self._channel_identity(index) != before:
                 msg = f"Channel #{index} changed before the message was sent"
                 raise ValueError(msg)
 
-        async with self._connection.text_turn(check) as end_turn:
-            await self._hold_outgoing_write()
-            if before is None and not known:
-                before = self._channel_identity(index)
-            check()
-            yield end_turn
+        while True:
+            while (write := self._channel_write_replacing(index)) is not None:
+                await write.settled.wait()
+            async with self._connection.text_turn(check) as end_turn:
+                await self._hold_outgoing_write()
+                if self._channel_write_replacing(index) is not None:
+                    continue
+                if before is None and not known:
+                    before = self._channel_identity(index)
+                check()
+                yield end_turn
+                return
 
     async def send_text_message(  # noqa: PLR0913
         self,
