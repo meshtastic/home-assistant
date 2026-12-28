@@ -5,6 +5,7 @@
 """Offline tests for serial disconnect: a fake writer holds the port until close completes."""
 
 import asyncio
+import contextlib
 from typing import Any, cast
 
 import pytest
@@ -75,3 +76,34 @@ async def test_disconnect_does_not_hang_when_close_never_completes(
     assert writer.transport.aborted
     assert connection._writer is None
     assert connection._reader is None
+
+
+async def test_cancelled_disconnect_still_cleans_up_the_log_reader() -> None:
+    writer = FakeWriter()
+    connection = _connection(writer)
+    log_reader = asyncio.StreamReader()
+    connection._log_reader = log_reader
+
+    async def read_log() -> None:
+        # Mirrors the debug log task: blocked on readline until cancelled.
+        with contextlib.suppress(asyncio.CancelledError):
+            await log_reader.readline()
+
+    log_task = asyncio.create_task(read_log())
+    connection._log_reader_task = log_task
+    await asyncio.sleep(0.01)
+
+    disconnect = asyncio.create_task(connection._disconnect())
+    await asyncio.sleep(0.05)
+    assert not disconnect.done()
+
+    disconnect.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await disconnect
+
+    assert writer.transport.aborted
+    assert connection._writer is None
+    assert connection._reader is None
+    assert connection._log_reader is None
+    assert connection._log_reader_task is None
+    assert log_task.done()
