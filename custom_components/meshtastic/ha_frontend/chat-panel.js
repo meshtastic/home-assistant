@@ -26,6 +26,7 @@ const TARGET_REFRESH_MS = 120 * 1000;
 const TARGET_RETRY_MS = 10 * 1000;
 const TOOLTIP_DELAY_MS = 350;
 const OFFLINE_TEXT = "The gateway is not connected. History is still available.";
+const CHANNEL_GONE_TEXT = "The gateway no longer has this channel.";
 const TARGETS_LOADING_TEXT = "Waiting for the channels and nodes of the gateway. History is still available.";
 const NO_SLOT_TEXT = "All channel slots are in use. You can create this channel as soon as one is free.";
 
@@ -869,6 +870,11 @@ class MeshtasticChatPanel extends HTMLElement {
     return gateway.targets_loaded === false ? TARGETS_LOADING_TEXT : "";
   }
 
+  _isChannelGone(gateway) {
+    if (!gateway || !this._conversation || this._isUnconfirmedChannel(gateway, this._conversation)) return false;
+    return !this._conversationInfo(gateway, this._conversation);
+  }
+
   _isUnconfirmedChannel(gateway, conversation) {
     return !!gateway && !!conversation && gateway.targets_loaded === false && conversation.startsWith("channel:");
   }
@@ -1039,7 +1045,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const conversation = this._conversation;
     const edit = this._draftEdit;
     const text = this._textarea.value.trim();
-    if (!gateway || !conversation || !text || this._sending) return;
+    if (!gateway || !conversation || !text || this._sending || this._isChannelGone(gateway)) return;
     if (this._composedLength(text) > gateway.max_bytes) return;
 
     const reply = this._reply && this._reply.entryId === gateway.entry_id && this._reply.conversation === conversation ? this._reply : null;
@@ -1051,6 +1057,7 @@ class MeshtasticChatPanel extends HTMLElement {
         entry_id: gateway.entry_id,
         conversation,
         text,
+        ...(this._draftChannel ? { fingerprint: this._draftChannel } : {}),
         ...(reply ? { reply_to: reply.id } : {}),
       });
       // the user may have moved on while the request was pending: the result belongs to the conversation it
@@ -1068,6 +1075,7 @@ class MeshtasticChatPanel extends HTMLElement {
       if (this._reply === reply) this._cancelReply();
     } catch (err) {
       this._showError(errorText(err));
+      if (err && err.code === "channel_changed") this._loadGateways();
     } finally {
       this._sending = false;
       this._updateComposer();
@@ -2462,7 +2470,8 @@ class MeshtasticChatPanel extends HTMLElement {
 
     if (!gateway || !info) {
       this._headerEl.innerHTML = "";
-      this._setMessagesHtml(`<p class="empty center">Select a channel or node to start chatting.</p>`);
+      const text = this._isChannelGone(gateway) ? CHANNEL_GONE_TEXT : "Select a channel or node to start chatting.";
+      this._setMessagesHtml(`<p class="empty center">${text}</p>`);
       this._updateComposer();
       return;
     }
@@ -2555,7 +2564,7 @@ class MeshtasticChatPanel extends HTMLElement {
   _renderMessages({ stickToBottom = false, place = null } = {}) {
     if (!this._messagesEl) return;
     const gateway = this._gateway();
-    if (!gateway || !this._conversation) return;
+    if (!gateway || !this._conversation || this._isChannelGone(gateway)) return;
     const key = `${this._entryId}|${this._conversation}`;
     const messages = this._messages.get(key);
     const scroller = this._messagesEl;
@@ -2645,13 +2654,13 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!this._textarea) return;
     const gateway = this._gateway();
     const notice = gateway ? this._gatewayNotice(gateway) : "";
-    const enabled = !!(gateway && this._conversation && !notice);
+    const enabled = !!(gateway && this._conversation && !notice && !this._isChannelGone(gateway));
     const text = this._textarea.value.trim();
     const length = gateway ? this._composedLength(text) : 0;
     const max = gateway ? gateway.max_bytes : 200;
     const tooLong = length > max;
 
-    if (text) this._draftNotice = "";
+    if (this._textarea.value) this._draftNotice = "";
     this._draftNoticeEl.hidden = !this._draftNotice;
     this._draftNoticeEl.textContent = this._draftNotice;
     this._offlineEl.hidden = !notice;

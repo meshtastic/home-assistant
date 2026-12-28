@@ -942,6 +942,61 @@ async def test_a_replaced_channel_gets_another_fingerprint(hass: HomeAssistant) 
     assert await fingerprint() not in (first, second)
 
 
+@pytest.mark.parametrize("replacement", [("SECONDARY", "Forest"), ("DISABLED", "")])
+async def test_a_text_is_not_sent_to_the_channel_that_took_the_slot(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, chat_setup: ChatSetup, replacement: tuple[str, str]
+) -> None:
+    entry, chat, client = chat_setup
+    ws = await hass_ws_client(hass)
+    shown = next(c for c in (await chat.async_targets())["channels"] if c["index"] == 1)
+    request = {
+        "type": "meshtastic/chat/send",
+        "entry_id": entry.entry_id,
+        "conversation": "channel:1",
+        "text": "for the channel shown",
+        "fingerprint": shown["fingerprint"],
+    }
+
+    await ws.send_json({"id": 1, **request})
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done()
+
+    role, name = replacement
+    client.channels[1] = client._channel(1, role, name, "Zm9yZXN0Zm9yZXN0Zm9yZXM=")
+    await ws.send_json({"id": 2, **request})
+    response = await ws.receive_json()
+    await hass.async_block_till_done()
+
+    assert not response["success"]
+    assert response["error"]["code"] == "channel_changed"
+    assert len(client.sent) == 1
+    assert len(chat.history("channel:1")) == 1
+
+
+async def test_a_text_is_not_sent_when_its_channel_cannot_be_checked(
+    monkeypatch: pytest.MonkeyPatch, hass: HomeAssistant, hass_ws_client: WebSocketGenerator, chat_setup: ChatSetup
+) -> None:
+    entry, chat, client = chat_setup
+    ws = await hass_ws_client(hass)
+    monkeypatch.setattr(client, "async_get_channels", AsyncMock(side_effect=MeshtasticApiClientError("not ready")))
+
+    await ws.send_json(
+        {
+            "id": 1,
+            "type": "meshtastic/chat/send",
+            "entry_id": entry.entry_id,
+            "conversation": "channel:1",
+            "text": "hi",
+            "fingerprint": "x",
+        }
+    )
+    response = await ws.receive_json()
+
+    assert response["error"] == {"code": "unknown_error", "message": "not ready"}
+    assert client.sent == []
+    assert chat.history("channel:1") == []
+
+
 async def test_the_fingerprint_follows_what_a_channel_takes_from_the_radio(hass: HomeAssistant) -> None:
     """A channel without a key uses the primary channel's, and one without a name is named after the modem preset."""
     client = FakeClient()

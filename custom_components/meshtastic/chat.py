@@ -170,6 +170,10 @@ def _is_public_channel(psk: str | None) -> bool:
     return length is not None and length <= 1
 
 
+class ChannelChangedError(vol.Invalid):
+    """The slot of a channel conversation no longer holds the channel that a message was written for."""
+
+
 def _channel_fingerprint(entry_id: str, index: int, channel: ChannelIdentity) -> str:
     """Tell a channel from another one in the same slot by its name and key, without giving away the key."""
     digest = hashlib.blake2b(f"{entry_id}:{index}".encode(), digest_size=16)
@@ -559,6 +563,13 @@ class MeshtasticChat:
         targets: dict[str, Any] = {"channels": channels, "nodes": nodes, "free_channel_indexes": free_indexes}
         return targets
 
+    async def _async_require_channel(self, index: int, fingerprint: str) -> None:
+        client = self.entry.runtime_data.client
+        channel = (await async_channels_on_air(client, await client.async_get_channels())).get(index)
+        if channel is None or _channel_fingerprint(self.entry.entry_id, index, channel) != fingerprint:
+            msg = "The channel was removed or replaced, or its name or key changed. The message was not sent."
+            raise ChannelChangedError(msg)
+
     def _device_id(self, node_id: int) -> str | None:
         device = dr.async_get(self.hass).async_get_device_by_identifier((DOMAIN, str(node_id)), self.entry.entry_id)
         return device.id if device else None
@@ -929,6 +940,7 @@ class MeshtasticChat:
         sent_by: str | None = None,
         channel_index: int | None = None,
         reply_to: str | None = None,
+        fingerprint: str | None = None,
         want_ack: bool = True,
         raise_on_error: bool = False,
     ) -> dict[str, Any]:
@@ -941,6 +953,7 @@ class MeshtasticChat:
         decides (the node's PKI channel or the primary channel).
         ``reply_to`` is the id of a message of the same conversation this one answers: it is sent as a Meshtastic
         reply (the apps show it as a quote) and kept with the quoted text.
+        ``fingerprint`` refuses the message when the channel of the conversation is not the one with that fingerprint.
         ``want_ack`` requests an acknowledgement and tracks the delivery of the message; without it the message is
         only handed to the mesh and shown as sent.
         ``raise_on_error`` makes the call wait until the radio has taken the message and raise the error when it
@@ -965,6 +978,8 @@ class MeshtasticChat:
                 raise vol.Invalid(msg)
 
         if kind == CONVERSATION_CHANNEL:
+            if fingerprint is not None:
+                await self._async_require_channel(target, fingerprint)
             destination = MeshInterface.BROADCAST_NUM
             channel_index = target
         else:
@@ -1273,6 +1288,7 @@ def websocket_chat_history(
         vol.Required("conversation"): str,
         vol.Required("text"): str,
         vol.Optional("reply_to"): str,
+        vol.Optional("fingerprint"): str,
     }
 )
 @websocket_api.async_response
@@ -1282,9 +1298,21 @@ async def websocket_chat_send(
     if (chat := _get_chat(hass, connection, msg)) is None:
         return
     try:
-        message = await chat.async_send(msg["conversation"], msg["text"], connection.user, reply_to=msg.get("reply_to"))
+        message = await chat.async_send(
+            msg["conversation"],
+            msg["text"],
+            connection.user,
+            reply_to=msg.get("reply_to"),
+            fingerprint=msg.get("fingerprint"),
+        )
+    except ChannelChangedError as e:
+        connection.send_error(msg["id"], "channel_changed", str(e))
+        return
     except vol.Invalid as e:
         connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
+        return
+    except _REQUEST_ERRORS as e:
+        connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
         return
     connection.send_result(msg["id"], message)
 
