@@ -2470,8 +2470,8 @@ class MeshtasticChatPanel extends HTMLElement {
 
     if (!gateway || !info) {
       this._headerEl.innerHTML = "";
-      const text = this._isChannelGone(gateway) ? CHANNEL_GONE_TEXT : "Select a channel or node to start chatting.";
-      this._setMessagesHtml(`<p class="empty center">${text}</p>`);
+      if (this._isChannelGone(gateway)) this._renderMessages({ stickToBottom: !keepScroll, place });
+      else this._setMessagesHtml(`<p class="empty center">Select a channel or node to start chatting.</p>`);
       this._updateComposer();
       return;
     }
@@ -2564,7 +2564,7 @@ class MeshtasticChatPanel extends HTMLElement {
   _renderMessages({ stickToBottom = false, place = null } = {}) {
     if (!this._messagesEl) return;
     const gateway = this._gateway();
-    if (!gateway || !this._conversation || this._isChannelGone(gateway)) return;
+    if (!gateway || !this._conversation) return;
     const key = `${this._entryId}|${this._conversation}`;
     const messages = this._messages.get(key);
     const scroller = this._messagesEl;
@@ -2654,15 +2654,17 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!this._textarea) return;
     const gateway = this._gateway();
     const notice = gateway ? this._gatewayNotice(gateway) : "";
-    const enabled = !!(gateway && this._conversation && !notice && !this._isChannelGone(gateway));
+    const isChannelGone = this._isChannelGone(gateway);
+    const enabled = !!(gateway && this._conversation && !notice && !isChannelGone);
     const text = this._textarea.value.trim();
     const length = gateway ? this._composedLength(text) : 0;
     const max = gateway ? gateway.max_bytes : 200;
     const tooLong = length > max;
 
     if (this._textarea.value) this._draftNotice = "";
-    this._draftNoticeEl.hidden = !this._draftNotice;
-    this._draftNoticeEl.textContent = this._draftNotice;
+    const draftNotice = isChannelGone ? CHANNEL_GONE_TEXT : this._draftNotice;
+    this._draftNoticeEl.hidden = !draftNotice;
+    this._draftNoticeEl.textContent = draftNotice;
     this._offlineEl.hidden = !notice;
     this._offlineEl.textContent = notice;
     const clearButton = this._headerEl.querySelector("[data-action=clear]");
