@@ -424,6 +424,44 @@ async def test_from_selects_its_gateway_when_two_gateways_share_a_node_number(
     gateway_b.client.send_text.assert_awaited_once()
 
 
+@pytest.mark.parametrize("selector", ["device", "gateway_entity"])
+async def test_from_for_an_unloaded_gateway_is_refused_when_another_shares_its_number(
+    hass: HomeAssistant, *, selector: str
+) -> None:
+    gateway_a, gateway_b = await setup_shared_number_gateways(hass, bravo_first=False)
+    from_id = {
+        "device": gateway_b.device_id(hass, GATEWAY_NUM),
+        "gateway_entity": gateway_b.gateway_entity_id(hass),
+    }[selector]
+    assert await hass.config_entries.async_unload(gateway_b.entry.entry_id)
+    await hass.async_block_till_done()
+
+    with pytest.raises(ServiceValidationError) as error:
+        await send_text(hass, **{"from": from_id})
+
+    assert error.value.translation_key == "no_gateway_for_request"
+    gateway_a.client.send_text.assert_not_awaited()
+    gateway_b.client.send_text.assert_not_awaited()
+
+
+async def test_a_peer_record_of_an_unloaded_gateway_still_uses_the_number_fallback(
+    hass: HomeAssistant, gateways: tuple[Gateway, Gateway]
+) -> None:
+    gateway_a, gateway_b = gateways
+    peer_record = dr.async_get(hass).async_get_or_create(
+        config_entry_id=gateway_b.entry.entry_id,
+        identifiers={(DOMAIN, str(GATEWAY_NUM))},
+        via_device_id=gateway_b.device_id(hass, GATEWAY_B_NUM),
+    )
+    assert await hass.config_entries.async_unload(gateway_b.entry.entry_id)
+    await hass.async_block_till_done()
+
+    await send_text(hass, **{"from": peer_record.id})
+
+    gateway_a.client.send_text.assert_awaited_once()
+    gateway_b.client.send_text.assert_not_awaited()
+
+
 async def test_a_composite_from_with_a_peer_record_selects_the_owning_gateway(
     hass: HomeAssistant, gateways: tuple[Gateway, Gateway]
 ) -> None:

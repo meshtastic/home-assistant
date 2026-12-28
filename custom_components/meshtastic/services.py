@@ -62,6 +62,7 @@ from .const import (
     STATE_ATTRIBUTE_CHANNEL_INDEX,
 )
 from .data import DATA_COMPONENT, MeshtasticConfigEntry
+from .renumber import gateway_entity_nums, known_gateway_node_num
 
 # a mesh packet id is never 0; 0 in the protobuf means "not a reply", so it would send a plain message or a reaction to
 # no message
@@ -315,14 +316,45 @@ def _resolve_sender_by_num(
     return loaded_entries.pop() if loaded_entries else None
 
 
+def _reject_unloaded_gateway_selector(
+    hass: HomeAssistant,
+    devices: list[dr.DeviceEntry | dr.ChildDeviceEntry],
+    *,
+    entity_owner_id: str | None = None,
+    entity_unique_id: str | None = None,
+) -> None:
+    # a selector naming a known gateway whose entry is unloaded must not
+    # fall back to another loaded gateway at the same number: that would
+    # send on the wrong mesh. A peer record names a different radio than
+    # its entry's gateway, so it keeps the number fallback below
+    if (
+        entity_owner_id is not None
+        and entity_owner_id not in _gateway_nums
+        and entity_unique_id is not None
+        and gateway_entity_nums(entity_owner_id, [entity_unique_id])
+    ):
+        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_gateway_for_request")
+    entries = {entry.entry_id: entry for entry in hass.config_entries.async_entries(DOMAIN, include_ignore=True)}
+    for device in devices:
+        entry = entries.get(device.config_entry_id)
+        if (
+            entry is not None
+            and entry.entry_id not in _gateway_nums
+            and known_gateway_node_num(hass, entry) in _device_node_nums(device)
+        ):
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_gateway_for_request")
+
+
 def _resolve_sender_entry(
     hass: HomeAssistant,
     devices: list[dr.DeviceEntry | dr.ChildDeviceEntry],
     *,
     entity_owner_id: str | None = None,
+    entity_unique_id: str | None = None,
     primary_device: dr.DeviceEntry | dr.ChildDeviceEntry | None = None,
 ) -> str | None:
     """Return the entry whose gateway a device or entity selector names, None when it names no loaded gateway."""
+    _reject_unloaded_gateway_selector(hass, devices, entity_owner_id=entity_owner_id, entity_unique_id=entity_unique_id)
     proven = _proven_gateway_nums(hass)
     named_nums = set().union(*(_device_node_nums(device) for device in devices)) if devices else set()
     matched_nums = named_nums & set(_gateway_nums.values())
@@ -390,6 +422,7 @@ def _is_sender(hass: HomeAssistant, entry_id: str, gateway_node: Mapping[str, An
             hass,
             devices,
             entity_owner_id=entity.config_entry_id if entity.config_entry_id in meshtastic_entries else None,
+            entity_unique_id=entity.unique_id,
             primary_device=registry.async_get(device_id) if device_id else None,
         )
         if resolved is not None:
