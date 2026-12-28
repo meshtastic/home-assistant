@@ -107,12 +107,17 @@ def _channel_stored_as_requested(requested: channel_pb2.Channel, stored: channel
     """Say whether a readback holds the channel that was written, allowing firmware normalisation."""
     # Channels::fixupChannel stores the name "Default" as "" and the full default key as b"\x01"
     name = "" if requested.settings.name == "Default" else requested.settings.name
-    psk = b"\x01" if requested.settings.psk == _DEFAULT_CHANNEL_PSK else requested.settings.psk
+    # a radio may also return the full default key exactly as it received it
+    psks = (
+        (requested.settings.psk, b"\x01")
+        if requested.settings.psk == _DEFAULT_CHANNEL_PSK
+        else (requested.settings.psk,)
+    )
     return (
         stored.index == requested.index
         and stored.role == requested.role
         and stored.settings.name == name
-        and stored.settings.psk == psk
+        and stored.settings.psk in psks
         and stored.settings.uplink_enabled == requested.settings.uplink_enabled
         and stored.settings.downlink_enabled == requested.settings.downlink_enabled
         and stored.settings.module_settings.is_muted == requested.settings.module_settings.is_muted
@@ -298,6 +303,9 @@ class MeshInterface:
         self._connected_node_info: mesh_pb2.MyNodeInfo | None = None
         self._connected_node_metadata: mesh_pb2.DeviceMetadata | None = None
         self._connected_node_channels: list[channel_pb2.Channel] | None = None
+        # slots whose channel identity a write left unconfirmed; texts on them are refused
+        # until a read of the slot confirms what it holds
+        self._unconfirmed_channel_slots: set[int] = set()
         self._connected_node_queue_status: mesh_pb2.QueueStatus | None = None
         self._connected_node_local_config = localonly_pb2.LocalConfig()
         self._connected_node_module_config = localonly_pb2.LocalModuleConfig()
@@ -2432,8 +2440,11 @@ class MeshInterface:
         (AdminModule::handleSetChannel only stores it), so the delivery acknowledgement alone does
         not prove the change was accepted: a rejected write can still be acknowledged. The slot is
         read back and compared before the change counts as saved, and only the readback enters the
-        local copy.
+        local copy. Until that read confirms the slot, texts on it are refused: an acknowledged
+        write whose readback fails may already have replaced the channel the local copy still names.
         """
+        if node is None:
+            self._unconfirmed_channel_slots.add(channel.index)
         admin_message = admin_pb2.AdminMessage()
         admin_message.set_channel.CopyFrom(channel)
         await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
@@ -2451,6 +2462,7 @@ class MeshInterface:
         channel = response.app_payload.get_channel_response
         if node is None:
             self._store_connected_node_channel(channel)
+            self._unconfirmed_channel_slots.discard(index)
         return channel
 
     def _store_connected_node_channel(self, channel: channel_pb2.Channel) -> None:
@@ -2651,6 +2663,9 @@ class MeshInterface:
         before = self._channel_identity(index)
 
         def check() -> None:
+            if index in self._unconfirmed_channel_slots:
+                msg = f"Channel #{index} is not confirmed after a change; the message was not sent"
+                raise ValueError(msg)
             if self._channel_identity(index) != before:
                 msg = f"Channel #{index} changed before the message was sent"
                 raise ValueError(msg)

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -135,6 +136,37 @@ async def test_a_failed_readback_is_not_reported_as_saved() -> None:
     assert interface.connected_node_channels()[1].settings.name == "Old"
 
 
+async def test_a_failed_readback_blocks_sends_on_the_slot_until_confirmed() -> None:
+    """The write was acknowledged, so the slot may already hold the new channel."""
+    old = _channel("Private")
+    interface = _interface(old, MeshInterfaceRequestError("No response received"))
+    connection = interface._connection
+
+    @asynccontextmanager
+    async def text_turn(check: Any = None) -> Any:
+        if check is not None:
+            check()
+        yield lambda: None
+
+    connection.text_turn = text_turn
+    connection.send_mesh_packet = AsyncMock()
+
+    with pytest.raises(MeshInterfaceRequestError, match="No response"):
+        await interface.write_channel(_channel("Open", b"\x01"))
+
+    with pytest.raises(ValueError, match="not confirmed"):
+        await interface.send_text_message("secret", channel_index=1)
+    connection.send_mesh_packet.assert_not_awaited()
+
+    confirmed = SimpleNamespace(app_payload=admin_pb2.AdminMessage())
+    confirmed.app_payload.get_channel_response.CopyFrom(_channel("Open", b"\x01"))
+    interface.send_admin_message_await_response = AsyncMock(return_value=confirmed)
+    await interface.request_channel(1)
+
+    await interface.send_text_message("hello", channel_index=1)
+    connection.send_mesh_packet.assert_awaited_once()
+
+
 async def test_a_stored_write_returns_the_readback() -> None:
     old = _channel("Old")
     interface = _interface(old, _channel("New"))
@@ -155,3 +187,15 @@ async def test_firmware_normalised_default_channel_is_saved() -> None:
 
     assert stored.settings.name == ""
     assert stored.settings.psk == b"\x01"
+
+
+async def test_exact_default_key_readback_is_saved() -> None:
+    """A radio may return the full default key exactly as it received it."""
+    old = _channel("Old")
+    default_key = bytes.fromhex("d4f1bb3a20290759f0bcffabcf4e6901")
+    interface = _interface(old, _channel("", default_key))
+
+    stored = await interface.write_channel(_channel("Default", default_key))
+
+    assert stored.settings.name == ""
+    assert stored.settings.psk == default_key
