@@ -170,7 +170,7 @@ async def test_a_message_the_radio_never_took_is_not_sent(monkeypatch: pytest.Mo
     async def wait_for_the_radio(*_args: Any, **_kwargs: Any) -> None:
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(api, "CHAT_ACK_TIMEOUT", 0.05)
+    monkeypatch.setattr(api, "SEND_TEXT_TIMEOUT", 0.05)
 
     assert await api_client(side_effect=wait_for_the_radio).send_text("hi", want_ack=True) is False
 
@@ -253,6 +253,7 @@ class MeshRadio(FakeRadio):
         self.config_stream_packets = [[my_info, node_packet(GATEWAY_NUM, "Gateway"), node_packet(PEER_NUM, "Peer")]]
         self.acks: list[tuple[int, mesh_pb2.Routing.Error.ValueType]] = []
         self.answer: bytes | None = None
+        self.answer_from = OTHER_NUM
 
     async def _send_packet(self, packet: bytes) -> bool:
         to_radio = mesh_pb2.ToRadio.FromString(packet)
@@ -267,7 +268,7 @@ class MeshRadio(FakeRadio):
             self.receive(ack)
         if self.answer is not None:
             answer = mesh_pb2.FromRadio()
-            setattr(answer.packet, "from", OTHER_NUM)
+            setattr(answer.packet, "from", self.answer_from)
             answer.packet.decoded.portnum = portnums_pb2.PortNum.TEXT_MESSAGE_APP
             answer.packet.decoded.payload = self.answer
             answer.packet.decoded.request_id = to_radio.packet.id
@@ -314,6 +315,28 @@ async def test_an_answer_does_not_turn_a_repeat_into_an_acknowledgement(mesh_rad
         await mesh_radio.client.send_text("hi", PEER_NUM, want_ack=True)
 
     assert "the recipient did not confirm" in error.value.translation_placeholders["error"]
+
+
+@pytest.mark.parametrize(
+    ("sender", "destination"),
+    [
+        (OTHER_NUM, {}),
+        (PEER_NUM, {"destination_id": PEER_NUM}),
+        (OTHER_NUM, {"destination_id": PEER_NUM, "accept_repeat": True}),
+    ],
+)
+async def test_an_answer_is_an_acknowledgement(mesh_radio: MeshRadio, sender: int, destination: dict[str, Any]) -> None:
+    """The radio stops repeating a message that was answered and reports no acknowledgement for it."""
+    mesh_radio.answer = b"auto reply"
+    mesh_radio.answer_from = sender
+
+    assert await mesh_radio.client.send_text("hi", want_ack=True, **destination) is True
+
+
+async def test_an_answer_in_the_chat_is_an_acknowledgement_by_its_sender(mesh_radio: MeshRadio) -> None:
+    mesh_radio.answer = b"auto reply"
+
+    assert await mesh_radio.client.send_text_with_ack("hi", ack_timeout=0.2) == (OTHER_NUM, "NONE")
 
 
 async def test_an_error_after_a_repeat_ends_the_wait(mesh_radio: MeshRadio) -> None:

@@ -348,7 +348,8 @@ class ClientApiConnection:
         Send a packet, and with ``ack`` or ``want_response`` wait for the answer to it.
 
         With ``ack_from`` only that node can acknowledge it. The radio also acknowledges a packet itself, once it
-        hears another node repeat it. An error ends the wait whoever reports it.
+        hears another node repeat it. An answer is an acknowledgement too: the radio reports no other one after it.
+        An error ends the wait whoever reports it.
         """
         mesh_packet = mesh_pb2.MeshPacket()
         if channel_index is not None:
@@ -435,6 +436,8 @@ class ClientApiConnection:
             else:
                 self._logger.debug("Received response")
                 response_packet = packet
+                if ack_from in (None, packet.from_id):
+                    ack_packet = packet
                 if response_callback is not None:
                     try:
                         await response_callback(response_packet)
@@ -442,7 +445,7 @@ class ClientApiConnection:
                         self._logger.debug("Response callback failed", exc_info=True)
 
             awaited_packet = response_packet if want_response else ack_packet
-            if awaited_packet is None and (want_response or ack_from is not None):
+            if awaited_packet is None:
                 continue
 
             return awaited_packet
