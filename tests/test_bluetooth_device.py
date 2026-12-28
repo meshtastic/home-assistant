@@ -8,13 +8,14 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from custom_components.meshtastic.aiomeshtastic.connection import bluetooth
 from custom_components.meshtastic.aiomeshtastic.connection.bluetooth import (
     BluetoothConnection,
+    BluetoothConnectionServiceNotFoundError,
     BluetoothDeviceNotFoundError,
 )
 from custom_components.meshtastic.aiomeshtastic.connection.errors import ClientApiConnectionError
@@ -55,3 +56,20 @@ async def test_a_radio_out_of_reach_fails_the_connect_without_a_raw_client() -> 
 
     raw_client.assert_not_called()
     assert isinstance(raised.value, ClientApiConnectionError)
+
+
+@pytest.mark.parametrize("provided", [True, False], ids=["home-assistant-device", "address"])
+async def test_a_device_without_the_service_is_disconnected(*, provided: bool) -> None:
+    client = SimpleNamespace(
+        services={BluetoothConnection.BTM_SERVICE_UUID: None}, connect=AsyncMock(), disconnect=AsyncMock()
+    )
+    connection = BluetoothConnection(ADDRESS, ble_device_provider=object if provided else None)
+
+    with (
+        patch.object(bluetooth, "establish_connection", AsyncMock(return_value=client)),
+        patch.object(bluetooth, "BleakClient", return_value=client),
+        pytest.raises(BluetoothConnectionServiceNotFoundError),
+    ):
+        await connection.connect()
+
+    client.disconnect.assert_awaited_once()

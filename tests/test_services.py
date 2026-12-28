@@ -14,6 +14,8 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from custom_components.meshtastic import services
 from custom_components.meshtastic.const import DOMAIN, SERVICE_SEND_TEXT
 
+from .conftest import make_entry
+
 
 @pytest.mark.parametrize("user", [None, {}, {"longName": "Gateway"}])
 async def test_missing_gateway_user_id_allows_another_gateway_to_handle_call(
@@ -30,9 +32,11 @@ async def test_missing_gateway_user_id_allows_another_gateway_to_handle_call(
     partial_send = AsyncMock(return_value=None)
     matching_send = AsyncMock(return_value=None)
     handlers: dict[str, dict[str, Any]] = defaultdict(dict)
-    handlers["partial"][SERVICE_SEND_TEXT] = await services._build_default_handler(hass, partial_client, partial_send)
+    handlers["partial"][SERVICE_SEND_TEXT] = await services._build_default_handler(
+        hass, make_entry(), partial_client, partial_send
+    )
     handlers["matching"][SERVICE_SEND_TEXT] = await services._build_default_handler(
-        hass, matching_client, matching_send
+        hass, make_entry(), matching_client, matching_send
     )
     monkeypatch.setattr(services, "_service_handlers", handlers)
     await services.async_setup_services(hass)
@@ -64,7 +68,7 @@ async def test_gateway_selection_with_partial_and_complete_metadata(
     client = AsyncMock()
     client.async_get_own_node.return_value = gateway
     send = AsyncMock(return_value=None)
-    handler = await services._build_default_handler(hass, client, send)
+    handler = await services._build_default_handler(hass, make_entry(), client, send)
     call = ServiceCall(hass, DOMAIN, SERVICE_SEND_TEXT, {"from": from_id})
 
     result = await handler(call)

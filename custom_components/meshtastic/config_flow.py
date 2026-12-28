@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import socket
 from copy import deepcopy
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 import homeassistant.helpers.config_validation as cv
 import probatio as vol
@@ -14,6 +14,7 @@ from homeassistant import config_entries, data_entry_flow
 from homeassistant.const import CONF_PORT
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, IntegrationError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.selector import (
     SelectOptionDict,
     SelectSelector,
@@ -32,6 +33,7 @@ from .const import (
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
     CONF_CONNECTION_TYPE,
+    CONF_GATEWAY_NODE_NUM,
     CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_ADD_ANOTHER_NODE,
     CONF_OPTION_CHAT,
@@ -73,11 +75,17 @@ from .const import (
     ConfigOptionNotifyPlatformNodes,
     ConnectionType,
 )
-from .renumber import is_same_gateway, node_public_key
+from .renumber import (
+    gateway_entity_nums,
+    gateway_evidence_conflicted,
+    is_same_gateway,
+    known_gateway_node_num,
+    node_public_key,
+)
 
 if TYPE_CHECKING:
     import asyncio
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
     from typing import Any, Self
 
     from habluetooth import BluetoothServiceInfo
@@ -369,11 +377,47 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         else:
             # Checks that the device is actually unique, otherwise abort
             entry = await self.async_set_unique_id(str(gateway_node["num"]))
-            updates = (
-                self._supervisor_connection_updates(entry, gateway_node)
-                if self.source == config_entries.SOURCE_HASSIO
-                else user_input
-            )
+            # carry the confirmed gateway's key and number into the entry,
+            # as reconfigure and the Supervisor move already do: a renumber
+            # between this validation and the first setup is then proven
+            # by the key, instead of leaving the unique id stale, and the
+            # stored number survives a later renumber onto a number
+            # another entry owns as its unique id
+            self.data[CONF_GATEWAY_NODE_NUM] = gateway_node["num"]
+            if key := node_public_key(gateway_node):
+                self.data[CONF_GATEWAY_PUBLIC_KEY] = key
+            else:
+                self.data.pop(CONF_GATEWAY_PUBLIC_KEY, None)
+            if self.source == config_entries.SOURCE_HASSIO:
+                updates = self._supervisor_connection_updates(entry, gateway_node)
+            elif entry is not None:
+                # the duplicate entry is selected by unique id alone, but
+                # that number is not always the entry's strongest identity
+                # evidence: a legacy entry with no saved key can have a
+                # numeric unique id that disagrees with its sole gateway
+                # entity number, which startup and reconfigure treat as
+                # the known gateway. Binding this validated endpoint, key
+                # and number to the entry without the same continuity
+                # check would install a radio the entry's own rules do
+                # not recognize as its authoritative identity, so refuse
+                # before the duplicate flow changes identity or endpoint
+                known_num, known_key = _known_gateway_identity(self.hass, entry)
+                if not is_same_gateway(known_num, known_key, gateway_node):
+                    raise data_entry_flow.AbortFlow(reason="different_device")
+                if key and entry.data.get(CONF_GATEWAY_PUBLIC_KEY) in (None, key):
+                    # re-adding the same gateway repairs a missing saved key; a
+                    # different key at the same number never overwrites the saved one
+                    updates = {**user_input, CONF_GATEWAY_PUBLIC_KEY: key, CONF_GATEWAY_NODE_NUM: gateway_node["num"]}
+                else:
+                    updates = user_input
+            else:
+                updates = user_input
+            if (
+                entry is not None
+                and self.source != config_entries.SOURCE_HASSIO
+                and entry.data.get(CONF_CONNECTION_TYPE) != self.data[CONF_CONNECTION_TYPE]
+            ):
+                updates = {key: value for key, value in (updates or {}).items() if key not in CONNECTION_DATA_KEYS}
             self._abort_if_unique_id_configured(updates=updates)
 
             self.gateway_node = gateway_node
@@ -494,7 +538,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     def is_matching(self, other_flow: Self) -> bool:
         """Keep matching the app endpoint after the unique ID becomes the node number."""
-        return self.source == other_flow.source == config_entries.SOURCE_HASSIO and self.data == other_flow.data
+        # a flow that already validated carries the gateway's key and
+        # number in its data; the endpoint is what makes two discovery
+        # flows the same
+        identity_keys = {CONF_GATEWAY_PUBLIC_KEY, CONF_GATEWAY_NODE_NUM}
+        endpoint = {k: v for k, v in self.data.items() if k not in identity_keys}
+        other_endpoint = {k: v for k, v in other_flow.data.items() if k not in identity_keys}
+        return self.source == other_flow.source == config_entries.SOURCE_HASSIO and endpoint == other_endpoint
 
     def _supervisor_connection_updates(
         self, entry: ConfigEntry | None, gateway: Mapping[str, Any]
@@ -505,7 +555,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             # When both the number and address changed, let the user select the entry to move.
             if key and any(
                 candidate.data.get(CONF_CONNECTION_TYPE) == ConnectionType.TCP.value
-                and _known_gateway_identity(candidate)[1] == key
+                and _known_gateway_identity(self.hass, candidate)[1] == key
                 for candidate in self._async_current_entries()
             ):
                 raise data_entry_flow.AbortFlow(reason="gateway_renumbered")
@@ -513,11 +563,12 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         if entry.data.get(CONF_CONNECTION_TYPE) != ConnectionType.TCP.value:
             return None
-        known_num, known_key = _known_gateway_identity(entry)
+        known_num, known_key = _known_gateway_identity(self.hass, entry)
         if (known_key and key != known_key) or (not known_key and known_num != gateway["num"]):
             raise data_entry_flow.AbortFlow(reason="different_device")
-        # The confirmation form has no fields. Use the validated endpoint.
-        return self.data
+        # The confirmation form has no fields. Use the validated endpoint, and carry the
+        # confirmed identity into setup so a gateway swapped in afterwards is refused there.
+        return {**self.data, CONF_GATEWAY_PUBLIC_KEY: key} if key else self.data
 
     async def async_step_hassio(self, discovery_info: HassioServiceInfo) -> ConfigFlowResult:
         """Offer the TCP gateway served by a Supervisor app."""
@@ -661,9 +712,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_discovery_usb_confirm(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         assert self._usb_discovery_info is not None  # noqa: S101 - dereferenced on the next line
-        device_name = cast("str", self._usb_discovery_info.manufacturer)  # None is concatenated below as before
-        if self._usb_discovery_info.description:
-            device_name += " " + self._usb_discovery_info.description
+        names = (self._usb_discovery_info.manufacturer, self._usb_discovery_info.description)
+        device_name = " ".join(name for name in names if name) or "USB"
         title = f"{device_name} ({self._usb_discovery_info.device})"
         errors: dict[str, str] = {}
 
@@ -702,14 +752,14 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         "name": (self.nodes[node_id].get("user", {}).get("longName") or str(node_id)),
                     }
                 )
-                if user_input.get(CONF_OPTION_ADD_ANOTHER_NODE, False):
-                    return await self.async_step_node()
-
-                return await self.async_step_notify_platform()
+                if not user_input.get(CONF_OPTION_ADD_ANOTHER_NODE, False):
+                    return await self.async_step_notify_platform()
         elif load_nodes:
             _, self.nodes = await validate_input_for_connection(self.hass, self.data, no_nodes=False)
 
         schema = _build_add_node_schema(self.options, self.nodes)
+        if not schema.schema:
+            return await self.async_step_notify_platform()
         return self.async_show_form(step_id="node", data_schema=schema, errors=errors)
 
     async def async_step_notify_platform(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
@@ -809,12 +859,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         entry = self._get_reconfigure_entry()
         errors: dict[str, str] = {}
         if user_input is not None:
+            known_before = _known_gateway_identity(self.hass, entry)
             # stale keys of the previous connection type must not survive a switch
-            new_data = {k: v for k, v in entry.data.items() if k not in CONNECTION_DATA_KEYS}
-            new_data |= {CONF_CONNECTION_TYPE: connection_type.value, **user_input}
+            validation_data = {k: v for k, v in entry.data.items() if k not in CONNECTION_DATA_KEYS}
+            validation_data |= {CONF_CONNECTION_TYPE: connection_type.value, **user_input}
             try:
                 # the entry's own client may hold the only API connection, so this can fail until it is released
-                gateway_node, _ = await validate_input_for_connection(self.hass, new_data, no_nodes=True)
+                gateway_node, _ = await validate_input_for_connection(self.hass, validation_data, no_nodes=True)
                 if not gateway_node.get("num"):
                     raise CannotConnectError  # noqa: TRY301
             except CannotConnectError:
@@ -823,10 +874,49 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 _LOGGER.warning("Unexpected exception", exc_info=True)
                 errors["base"] = "unknown"
             else:
-                known_num, known_key = _known_gateway_identity(entry)
-                if not is_same_gateway(known_num, known_key, gateway_node):
+                # the authoritative identity and the entry data it is
+                # written into are taken together here, at the final
+                # decision, not copied before the validation wait: the
+                # running client can learn a key, or prove a renumber,
+                # while validation is in flight, and a write built from
+                # the earlier copy would drop the learned key or restore
+                # the retired number over the confirmed one. An endpoint
+                # result read before such a change is stale evidence for
+                # the new identity, so when the known identity moved
+                # during the wait the result must also sit at the number
+                # now known, not merely carry its key from before the
+                # renumber; a key learned at the same number still
+                # confirms a keyless result there, and the rebuilt data
+                # below keeps that key
+                known_num, known_key = _known_gateway_identity(self.hass, entry)
+                if not is_same_gateway(known_num, known_key, gateway_node) or (
+                    (known_num, known_key) != known_before
+                    and known_num is not None
+                    and gateway_node["num"] != known_num
+                ):
                     return self.async_abort(reason="different_device")
-                return self.async_update_reload_and_abort(entry, data=new_data)
+                new_data = {k: v for k, v in entry.data.items() if k not in CONNECTION_DATA_KEYS}
+                new_data |= {CONF_CONNECTION_TYPE: connection_type.value, **user_input}
+                # carry the confirmed identity into setup, as the Supervisor
+                # move does: the key, the number stored with the entry, and
+                # the number as the unique id, so a legacy or stale unique
+                # id is repaired by the confirmation itself instead of
+                # leaving the reload setup to judge a keyless gateway
+                # against no number, or the wrong one. The stored number
+                # is written even when another entry owns the number as
+                # its unique id and this entry's unique id cannot move:
+                # the explicit confirmation still wins over historical
+                # gateway entities on the next load
+                new_data[CONF_GATEWAY_NODE_NUM] = gateway_node["num"]
+                if key := node_public_key(gateway_node):
+                    new_data[CONF_GATEWAY_PUBLIC_KEY] = key
+                unique_id = str(gateway_node["num"])
+                if any(
+                    other.entry_id != entry.entry_id and other.unique_id == unique_id
+                    for other in self._async_current_entries(include_ignore=True)
+                ):
+                    return self.async_update_reload_and_abort(entry, data=new_data)
+                return self.async_update_reload_and_abort(entry, data=new_data, unique_id=unique_id)
 
         return self.async_show_form(
             step_id=step_id,
@@ -835,24 +925,79 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
 
-def _known_gateway_identity(entry: ConfigEntry) -> tuple[int | None, str | None]:
-    """Return the gateway node number and public key last seen by the entry, where known."""
+def _known_gateway_identity(hass: HomeAssistant, entry: ConfigEntry) -> tuple[int | None, str | None]:
+    """
+    Return the gateway node number and public key the entry can prove, where known.
+
+    The live runtime gateway only counts when persisted evidence proves it:
+    its key matches the saved key at a number the persisted evidence does
+    not contradict, it sits at the known number, or nothing was expected
+    yet and it is the first gateway. The runtime gateway is the snapshot
+    setup captured, so after a same-key renumber pin, or a reconfigure
+    confirming a new number while the entry stays loaded, its key can
+    match the saved key at the retired number: proving identity from
+    that key alone would refuse the original radio keyless at its
+    confirmed number, and let a keyless radio at the retired number
+    overwrite the confirmed number and unique id. An unproven load (a
+    keyed gateway while gateway entities conflict with no saved key to
+    match, or at a different number than the known one) must not become
+    the known identity here either, or reconfigure would match it
+    against itself and persist its number and key, locking the proven
+    gateway out.
+    """
+    # a legacy or stale unique id is not the only trace: the gateway's
+    # entities and device carry the number it last reported at setup
+    persisted_num = known_gateway_node_num(hass, entry)
+    saved_key = entry.data.get(CONF_GATEWAY_PUBLIC_KEY)
+    entity_nums = gateway_entity_nums(
+        entry.entry_id,
+        (e.unique_id for e in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id)),
+    )
+    evidence_conflicted = gateway_evidence_conflicted(entity_nums, persisted_num)
     runtime_data = getattr(entry, "runtime_data", None)
     live_node = runtime_data.gateway_node if runtime_data else None
-    known_num = live_node.get("num") if live_node else None
-    if known_num is None and entry.unique_id and entry.unique_id.isdigit():
-        known_num = int(entry.unique_id)
-    known_key = node_public_key(live_node) or entry.data.get(CONF_GATEWAY_PUBLIC_KEY)
-    if known_key is None:
+    live_num = live_node.get("num") if live_node else None
+    live_key = node_public_key(live_node)
+    live_proven = live_num is not None and (
+        (saved_key is not None and live_key == saved_key and persisted_num in (None, live_num))
+        or (saved_key is not None and not live_key and not evidence_conflicted and persisted_num in (None, live_num))
+        or (saved_key is None and persisted_num is not None and live_num == persisted_num)
+        or (saved_key is None and persisted_num is None and not evidence_conflicted)
+    )
+    if live_proven:
+        return live_num, live_key or saved_key
+    known_key = saved_key
+    if known_key is None and persisted_num is not None:
         known_key = next(
-            (el.get("public_key") for el in entry.options.get(CONF_OPTION_FILTER_NODES, []) if el["id"] == known_num),
+            (
+                el.get("public_key")
+                for el in entry.options.get(CONF_OPTION_FILTER_NODES, [])
+                if el["id"] == persisted_num
+            ),
             None,
         )
-    return known_num, known_key
+    return persisted_num, known_key
 
 
 class CannotConnectError(HomeAssistantError):
     pass
+
+
+def _find_picked_node(picked: dict[str, Any], nodes: Mapping[int, Mapping[str, Any]]) -> dict[str, Any] | None:
+    """Return the options entry for a picked node, or None if the radio lists no node or another one there."""
+    node = nodes.get(picked["id"])
+    if node is None:
+        return None
+    key, picked_key = node_public_key(node), picked.get("public_key")
+    if key and picked_key and key != picked_key:
+        return None
+    name = node.get("user", {}).get("longName") or str(picked["id"])
+    return {**picked, "name": name} | ({"public_key": key} if key else {})
+
+
+def _node_keys(nodes: Iterable[Mapping[str, Any]]) -> set[str]:
+    """Return the known public keys of the given options entries."""
+    return {el["public_key"] for el in nodes if el.get("public_key")}
 
 
 class OptionsFlowHandler(config_entries.OptionsFlow):
@@ -860,10 +1005,48 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         """Initialize options flow."""
         self.options: dict[str, Any] = {}
         self.nodes: Mapping[int, Mapping[str, Any]] | None = None
+        self.saved_nodes: dict[int, dict[str, Any]] = {}
+        self.picked_nodes: dict[int, dict[str, Any]] = {}
 
-    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:  # noqa: PLR0912
+    def _use_saved_nodes(self) -> None:
+        """Start from the saved selection, which setup may change while the form is open."""
+        nodes = deepcopy(list(self.config_entry.options.get(CONF_OPTION_FILTER_NODES, [])))
+        self.options = {**self.options, CONF_OPTION_FILTER_NODES: nodes}
+        self.saved_nodes = {el["id"]: el for el in nodes}
+
+    def _use_node_edits(
+        self,
+        previous_nodes: Mapping[int, dict[str, Any]],
+        kept: Mapping[int, dict[str, Any]],
+        dropped: list[dict[str, Any]],
+        picked: Mapping[int, dict[str, Any]],
+    ) -> None:
+        """Apply the nodes kept, dropped and picked in the form to the nodes saved now."""
+        self._use_saved_nodes()
+        dropped_ids = {el["id"] for el in dropped}
+        dropped_keys = _node_keys(dropped) - _node_keys(kept.values()) - _node_keys(picked.values())
+        added_elsewhere = {
+            node_id: el
+            for node_id, el in self.saved_nodes.items()
+            if node_id not in previous_nodes and node_id not in dropped_ids and el.get("public_key") not in dropped_keys
+        }
+        self.picked_nodes = {
+            node_id: el
+            for node_id, el in picked.items()
+            if node_id not in added_elsewhere and el.get("public_key") not in _node_keys(added_elsewhere.values())
+        }
+        self.options[CONF_OPTION_FILTER_NODES] = [
+            el
+            for node_id, el in self.saved_nodes.items()
+            if node_id not in self.picked_nodes and (node_id in kept or node_id in added_elsewhere)
+        ] + list(self.picked_nodes.values())
+
+    async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Edit selected nodes and gateway options using available node metadata."""
         errors: dict[str, str] = {}
+        if CONF_OPTION_FILTER_NODES not in self.options:
+            self._use_saved_nodes()
+        previous_options, previous_nodes, previous_picks = self.options, self.saved_nodes, self.picked_nodes
 
         # runtime_data is unset on an entry that never loaded, and None after a failed setup
         runtime_data = getattr(self.config_entry, "runtime_data", None)
@@ -884,65 +1067,44 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
 
         assert self.nodes is not None  # noqa: S101 - dereferenced below; errors is set whenever it stayed None
 
-        current_filter_node_option = (
-            self.options[CONF_OPTION_FILTER_NODES]
-            if CONF_OPTION_FILTER_NODES in self.options
-            else self.config_entry.options[CONF_OPTION_FILTER_NODES]
-        )
         all_nodes = {str(k): v.get("user", {}).get("longName") or str(k) for k, v in self.nodes.items()}
-        already_selected_node_ids = [el["id"] for el in current_filter_node_option]
 
         if user_input is not None:
-            new_data = {}
-            updated_filter_node_option = deepcopy(current_filter_node_option)
-
-            removed_node_ids = [
-                node_id
-                for node_id in already_selected_node_ids
-                if str(node_id) not in user_input[CONF_OPTION_FILTER_NODES]
+            selected = {int(node_id) for node_id in user_input[CONF_OPTION_FILTER_NODES]}
+            picks = {node_id: el for node_id, el in previous_picks.items() if node_id in selected}
+            if new_node_id := int(user_input.get(CONF_OPTION_NODE) or 0):
+                picks[new_node_id] = {"id": new_node_id}
+            picked = {node_id: el for node_id, pick in picks.items() if (el := _find_picked_node(pick, self.nodes))}
+            kept = {k: el for k, el in previous_nodes.items() if k in selected and k not in picks}
+            picked_keys = _node_keys(picks.values())
+            dropped = [
+                *(el for k, el in previous_nodes.items() if k not in kept and el.get("public_key") not in picked_keys),
+                *(el for node_id, el in previous_picks.items() if node_id not in picks),
             ]
-            for node_id in removed_node_ids:
-                updated_filter_node_option = [e for e in updated_filter_node_option if e["id"] != node_id]
 
-            if user_input.get(CONF_OPTION_NODE):
-                # Add the new node
-                updated_filter_node_option.append(
-                    {
-                        "id": int(user_input[CONF_OPTION_NODE]),
-                        "name": (
-                            self.nodes[int(user_input[CONF_OPTION_NODE])].get("user", {}).get("longName")
-                            or str(user_input[CONF_OPTION_NODE])
-                        ),
-                    }
-                )
+            add_another_node = user_input.get(CONF_OPTION_ADD_ANOTHER_NODE, False)
+            if not add_another_node and not await validate_tcp_proxy_port(self.hass, self.config_entry, user_input):
+                errors["base"] = "option_invalid"
+                errors["tcp_proxy"] = "port_in_use"
+            if len(picked) < len(picks):
+                errors["base"] = "invalid_node"
 
-            if user_input.get(CONF_OPTION_ADD_ANOTHER_NODE, False):
-                self.options[CONF_OPTION_FILTER_NODES] = updated_filter_node_option
-                return await self.async_step_init()
-            new_data[CONF_OPTION_FILTER_NODES] = updated_filter_node_option
+            sections = (
+                CONF_OPTION_NOTIFY_PLATFORM,
+                CONF_OPTION_WEB_CLIENT,
+                CONF_OPTION_TCP_PROXY,
+                CONF_OPTION_CHAT,
+            )
+            self.options = {**previous_options, **{key: user_input[key] for key in sections if key in user_input}}
 
-            if CONF_OPTION_NOTIFY_PLATFORM in user_input:
-                new_data[CONF_OPTION_NOTIFY_PLATFORM] = user_input[CONF_OPTION_NOTIFY_PLATFORM]
+            self._use_node_edits(previous_nodes, kept, dropped, picked)
+            if self.saved_nodes.keys() != previous_nodes.keys():
+                errors["base"] = "nodes_changed"
 
-            if CONF_OPTION_WEB_CLIENT in user_input:
-                new_data[CONF_OPTION_WEB_CLIENT] = user_input[CONF_OPTION_WEB_CLIENT]
+            if not errors and not add_another_node:
+                return self.async_create_entry(title="", data=self.options)
 
-            if CONF_OPTION_CHAT in user_input:
-                new_data[CONF_OPTION_CHAT] = user_input[CONF_OPTION_CHAT]
-
-            if CONF_OPTION_TCP_PROXY in user_input:
-                if not await validate_tcp_proxy_port(self.hass, self.config_entry, user_input):
-                    errors["base"] = "option_invalid"
-                    errors["tcp_proxy"] = "port_in_use"
-                else:
-                    new_data[CONF_OPTION_TCP_PROXY] = user_input[CONF_OPTION_TCP_PROXY]
-
-            if not errors:
-                return self.async_create_entry(
-                    title="",
-                    data=new_data,
-                )
-
+        already_selected_node_ids = [el["id"] for el in self.options[CONF_OPTION_FILTER_NODES]]
         selected_nodes = {
             str(node_id): all_nodes.get(str(node_id), f"Unknown (id: {node_id})")
             for node_id in already_selected_node_ids
@@ -974,7 +1136,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     selected_nodes
                 ),
                 **_build_add_node_schema(
-                    self.options if CONF_OPTION_FILTER_NODES in self.options else self.config_entry.options,
+                    self.options,
                     self.nodes,
                     node_selection_required=False,
                 ).schema,
@@ -985,7 +1147,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     _build_meshtastic_web_schema(webclient_options), {"collapsed": True}
                 ),
                 vol.Required(CONF_OPTION_TCP_PROXY): data_entry_flow.section(
-                    _build_meshtastic_tcp_schema(tcp_proxy_options), {"collapsed": "tcp_proxy" in errors}
+                    _build_meshtastic_tcp_schema(tcp_proxy_options), {"collapsed": "tcp_proxy" not in errors}
                 ),
                 vol.Required(CONF_OPTION_CHAT): data_entry_flow.section(
                     _build_chat_schema(chat_options), {"collapsed": True}

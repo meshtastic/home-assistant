@@ -55,7 +55,7 @@ Home Assistant includes the Marketplace (**Settings** > **Marketplace**), which 
 ### Manual
 1. Using the tool of choice open the directory (folder) for your HA configuration (where you find `configuration.yaml`).
 2. If you do not have a `custom_components` directory (folder) there, you need to create it.
-3. In the `custom_components` directory (folder) create a new folder called `homeassistant-meshtastic`.
+3. In the `custom_components` directory (folder) create a new folder called `meshtastic`.
 4. Download _all_ the files from the `custom_components/meshtastic/` directory (folder) in this repository.
 5. Place the files you downloaded in the new directory (folder) you created.
 6. Restart Home Assistant
@@ -64,7 +64,7 @@ Home Assistant includes the Marketplace (**Settings** > **Marketplace**), which 
 
 ### Configuration is done in the UI
 
-To change how a gateway is reached (a new IP address, serial port or Bluetooth address), open the integration, choose the entry's menu and select **Reconfigure**. Devices, entities and automations are kept. The new connection must reach the same radio: it is matched by public key, or by node number when a key is missing, and a different radio is rejected. A radio accepts one API client at a time, so a new address on the same radio can only be validated once the old connection is gone.
+To change how a gateway is reached (a new IP address, serial port or Bluetooth address), open the integration, choose the entry's menu and select **Reconfigure**. Devices, entities and automations are kept. The new connection must reach the same radio: it is matched by public key, or by node number when a key is missing, and a different radio is rejected. A radio accepts one API client at a time, so a new address on the same radio can only be validated once the old connection is gone. The same check runs on every reconnect and at startup, with the identity the entry expects: a radio reporting a different public key than the expected key is refused, and a radio reporting no public key at a different node number than the known number is refused; the integration disconnects from it and the entry stays unavailable instead of following it, until the original radio is back and the entry is reloaded. A gateway reporting no public key at the known node number still loads, and when a key is expected but no number is known yet, a keyless gateway loads and the first number it is observed at is stored with the entry and pinned for later reconnects, so a keyless gateway at a different number is refused afterwards. When no key is expected yet, the first keyed gateway at the known number (or the first gateway of all) has its key stored with the entry, so a reload verifies the same key the live connection enforced. The known number and key are kept with the entry from setup and reconfigure on; an older entry without them recovers the number from its gateway entities or device, and an accepted setup or reconfigure repairs the stored identity instead of leaving it absent or stale. If an older entry's gateway entities sit at two different numbers and nothing else resolves them, neither number is trusted: a gateway reporting no public key is refused at either number, a keyed gateway that does connect does not have its number or key stored or pinned as the entry's identity and its arrival does not remove the other number's device or entities, reconfigure cannot adopt it, and only a gateway whose public key matches the stored key repairs the entry. A gateway that loads without proving it is this entry's — a keyed gateway at a different number than the known number, with no stored key to judge it by, say — likewise has neither its number nor its key stored, no gateway, channel or direct-message entities or devices are created for it at a new gateway number (entities already standing at its number are re-added, and any missing ones completed), and existing devices are not rewired to point at it, so its arrival cannot become the entry's identity or lock the known gateway out. A renumber followed only because the gateway sits at the number its own key derives, with no earlier key to match it against, is not proof either: devices and entities follow as they always have, but that key and number are not stored as the entry's identity. A renumber the stored key does prove, including one seen on a reconnect, is stored, so a later keyless reload is judged against the number the gateway actually moved to.
 
 <!---->
 
@@ -131,6 +131,16 @@ peer names do not accumulate in history.
 The gateway entity carries the radio's config as attributes, and each channel entity its settings. Fields
 the Meshtastic protobufs mark sensitive (passwords, PINs, private and channel keys) are left out, since
 attributes reach the recorder, backups and every API client.
+
+A channel entity stands for one channel, identified by its name and key. Messages sent through it follow the channel when
+it moves to another slot on the radio, and fail when the channel is gone. They are sent by the gateway the entity
+belongs to, unless you choose another one, which then needs to have the same channel. Between gateways the name and key
+in effect count: a secondary channel without a key uses that of the primary channel, and a channel without a name is
+named after the modem preset. A renamed channel or one with a
+new key keeps its entity as long as it stays in its slot and only one of the two changes. Without a name, only the
+primary channel can get a new key. The entity's attributes, its logbook and the messages it receives change with the
+channel after a reload or restart of the integration. When the channel is gone by then and another one has its slot, the
+old entity is removed and the other channel gets its own; automations using the old one need to point at a new one.
 
 The integration is classified as `local_push`: Home Assistant is notified as soon as new state is available.
 Polling is only a fallback should the push mechanism stop working.
@@ -206,13 +216,14 @@ channel broadcast; the channel index is the gateway's own.
 
 `position` and `telemetry` events also put `node_info: {name: <long name>}` in the envelope.
 Decoded protobuf messages use the protobuf JSON names (`longName`, `geofenceRadius`), so fields left at
-their default are omitted.
+their default are omitted. A node event for a full node record is the exception: it always has `viaMqtt`. Its
+`snr` can still be missing when it is 0 dB. An announcement heard over the air has only `num` and `user`.
 
 On text messages, `hop_start` minus `hop_limit` is the number of hops the message took, when the sender
 set `hop_start` (it is 0 otherwise). `rx_snr` and `rx_rssi` are as measured by the gateway, `via_mqtt` is true
 when the message came in over MQTT, and `xeddsa_signed` is true only when firmware verified the sender's
 signature. `reply_id` is the `message_id` the message replies to, or empty, and `is_reaction` is true when
-the message is an emoji reaction to that message. `store_forward` is true when the message is a Store & Forward replay of a message the gateway missed; its `message_id` is the original packet id. A replay still fires this flagged event (so Mesh Chat, the logbook and listeners that opt in see it), but it does not fire the device triggers, so an old message cannot run an automation. Deduplication is in memory only: a message already received since the gateway entry started is not fired again when it is replayed, but after a restart or entry reload the same replay can fire again, still flagged. `beacon` holds `message` and, when offered, `offerChannel`, `offerRegion`, `offerPreset` and
+the message is an emoji reaction to that message. `store_forward` is true when the message is a Store & Forward replay of a message the gateway missed; its `message_id` is the original packet id. A replay still fires this flagged event (so Mesh Chat and the logbook see it), but it does not fire the device triggers, so an old message cannot run an automation through a device trigger. That replay guard applies to device triggers only: an automation listening directly to `meshtastic_api_text_message` still receives replays, so filter on `store_forward: false` in the trigger's `event_data.data` (as in the echo examples below) if it should only react to live messages. Deduplication is in memory only: a message already received since the gateway entry started is not fired again when it is replayed, but after a restart or entry reload the same replay can fire again, still flagged. `beacon` holds `message` and, when offered, `offerChannel`, `offerRegion`, `offerPreset` and
 `offerFrequencySlot`.
 
 #### Examples
@@ -311,6 +322,7 @@ the message is an emoji reaction to that message. `store_forward` is true when t
           node:
           channel: 0
         gateway: 3771721320
+        store_forward: false
   conditions: []
   actions:
   - delay:
@@ -334,6 +346,7 @@ the message is an emoji reaction to that message. `store_forward` is true when t
           node: 3771721320
           channel:
         gateway: 3771721320
+        store_forward: false
   conditions: []
   actions:
   - delay:
@@ -357,7 +370,7 @@ To do this, create a new Home Assistant automation that triggers on "Manual Even
 trigger:
   event:
     event_type: meshtastic_api_text_message
-    event_data:
+    data:
       data:
         from: 1127918844
         to:
@@ -373,6 +386,7 @@ trigger:
         xeddsa_signed: true
         reply_id: null
         is_reaction: false
+        store_forward: false
       message_id: 2834221771
 ```
 
@@ -509,7 +523,9 @@ for the average user.
 In order to enable manual interaction with gateway nodes and because of the limitation of meshtastic firmware
 that only allows one single connection, this integration offers a workaround by exposing a meshtastic client http api
 for each configured gateway. The bundled meshtastic web client can then be connected
-to this integration directly and the integration will act as a proxy.
+to this integration directly and the integration will act as a proxy. Disconnecting a web client tab does
+not disconnect the gateway; the gateway connection stays up for Home Assistant and everyone else. Tabs
+sharing one web client link share its session, which ends on its own once it stops polling.
 
 This also has the added benefit that it allows you to connect to meshtastic devices via the web client
 that are not connected via TCP (like serial or bluetooth) or don't support TCP at all (e.g. nRF based nodes).
@@ -695,7 +711,8 @@ channel list gets a **+** to create a channel in a free slot.
   shared on the channel.
 - Edit: rename, change the key, the MQTT flags or the position precision; disable a secondary channel (the stored
   history stays). Every change is summarised in a confirmation dialog before it is sent, and the gateway applies it
-  immediately without a reboot.
+  immediately without a reboot. If the slot holds a different channel by then, nothing is changed and you are asked
+  to open the channel again.
 - The primary channel can be renamed and its flags changed, but its key and role stay as they are: a wrong primary
   key cuts the gateway off the mesh, so that change is left to the Meshtastic app on the device.
 - Share: the QR code and link contain the channel settings including the key, in the same format the Meshtastic
@@ -762,13 +779,14 @@ data:
 Every message sent through the chat (from the panel or the action) fires a `meshtastic_chat_message_sent` event once
 its delivery is settled, with the target, the text, the applied name prefix, the `sent_by` label and the status.
 Together with the `meshtastic_api_text_message` event for received messages this is all that is needed to mirror a
-channel to another chat:
+channel to another chat. Channel numbers are per gateway, so filter on the node number of the gateway as well:
 
 ```yaml
 triggers:
   - trigger: event
     event_type: meshtastic_chat_message_sent
     event_data:
+      gateway: 3771721320
       to:
         channel: 1
 actions:

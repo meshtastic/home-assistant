@@ -5,6 +5,7 @@
 # SPDX-License-Identifier: MIT
 
 import asyncio
+import base64
 import contextlib
 import copy
 import datetime as dt
@@ -16,7 +17,7 @@ import time
 import zoneinfo
 from collections import defaultdict, deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Mapping, MutableMapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 from types import MappingProxyType, TracebackType
@@ -45,8 +46,8 @@ from .connection import (
     ClientApiNotConnectedError,
 )
 from .const import LOGGER, UNDEFINED
-from .errors import MeshInterfaceRequestError, MeshRoutingError, MeshtasticError
-from .packet import DatabaseNodeInfoPacket, FullNodeInfoPacket, Packet
+from .errors import MeshGatewayIdentityError, MeshInterfaceRequestError, MeshRoutingError, MeshtasticError
+from .packet import DatabaseNodeInfoPacket, FullNodeInfoPacket, Packet, node_info_defaults
 from .protobuf import (
     admin_pb2,
     channel_pb2,
@@ -213,6 +214,29 @@ def _read_tzif(zone: str) -> bytes:
 _RESTART_TIMERS = {"reboot_seconds": "reboot", "reboot_ota_seconds": "reboot", "shutdown_seconds": "shutdown"}
 
 
+@dataclass
+class _StagedReconnectExchange:
+    """
+    One reconnect config exchange, staged until it completes.
+
+    The gateway identity is tracked as packets arrive instead of rescanning
+    the whole staged exchange for every packet: only my_info and node
+    records can change it, and a gateway record can arrive before my_info
+    names the gateway, so the latest key seen for each node is kept. The
+    mismatch verdict is rejudged only when one of those packets changes the
+    identified gateway.
+    """
+
+    packets: list[mesh_pb2.FromRadio] = field(default_factory=list)
+    my_node_num: int | None = None
+    node_keys: dict[int, str | None] = field(default_factory=dict)
+    identity_mismatched: bool = False
+    # the expected-identity version the verdict was judged against, so a
+    # confirmation landing mid-exchange is rejudged on the next packet, or
+    # when the exchange fails before another packet arrives
+    identity_version: int = -1
+
+
 class MeshInterface:
     PKC_CHANNEL_INDEX = 8
     MAX_HOP_LIMIT = 7
@@ -220,7 +244,7 @@ class MeshInterface:
     BROADCAST_NUM: int = 0xFFFFFFFF
     BROADCAST_ADDR = "^all"
 
-    def __init__(  # noqa: PLR0913
+    def __init__(  # noqa: PLR0913, PLR0915
         self,
         connection: "ClientApiConnection",
         *,
@@ -231,6 +255,11 @@ class MeshInterface:
         acknowledgement_timeout: dt.timedelta | None = None,
         response_timeout: dt.timedelta | None = None,
         enable_mqtt_proxy: bool = True,
+        expected_gateway_public_key: str | None = None,
+        expected_gateway_node_num: int | None = None,
+        gateway_identity_conflicted: bool = False,
+        on_gateway_key_learned: Callable[[str], None] | None = None,
+        on_gateway_identity_pinned: Callable[[int, str | None], None] | None = None,
     ) -> None:
         """Initialize radio state, packet listeners, and optional MQTT proxy lifecycle state."""
         self._logger = LOGGER.getChild(self.__class__.__name__)
@@ -253,6 +282,36 @@ class MeshInterface:
         self._connected_node_module_config = localonly_pb2.LocalModuleConfig()
 
         self._connected_node_ready = asyncio.Event()
+        # The gateway identity this interface may activate: a saved public key and the
+        # known node number are passed in. The key outranks the number, so a same-key
+        # renumber still activates; a gateway reporting no key falls back to the number,
+        # so a keyless replacement at a different number is refused while a keyless
+        # gateway at the known number loads as it always has. Only a proven gateway
+        # pins identity: one matching the saved key, one at the known number, or the
+        # first gateway when nothing is expected yet. A key learned from a proven
+        # gateway is reported through on_gateway_key_learned so it can be persisted
+        # with the entry instead of living only here, where a reload would forget it
+        # and attach a replacement this interface would have refused. A keyed gateway
+        # nothing proves (a different number with no saved key, or conflicted
+        # persisted evidence with no saved key to match) still loads, as a renumber
+        # cannot be told from a replacement there, but pins nothing: its arrival
+        # must not become proof that locks the other gateway out. Conflicted
+        # evidence (gateway entities at two numbers, nothing resolving them) proves
+        # neither number, so a keyless gateway is refused while it stands; a keyed
+        # gateway matching the saved key still activates and pins its number, and
+        # later keyless reconnects are judged against that pin. A keyless gateway
+        # with a saved key but no known number loads and pins the first number it
+        # is observed at, in memory only.
+        self._expected_gateway_public_key = expected_gateway_public_key or None
+        self._expected_gateway_node_num = expected_gateway_node_num
+        self._gateway_identity_conflicted = gateway_identity_conflicted
+        self._on_gateway_key_learned = on_gateway_key_learned
+        self._on_gateway_identity_pinned = on_gateway_identity_pinned
+        self._gateway_identity_version = 0
+        self._identity_refused = asyncio.Event()
+        # pulsed when a held outgoing write may proceed: identity confirmed,
+        # refused, or the interface stopping
+        self._identity_confirmation = asyncio.Condition()
 
         self._heartbeat_interval_s = 600 if heartbeat_interval is None else heartbeat_interval.total_seconds()
 
@@ -260,6 +319,31 @@ class MeshInterface:
         self._response_timeout = 60.0 if response_timeout is None else response_timeout.total_seconds()
 
         self._node_database: dict[int, dict[str, Any]] = {}
+        # set while a startup exchange rebuilds the snapshot _start_config
+        # cleared: the packet loop applies its records live, so until that
+        # exchange completes the node database and gateway fields are an
+        # unconfirmed partial. A staged reconnect committing over it must
+        # discard the partial instead of merging into it, or a peer only the
+        # interrupted exchange reported would survive the completed retry.
+        # A reconnect over a confirmed snapshot leaves this clear and merges,
+        # preserving the records it already holds.
+        self._config_snapshot_unconfirmed = False
+        # fields live mesh traffic set while the snapshot is unconfirmed, by
+        # node number. A mesh packet is not exchange state, so the reconnect
+        # discard above must keep these and drop only what the interrupted
+        # exchange itself reported, or a peer heard live during it would
+        # vanish until it announced again. Only the fields each live packet
+        # actually set are kept, never the whole record it touched: a text
+        # updating receipt time must not carry the dump's position along
+        # and publish it as current. The dict is cleared whenever the
+        # snapshot is confirmed or rebuilt again. The key of the peer that
+        # sent the saved fields is captured alongside them, when they are
+        # saved: the database record at that number can be overwritten
+        # afterwards, by a later record from the same interrupted exchange,
+        # and comparing against that record at the reconnect would discard
+        # the original sender's fields even when the retry confirms it.
+        self._unconfirmed_live_nodes: dict[int, dict[str, Any]] = {}
+        self._unconfirmed_live_node_keys: dict[int, str] = {}
         self._queue: asyncio.Queue = asyncio.Queue()
 
         self._processing_tasks: set[asyncio.Task] = set()
@@ -328,7 +412,7 @@ class MeshInterface:
 
         async def wrapper(node: MeshNode, source: Packet) -> None:
             if as_dict:
-                await callback(node, json_format.MessageToDict(source.app_payload))
+                await callback(node, source.as_dict())
             elif as_packet:
                 await callback(node, source)
             else:
@@ -360,6 +444,233 @@ class MeshInterface:
                 listener(state)
             except Exception:
                 self._logger.exception("Connection state listener failed")
+
+    @property
+    def identity_refused(self) -> bool:
+        """Whether a different gateway was refused; terminal for this interface."""
+        return self._identity_refused.is_set()
+
+    @property
+    def gateway_identity_version(self) -> int:
+        """Version of the expected gateway identity; bumps whenever the pin changes."""
+        return self._gateway_identity_version
+
+    @property
+    def expected_gateway_identity(self) -> tuple[int | None, str | None]:
+        """The (node number, public key) reconnects are currently judged against."""
+        return self._expected_gateway_node_num, self._expected_gateway_public_key
+
+    def _has_expected_gateway_identity(self) -> bool:
+        # conflicted persisted evidence is an expected identity too: something
+        # must be proven, even though no single number or key is known yet
+        return (
+            self._expected_gateway_public_key is not None
+            or self._expected_gateway_node_num is not None
+            or self._gateway_identity_conflicted
+        )
+
+    def _gateway_identity_matches(self, connected_num: int | None, connected_key: str | None, *, pin: bool) -> bool:
+        if connected_num is None:
+            # a completed exchange that never identified the gateway (no
+            # my_info) satisfies no expected identity, key or number alike
+            return not self._has_expected_gateway_identity()
+        # proven is stricter than matches: a gateway nothing expected proves
+        # still loads where a renumber cannot be told from a replacement, but
+        # only a proven gateway may pin identity for later reconnects
+        proven = False
+        if connected_key and self._expected_gateway_public_key:
+            # the key survives a renumber, so it outranks the node number
+            matches = connected_key == self._expected_gateway_public_key
+            proven = matches
+        elif connected_key:
+            # no saved key to judge against, so a keyed gateway loads; it is
+            # proven only at the known number, or as the first gateway when
+            # no number is known and the evidence does not conflict. At a
+            # different number, or while conflicted, it pins nothing.
+            matches = True
+            proven = not self._gateway_identity_conflicted and (
+                self._expected_gateway_node_num is None or connected_num == self._expected_gateway_node_num
+            )
+        elif self._expected_gateway_node_num is not None:
+            # no key reported: fall back to the known node number
+            matches = connected_num == self._expected_gateway_node_num
+            proven = matches
+        else:
+            # keyless with no known number either: nothing to compare, as on
+            # first setup, unless the persisted evidence conflicts between
+            # two numbers and proves neither. A keyed gateway that matched
+            # the saved key above pins its number, so a later keyless
+            # reconnect is judged against that pin instead of the conflict.
+            matches = not self._gateway_identity_conflicted
+        if matches and pin:
+            expected_before = (
+                self._expected_gateway_public_key,
+                self._expected_gateway_node_num,
+                self._gateway_identity_conflicted,
+            )
+            if proven:
+                # follow a same-key renumber, so a later keyless reconnect is
+                # judged against the number the gateway actually moved to
+                self._expected_gateway_node_num = connected_num
+                self._gateway_identity_conflicted = False
+                if connected_key and self._expected_gateway_public_key is None:
+                    self._expected_gateway_public_key = connected_key
+                    if self._on_gateway_key_learned is not None:
+                        try:
+                            self._on_gateway_key_learned(connected_key)
+                        except Exception:
+                            self._logger.warning("Could not persist the learned gateway key", exc_info=True)
+            elif not connected_key and self._expected_gateway_node_num is None:
+                # a keyless gateway with a saved key but no known number, or
+                # the first gateway of all: pin the first number observed,
+                # in memory only, so a later keyless swap is still refused
+                self._expected_gateway_node_num = connected_num
+            if expected_before != (
+                self._expected_gateway_public_key,
+                self._expected_gateway_node_num,
+                self._gateway_identity_conflicted,
+            ):
+                self._gateway_identity_version += 1
+                self._report_pinned_gateway_identity(proven=proven)
+        return matches
+
+    def _report_pinned_gateway_identity(self, *, proven: bool) -> None:
+        # a proven pin (a same-key renumber, say) must reach the entry, or
+        # a reload judges a keyless gateway against the stale number this
+        # interface already moved past
+        if not proven or self._expected_gateway_node_num is None or self._on_gateway_identity_pinned is None:
+            return
+        try:
+            self._on_gateway_identity_pinned(self._expected_gateway_node_num, self._expected_gateway_public_key)
+        except Exception:
+            self._logger.warning("Could not persist the pinned gateway identity", exc_info=True)
+
+    def confirm_gateway_identity(self, node_num: int, public_key: str | None) -> None:
+        """
+        Adopt an identity entry setup proved from persisted evidence.
+
+        Setup can prove a renumber the interface alone cannot (the old
+        gateway's key in the node DB, its canonical number), and persists
+        that identity with the entry; the interface must then judge
+        reconnects against it instead of the stale number it started with.
+        """
+        expected_before = (
+            self._expected_gateway_public_key,
+            self._expected_gateway_node_num,
+            self._gateway_identity_conflicted,
+        )
+        self._expected_gateway_node_num = node_num
+        if public_key:
+            self._expected_gateway_public_key = public_key
+        self._gateway_identity_conflicted = False
+        if expected_before != (
+            self._expected_gateway_public_key,
+            self._expected_gateway_node_num,
+            self._gateway_identity_conflicted,
+        ):
+            self._gateway_identity_version += 1
+
+    def _connected_gateway_identity(self) -> tuple[int | None, str | None]:
+        if self._connected_node_info is None:
+            return None, None
+        node = self._node_database.get(self._connected_node_info.my_node_num) or {}
+        return self._connected_node_info.my_node_num, node.get("user", {}).get("publicKey") or None
+
+    def _track_staged_identity(self, exchange: _StagedReconnectExchange, packet: mesh_pb2.FromRadio) -> None:
+        # Only the staged exchange is evidence: the live database still holds
+        # the previous gateway's record, which a replacement must not inherit.
+        # The gateway is only identified once its own record is staged: before
+        # that a missing key may just mean the record has not arrived yet, and
+        # judging the number alone would refuse a same-key renumber
+        # mid-exchange. Only my_info and node records can change the staged
+        # identity, so the verdict is rejudged only when one of them does,
+        # instead of rescanning the whole exchange for every packet.
+        if packet.HasField("my_info"):
+            exchange.my_node_num = packet.my_info.my_node_num
+        elif packet.HasField("node_info"):
+            key = packet.node_info.user.public_key
+            exchange.node_keys[packet.node_info.num] = base64.b64encode(key).decode("ascii") if key else None
+            if packet.node_info.num != exchange.my_node_num:
+                return
+        else:
+            return
+        self._rejudge_staged_identity(exchange)
+
+    def _rejudge_staged_identity(self, exchange: _StagedReconnectExchange) -> None:
+        exchange.identity_version = self._gateway_identity_version
+        if exchange.my_node_num is None or exchange.my_node_num not in exchange.node_keys:
+            exchange.identity_mismatched = False
+            return
+        exchange.identity_mismatched = not self._gateway_identity_matches(
+            exchange.my_node_num, exchange.node_keys[exchange.my_node_num], pin=False
+        )
+
+    def _rejudge_staged_identity_if_stale(self, exchange: _StagedReconnectExchange) -> None:
+        # a confirmation landing mid-exchange (setup proving a renumber,
+        # say) changes the expected identity the verdict was judged against
+        if exchange.identity_version != self._gateway_identity_version:
+            self._rejudge_staged_identity(exchange)
+
+    def _staged_identity_matches(self, exchange: _StagedReconnectExchange, *, configured: bool) -> bool:
+        if exchange.my_node_num is None:
+            # an incomplete exchange may still identify the gateway, so it
+            # retries as before; a completed one with no my_info never did,
+            # and activating it would publish an unidentified radio under
+            # the confirmed gateway's snapshot
+            return not configured or not self._has_expected_gateway_identity()
+        if exchange.my_node_num not in exchange.node_keys and not configured:
+            return True
+        # a completed exchange with no gateway record is keyless evidence,
+        # judged by its number alone
+        return self._gateway_identity_matches(
+            exchange.my_node_num, exchange.node_keys.get(exchange.my_node_num), pin=configured
+        )
+
+    def _startup_exchange_identity_mismatches(self, packet: mesh_pb2.FromRadio) -> bool:
+        # During a startup exchange the packet loop applies records live, so
+        # the identity decision cannot wait for the completion response: the
+        # packet that identifies a different gateway (its own record once
+        # my_info is known, or my_info once its record is in the rebuilt
+        # database) must be refused before it or anything after it is
+        # published, and whether or not the exchange ever completes. Only
+        # while an exchange is in flight is the database the cleared rebuild
+        # _start_config is filling, never a previous snapshot a replacement
+        # could inherit or be judged against. A record with no key identifies
+        # a keyless gateway, judged by its number; my_info alone does not,
+        # because the key record may not have arrived yet.
+        if not self._has_expected_gateway_identity() or not self._pending_config_completions:
+            return False
+        if packet.HasField("my_info"):
+            node = self._node_database.get(packet.my_info.my_node_num)
+            if node is None:
+                return False
+            connected_num = packet.my_info.my_node_num
+            connected_key = node.get("user", {}).get("publicKey") or None
+        elif (
+            packet.HasField("node_info")
+            and self._connected_node_info is not None
+            and packet.node_info.num == self._connected_node_info.my_node_num
+        ):
+            connected_num = packet.node_info.num
+            key = packet.node_info.user.public_key
+            connected_key = base64.b64encode(key).decode("ascii") if key else None
+        else:
+            return False
+        return not self._gateway_identity_matches(connected_num, connected_key, pin=False)
+
+    async def _refuse_gateway_identity(self) -> None:
+        if self._identity_refused.is_set():
+            return
+        self._identity_refused.set()
+        self._connected_node_ready.clear()
+        self._fail_pending_config_completions()
+        self._logger.warning(
+            "The gateway at this address is a different radio than the one expected; disconnecting from it"
+        )
+        self._set_connection_state(ConnectionState.FAILED)
+        await self._pulse_identity_confirmation()
+        with contextlib.suppress(Exception):
+            await self._connection.disconnect()
 
     def nodes(self) -> Mapping[int, Mapping[str, Any]]:
         return MappingProxyType(self._node_database)
@@ -486,6 +797,9 @@ class MeshInterface:
         await self.stop()
 
     async def start(self) -> None:
+        if self.identity_refused:
+            msg = "Gateway identity was refused"
+            raise MeshGatewayIdentityError(msg)
         self._connection.on_write = self._on_write
         await self._connection.connect()
         self._is_running.set()
@@ -505,7 +819,7 @@ class MeshInterface:
             # restarts listening, and a heartbeat that still answers would never
             # trigger a reconnect to redo the exchange: giving up after one
             # attempt would leave the node unready with nobody left to ask again.
-            while self.is_running and not self._connected_node_ready.is_set():
+            while self.is_running and not self._connected_node_ready.is_set() and not self.identity_refused:
                 # the packet loop applies the exchange's records in stream order; the
                 # request must not go out before its listener is registered, or the
                 # loop would miss records the exchange then waits for it to apply
@@ -513,7 +827,7 @@ class MeshInterface:
                 # a reconnect that took the stream over owns the exchange; if it
                 # recovers the database, the startup exchange must not clear it again
                 await self._wait_for_reconnect_to_finish()
-                if not self.is_running or self._connected_node_ready.is_set():
+                if not self.is_running or self._connected_node_ready.is_set() or self.identity_refused:
                     # the stream dropped and reconnect recovery completed an exchange
                     # before this ran; clearing the rebuilt database to redo it would
                     # publish a partial snapshot over the recovered one
@@ -522,7 +836,7 @@ class MeshInterface:
                     await self._start_config()
                 except Exception:
                     self._logger.debug("Startup config exchange failed, retrying", exc_info=True)
-                if self.is_running and not self._connected_node_ready.is_set():
+                if self.is_running and not self._connected_node_ready.is_set() and not self.identity_refused:
                     await asyncio.sleep(_STARTUP_CONFIG_RETRY_S)
 
         self._add_background_task(get_config(), name="get-config")
@@ -556,6 +870,7 @@ class MeshInterface:
         self._is_running.clear()
         self._connected_node_ready.clear()
         self._is_stopped.set()
+        await self._pulse_identity_confirmation()
         # a startup exchange still waiting for the packet loop to drain will never
         # see its completion applied now; release it without signalling readiness
         self._fail_pending_config_completions()
@@ -617,8 +932,21 @@ class MeshInterface:
         return self._is_running.is_set()
 
     async def connected_node_ready(self) -> bool:
-        await self._connected_node_ready.wait()
-        return self._connected_node_ready.is_set()
+        # a refused identity is terminal, so waiters wake with False instead of
+        # hanging until their timeout on a connection that will never activate
+        if self._connected_node_ready.is_set() or self.identity_refused:
+            return self._connected_node_ready.is_set() and not self.identity_refused
+        waiters = [
+            asyncio.create_task(self._connected_node_ready.wait()),
+            asyncio.create_task(self._identity_refused.wait()),
+        ]
+        try:
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for waiter in waiters:
+                waiter.cancel()
+            await asyncio.gather(*waiters, return_exceptions=True)
+        return self._connected_node_ready.is_set() and not self.identity_refused
 
     async def _init_mqtt_client(self) -> None:
         """Start the manager even if MQTT is initially disabled on the radio."""
@@ -804,6 +1132,9 @@ class MeshInterface:
             )
         )
         try:
+            # the MQTT client only starts once the gateway is ready, so
+            # only an exchange in flight can put an unconfirmed radio here
+            await self._hold_outgoing_write(only_during_exchange=True)
             sent = await self._connection.send_packet(to_radio)
         except Exception:
             self._logger.exception("Error forwarding MQTT message to radio")
@@ -858,6 +1189,8 @@ class MeshInterface:
             await self._check_connection("Heartbeat")
 
     async def _check_connection(self, kind: str, timeout: float = UNDEFINED) -> None:  # noqa: ASYNC109
+        if self.identity_refused:
+            return
         if self._reconnect_lock.locked():
             self._logger.debug("Skipping %s during reconnect", kind.lower())
             return
@@ -917,7 +1250,11 @@ class MeshInterface:
     async def _process_connected_node_packets(self, packet: mesh_pb2.FromRadio) -> None:  # noqa: PLR0912
         """Apply radio state updates and signal MQTT refreshes after channel changes."""
         if packet.HasField("rebooted") and packet.rebooted:
-            if not self._stop_requested and (self._reboot_restart is None or self._reboot_restart.done()):
+            if (
+                not self._stop_requested
+                and not self.identity_refused
+                and (self._reboot_restart is None or self._reboot_restart.done())
+            ):
                 self._reboot_restart = self._add_background_task(self._restart_after_reboot(), name="reconnect")
         elif packet.HasField("my_info"):
             self._connected_node_info = packet.my_info
@@ -1018,6 +1355,19 @@ class MeshInterface:
         stream = self._listen_while_running()
         try:
             async for from_radio in stream:
+                if self.identity_refused:
+                    # terminal: packets already queued from the refused radio
+                    # are dropped, never published after the refusal
+                    continue
+                if self._startup_exchange_identity_mismatches(from_radio):
+                    # refuse at identification, not at completion: this packet
+                    # and everything after it from the replacement is
+                    # suppressed, the partial rebuild is discarded, and the
+                    # pending exchange fails so get_config does not retry
+                    # against the refused radio
+                    self._node_database = {}
+                    await self._refuse_gateway_identity()
+                    continue
                 await self._process_connected_node_packets(from_radio)
                 await self._process_node_info(from_radio)
                 # stream order means every record before this completion is applied;
@@ -1051,10 +1401,26 @@ class MeshInterface:
             return None
 
         if packet.app_payload is None:
-            self._logger.debug("Packet has no payload: %s", repr(packet.data).replace("\n", ""))
+            self._logger.debug("Packet has no payload on port %s", packet.port_num)
             return None
 
         return packet
+
+    @staticmethod
+    def _has_reading(payload: object) -> bool:
+        """
+        Return False for a position without coordinates or telemetry without values, as in a request for them.
+
+        Environment telemetry without values counts as a reading: its sensors are gone.
+        """
+        if isinstance(payload, mesh_pb2.Position):
+            return payload.HasField("latitude_i") and payload.HasField("longitude_i")
+        if isinstance(payload, telemetry_pb2.Telemetry):
+            variant = payload.WhichOneof("variant")
+            return variant == "environment_metrics" or (
+                variant is not None and bool(getattr(payload, variant).ListFields())
+            )
+        return True
 
     async def _apply_mesh_packet_state(self, packet: Packet[Any], *, notify: bool) -> None:
         """
@@ -1062,8 +1428,13 @@ class MeshInterface:
 
         With notify=False the write is silent: a reconnect commit applies the
         whole staged exchange and then notifies once per changed node, so
-        notifying here too would report the same node twice.
+        notifying here too would report the same node twice. That staged
+        application is also not a live update to keep through a discard, so
+        only the packet loop's notify=True application is noted as one.
         """
+        if not self._has_reading(packet.app_payload):
+            return
+
         node_id = int(cast("int", packet.from_id))
         if packet.port_num == portnums_pb2.PortNum.TELEMETRY_APP:
             updates: dict[str, Any] = json_format.MessageToDict(packet.app_payload)
@@ -1081,9 +1452,16 @@ class MeshInterface:
                 self._node_database[node_id].update(**updates)
         elif packet.port_num == portnums_pb2.PortNum.NODEINFO_APP:
             # an announcement is the one packet that creates a node on its own
+            updates = {**self._contact_of(packet), **updates}
             self._create_db_node(node_id, updates)
             if notify:
                 await self._notify_node_update(node_id)
+        else:
+            # telemetry or position for a node the database does not hold is
+            # not applied, so there is no live field to keep either
+            return
+        if notify:
+            self._note_live_node_update(node_id, updates)
 
     def _notify_app_listeners(self, packet: Packet[Any]) -> None:
         node_id = int(cast("int", packet.from_id))
@@ -1103,6 +1481,13 @@ class MeshInterface:
             return
         pending = self._pending_config_completions.pop(packet.config_complete_id, None)
         if pending is not None and not pending.done():
+            # stream order means the whole exchange is applied, so the
+            # snapshot it rebuilt is confirmed now, not whenever the startup
+            # coroutine resumes: its config write can return after this
+            # response was processed, and a reconnect committing in between
+            # must merge into the confirmed snapshot, not discard it as the
+            # partial rebuild of an interrupted exchange
+            self._confirm_config_snapshot()
             pending.set_result(True)
 
     def _fail_pending_config_completions(self) -> None:
@@ -1118,7 +1503,7 @@ class MeshInterface:
         for listener in list(self._packet_stream_listeners):
             await listener.notify(packet)
 
-    async def _stage_reconnect_packet(self, packet: mesh_pb2.FromRadio, staged: list[mesh_pb2.FromRadio]) -> None:
+    async def _stage_reconnect_packet(self, packet: mesh_pb2.FromRadio, exchange: _StagedReconnectExchange) -> None:
         # During a reconnect the packet loop has handed the stream over (see
         # _reconnect_active), so this callback is the only consumer of the exchange. State-bearing packets
         # are staged, not applied: the live cache keeps serving the last
@@ -1132,7 +1517,17 @@ class MeshInterface:
         # delay it by the whole exchange and drop it with a failed attempt.
         # A reboot signal and an MQTT proxy message are not state either, so
         # they keep acting at once rather than being dropped with a failed attempt.
-        if packet.HasField("rebooted") or packet.HasField("mqttClientProxyMessage"):
+        # Once the staged exchange identifies a different gateway, though,
+        # nothing from that connection is delivered: the attempt is refused
+        # whole when it ends, instead of publishing the replacement meanwhile.
+        # Packets are still staged while mismatched, never discarded: a
+        # confirmation landing mid-exchange can reverse the verdict, and the
+        # commit must then apply the whole exchange, not whatever arrived
+        # after the confirmation.
+        self._rejudge_staged_identity_if_stale(exchange)
+        if not exchange.identity_mismatched and (
+            packet.HasField("rebooted") or packet.HasField("mqttClientProxyMessage")
+        ):
             await self._process_connected_node_packets(packet)
             await self._deliver_to_packet_stream_listeners(packet)
             return
@@ -1140,7 +1535,10 @@ class MeshInterface:
         # commit applies what the radio sent, not a later mutation of it
         staged_packet = mesh_pb2.FromRadio()
         staged_packet.CopyFrom(packet)
-        staged.append(staged_packet)
+        exchange.packets.append(staged_packet)
+        self._track_staged_identity(exchange, staged_packet)
+        if exchange.identity_mismatched:
+            return
         if packet.HasField("packet"):
             await self._deliver_to_packet_stream_listeners(packet)
             parsed = self._parse_mesh_packet(packet)
@@ -1151,27 +1549,192 @@ class MeshInterface:
         elif packet.HasField("log_record"):
             await self._deliver_to_packet_stream_listeners(packet)
 
+    def _clear_config_snapshot(self) -> None:
+        # exactly the state a startup exchange rebuilds from scratch; local
+        # and module config are not cleared there, so they are not here either
+        self._connected_node_info = None
+        self._connected_node_metadata = None
+        self._connected_node_channels = []
+        self._connected_node_queue_status = None
+        self._node_database = {}
+
+    def _note_live_node_update(self, node_id: int, updates: Mapping[str, Any], *, owner_key: str | None = None) -> None:
+        # only while unconfirmed: a confirmed snapshot is merged into, not
+        # discarded, so its live fields need no separate keeping. The fields
+        # accumulate across packets, each at the value its live packet set,
+        # so a later exchange record overwriting one does not replace it.
+        # Ownership is captured now, from the announcement itself or, when
+        # none is captured yet, the database record the sender is currently
+        # known under: that record can be overwritten before the reconnect,
+        # and the saved fields belong to whoever sent them, not to whoever
+        # the number later reports. Fields saved under a different owner go
+        # when a different peer identifies itself at the number, or they
+        # would ride along as the new owner's. A packet carrying no
+        # identity of its own is not that evidence, though: once an owner
+        # is captured, a keyless packet must not re-own the fields from a
+        # database record the interrupted exchange may since have
+        # overwritten with another peer's key, deleting the captured
+        # owner's announcement and position with it
+        if not self._config_snapshot_unconfirmed:
+            return
+        user = updates.get("user")
+        owner_key = owner_key or (user.get("publicKey") if isinstance(user, Mapping) else None)
+        if not owner_key and node_id not in self._unconfirmed_live_node_keys:
+            owner_key = self._node_database.get(node_id, {}).get("user", {}).get("publicKey")
+        if owner_key:
+            if self._unconfirmed_live_node_keys.get(node_id) not in (None, owner_key):
+                self._unconfirmed_live_nodes[node_id] = {"num": node_id}
+            self._unconfirmed_live_node_keys[node_id] = owner_key
+        kept = self._unconfirmed_live_nodes.setdefault(node_id, {"num": node_id})
+        kept.update(copy.deepcopy(dict(updates)))
+
+    def _confirm_config_snapshot(self) -> None:
+        self._config_snapshot_unconfirmed = False
+        self._unconfirmed_live_nodes.clear()
+        self._unconfirmed_live_node_keys.clear()
+
+    def _staged_peer_keys(self, staged: list[mesh_pb2.FromRadio]) -> dict[int, str]:
+        # the public key each number is established under by this exchange:
+        # a node_info record, or a live announcement staged with it, since a
+        # peer can identify itself in the window either way
+        keys: dict[int, str] = {}
+        for packet in staged:
+            if packet.HasField("node_info"):
+                key = json_format.MessageToDict(packet.node_info).get("user", {}).get("publicKey")
+                if key:
+                    keys[packet.node_info.num] = key
+            elif packet.HasField("packet"):
+                parsed = self._parse_mesh_packet(packet)
+                if parsed is not None and parsed.port_num == portnums_pb2.PortNum.NODEINFO_APP and parsed.from_id:
+                    key = json_format.MessageToDict(parsed.app_payload).get("user", {}).get("publicKey")
+                    if key:
+                        keys[int(parsed.from_id)] = key
+        return keys
+
+    async def _replay_staged_packet(self, packet: mesh_pb2.FromRadio) -> set[str]:
+        # Apply one staged packet and report the node fields it set, so a
+        # later merge can tell what the completed exchange itself reported.
+        # A position or telemetry packet for a peer the replay has not
+        # created yet is dropped, so it sets nothing; an announcement
+        # creates its peer, so it always applies
+        fields: set[str] = set()
+        await self._process_connected_node_packets(packet)
+        if self._apply_node_info_record(packet) is not None:
+            fields.update(json_format.MessageToDict(packet.node_info), ("viaMqtt",))
+        # mesh traffic delivered live during the window staged its node
+        # state here; apply it silently, in arrival order, so the commit's
+        # notify reports each changed node once with its final record
+        if packet.HasField("packet"):
+            parsed = self._parse_mesh_packet(packet)
+            if parsed is not None and self._has_reading(parsed.app_payload):
+                if parsed.from_id in self._node_database or parsed.port_num == portnums_pb2.PortNum.NODEINFO_APP:
+                    if parsed.port_num == portnums_pb2.PortNum.POSITION_APP:
+                        fields.add("position")
+                    elif parsed.port_num in (
+                        portnums_pb2.PortNum.TELEMETRY_APP,
+                        portnums_pb2.PortNum.NODEINFO_APP,
+                    ):
+                        fields.update(json_format.MessageToDict(parsed.app_payload))
+                await self._apply_mesh_packet_state(parsed, notify=False)
+        contact = self._apply_node_contact(packet)
+        if contact is not None:
+            fields.update(contact[1])
+        return fields
+
     async def _commit_staged_reconnect_packets(self, staged: list[mesh_pb2.FromRadio]) -> None:
         # Apply the completed exchange in arrival order, then notify once per
         # node that is new or actually changed, with its final record. Known
         # nodes the dump merely repeats stay silent, so a reconnect re-dump
         # does not report the whole database as updated or discovered.
+        # records as listeners last saw them, for nodes whose live fields are
+        # about to be restored over the discard: the final record is compared
+        # against these, not against the restored fields, or a retry
+        # reporting the live value again would look unchanged and listeners
+        # would keep whatever the interrupted dump last told them
+        pre_restore: dict[int, dict[str, Any] | None] = {}
+        kept_live_nodes: dict[int, dict[str, Any]] = {}
+        if self._config_snapshot_unconfirmed:
+            # the snapshot under this commit is the partial rebuild of a
+            # startup exchange that never completed, not a confirmed one:
+            # discard it, gateway fields included, so records only that
+            # interrupted exchange reported do not survive into the snapshot
+            # this completed exchange publishes. Fields live mesh traffic
+            # set during it are not the exchange's, so they are merged back
+            # once the staged records have replayed. They are not restored
+            # first: a row restored ahead of the replay would let a stored
+            # position or telemetry packet staged before that peer's record
+            # land on it, where the replay alone drops it for want of a
+            # row, pairing an older fix with the live receipt time as if
+            # current. The flag stays set until the staged records are
+            # applied, so a commit that fails partway is discarded again by
+            # the next attempt, which restores the same live fields rather
+            # than whatever the failed commit merged in.
+            pre_restore = {
+                node_id: copy.deepcopy(self._node_database.get(node_id)) for node_id in self._unconfirmed_live_nodes
+            }
+            # the saved fields belong to the peer that sent them, not to its
+            # number: if this exchange, or a live announcement staged with
+            # it, establishes a different public key at that number than the
+            # owner captured when the fields were saved, a replacement peer
+            # owns it now and the original's live fields must not be
+            # published as the replacement's. The database record is not
+            # that owner: a later record from the interrupted exchange can
+            # have overwritten it since the fields were saved, and the
+            # pre-restore record is kept only for the listener comparison
+            # below. A missing key on either side establishes nothing, so
+            # those fields are kept as before
+            staged_keys = self._staged_peer_keys(staged)
+            kept_live_nodes = {
+                node_id: fields
+                for node_id, fields in self._unconfirmed_live_nodes.items()
+                if not (
+                    (owner_key := self._unconfirmed_live_node_keys.get(node_id))
+                    and (staged_key := staged_keys.get(node_id))
+                    and staged_key != owner_key
+                )
+            }
+            self._clear_config_snapshot()
         before: dict[int, dict[str, Any] | None] = {}
+        # fields the replay itself set on a kept peer, so the merge below
+        # only fills what the completed exchange did not report: a staged
+        # value wins over the saved live one, exactly as it did when it
+        # overwrote the restored row
+        staged_fields: dict[int, set[str]] = {}
         for packet in staged:
             touched = self._node_touched_by(packet)
             if touched is not None and touched not in before:
-                before[touched] = copy.deepcopy(self._node_database.get(touched))
-            await self._process_connected_node_packets(packet)
-            self._apply_node_info_record(packet)
-            # mesh traffic delivered live during the window staged its node
-            # state here; apply it silently, in arrival order, so the notify
-            # below reports each changed node once with its final record
-            if packet.HasField("packet"):
-                parsed = self._parse_mesh_packet(packet)
-                if parsed is not None:
-                    await self._apply_mesh_packet_state(parsed, notify=False)
-            self._apply_node_timestamp(packet)
+                before[touched] = pre_restore.pop(touched, copy.deepcopy(self._node_database.get(touched)))
+            fields_set = await self._replay_staged_packet(packet)
+            if touched in kept_live_nodes:
+                staged_fields.setdefault(touched, set()).update(fields_set)
 
+        for node_id, fields in kept_live_nodes.items():
+            existing = self._node_database.get(node_id)
+            if existing is None:
+                self._node_database[node_id] = copy.deepcopy(fields)
+                continue
+            for name, value in fields.items():
+                if name not in staged_fields.get(node_id, set()):
+                    existing[name] = copy.deepcopy(value)
+            # a record the replay created for a node_info with no user of
+            # its own holds only the presumptive placeholder: when neither
+            # the exchange nor the live traffic reported a user, it is not
+            # a value either of them set, so it does not survive the merge
+            if (
+                "user" not in staged_fields.get(node_id, set())
+                and "user" not in fields
+                and existing.get("user") == self._presumptive_user(node_id)
+            ):
+                del existing["user"]
+
+        # restored nodes the staged exchange never touched still compare
+        # against their pre-restore records: one whose final record lost
+        # dump-only fields has changed as far as listeners are concerned,
+        # while one restored exactly as last seen stays silent
+        before.update(pre_restore)
+        # the completed exchange is applied, so the snapshot it built (or
+        # merged into) is confirmed from here on
+        self._confirm_config_snapshot()
         for node_id, previous in before.items():
             if self._node_database.get(node_id) != previous:
                 await self._notify_node_update(node_id)
@@ -1196,23 +1759,51 @@ class MeshInterface:
                     listener(node, node_info_packet), name=f"app-listener-{portnums_pb2.PortNum.NODEINFO_APP}"
                 )
 
-        timestamped = self._apply_node_timestamp(packet)
-        if timestamped is not None:
-            await self._notify_node_update(timestamped)
+        contact = self._apply_node_contact(packet)
+        if contact is not None:
+            # live contact with a peer the exchange reported: keep the
+            # receipt fields it set, and only those, through a discard. An
+            # announcement's receipt belongs to the peer announcing, whose
+            # key the database record does not hold yet: this runs before
+            # the packet's own state is applied, so the record still names
+            # whoever held the number before it
+            owner_key = None
+            announcement = None
+            if (
+                packet.HasField("packet")
+                and packet.packet.HasField("decoded")
+                and packet.packet.decoded.portnum == portnums_pb2.PortNum.NODEINFO_APP
+            ):
+                announcement = self._parse_mesh_packet(packet)
+                if announcement is not None:
+                    owner_key = json_format.MessageToDict(announcement.app_payload).get("user", {}).get("publicKey")
+            sender, updates, is_new = contact
+            self._note_live_node_update(sender, updates, owner_key=owner_key)
+            if announcement is not None:
+                await self._apply_mesh_packet_state(announcement, notify=False)
+            elif is_new:
+                await self._notify_node_update(sender)
 
     def _apply_node_info_record(self, packet: mesh_pb2.FromRadio) -> int | None:
         if not packet.HasField("node_info"):
             return None
         try:
-            node_info_dict = json_format.MessageToDict(packet.node_info)
+            node_info_dict = {**node_info_defaults(), **json_format.MessageToDict(packet.node_info)}
             db_node = self._get_or_create_node(packet.node_info.num)
+            if "viaMqtt" in db_node or "viaMqtt" in self._unconfirmed_live_nodes.get(packet.node_info.num, {}):
+                node_info_dict.setdefault("viaMqtt", False)
             db_node.update(node_info_dict)
         except Exception:
             self._logger.warning("Failed to process node info", exc_info=True)
             return None
         return packet.node_info.num
 
-    def _apply_node_timestamp(self, packet: mesh_pb2.FromRadio) -> int | None:
+    def _apply_node_contact(self, packet: mesh_pb2.FromRadio) -> tuple[int, dict[str, Any], bool] | None:
+        """
+        Update when and how a packet's sender was heard.
+
+        Returns the sender, the fields the packet told and whether that is news: it has a time or changes a value.
+        """
         parsed: Packet[Any] = Packet(packet)
         # rx_time is 0 on packets the radio could not timestamp; writing it would
         # clobber a good lastHeard with the epoch.
@@ -1224,13 +1815,46 @@ class MeshInterface:
         # contact and updates as before.
         if (
             not parsed.from_id
-            or not parsed.rx_time
             or parsed.from_id not in self._node_database
             or self._is_store_forward_text_replay(parsed)
         ):
             return None
-        self._node_database[parsed.from_id].update(lastHeard=parsed.rx_time, snr=parsed.rx_snr)
-        return parsed.from_id
+        updates = self._contact_of(parsed)
+        if not updates:
+            return None
+        node = self._node_database[parsed.from_id]
+        is_new = bool(parsed.rx_time) or not updates.items() <= {"viaMqtt": False, **node}.items()
+        if is_new:
+            node.update(updates)
+        return parsed.from_id, updates, is_new
+
+    def _contact_of(self, packet: Packet[Any]) -> dict[str, Any]:
+        """Return when a packet's sender was heard and, unless it is the gateway itself, how."""
+        contact: dict[str, Any] = {"lastHeard": packet.rx_time} if packet.rx_time else {}
+        is_gateway = self._connected_node_info is not None and packet.from_id == self._connected_node_info.my_node_num
+        if packet.mesh_packet is not None and not is_gateway:
+            contact.update(self._reception_of(packet.mesh_packet))
+        return contact
+
+    @staticmethod
+    def _reception_of(packet: mesh_pb2.MeshPacket) -> dict[str, Any]:
+        """
+        Return how a packet reached the gateway, by the rules of NodeDB::updateFrom and getHopsAway in firmware.
+
+        History that firmware 2.8 replays after connecting is marked as LoRa but has no RSSI. Its hops are limited to
+        the gateway's own hop limit, so it says nothing about the reception.
+        """
+        measured = packet.HasField("rx_rssi")
+        replayed = packet.transport_mechanism == mesh_pb2.MeshPacket.TransportMechanism.TRANSPORT_LORA and not measured
+        if replayed or not packet.HasField("decoded"):
+            return {}
+        reception: dict[str, Any] = {"viaMqtt": packet.via_mqtt}
+        if measured:
+            reception["snr"] = packet.rx_snr
+        hops_known = packet.hop_start or packet.decoded.HasField("bitfield")
+        if hops_known and packet.hop_start >= packet.hop_limit:
+            reception["hopsAway"] = packet.hop_start - packet.hop_limit
+        return reception
 
     @staticmethod
     def _is_store_forward_text_replay(p: Packet[Any]) -> bool:
@@ -1252,18 +1876,20 @@ class MeshInterface:
 
         return self._create_db_node(node_num)
 
+    @staticmethod
+    def _presumptive_user(node_num: int) -> dict[str, Any]:
+        presumptive_id = f"!{node_num:08x}"
+        return {
+            "id": presumptive_id,
+            "longName": f"Meshtastic {presumptive_id[-4:]}",
+            "shortName": f"{presumptive_id[-4:]}",
+            "hwModel": "UNSET",
+        }
+
     def _create_db_node(self, node_num: int, node_info: Mapping[str, Any] | None = None) -> MutableMapping[str, Any]:
         if node_info is None:
-            presumptive_id = f"!{node_num:08x}"
-            n = {
-                "num": node_num,
-                "user": {
-                    "id": presumptive_id,
-                    "longName": f"Meshtastic {presumptive_id[-4:]}",
-                    "shortName": f"{presumptive_id[-4:]}",
-                    "hwModel": "UNSET",
-                },
-            }  # Create a minimal node db entry
+            # Create a minimal node db entry
+            n = {"num": node_num, "user": self._presumptive_user(node_num)}
         else:
             n = {"num": node_num}
             n.update(node_info)
@@ -1285,6 +1911,18 @@ class MeshInterface:
     async def from_radio_stream(self) -> AsyncIterator[mesh_pb2.FromRadio]:
         async for packet in self._listen():
             yield packet
+
+    async def forward_client_write(self, packet: bytes, to_radio: mesh_pb2.ToRadio) -> bool:
+        """
+        Forward another client's write (the TCP proxy's or the web client's) to the radio.
+
+        It takes the same hold as Home Assistant's own writes: a client
+        writing while a reconnect's identity check is still running would
+        otherwise reach a replacement radio before it is refused, and be
+        told the write succeeded.
+        """
+        await self._hold_outgoing_write()
+        return await self._connection.forward(packet, to_radio)
 
     async def _listen(self) -> AsyncIterator[mesh_pb2.FromRadio]:
         with ClientApiConnectionPacketStreamListener() as listener:
@@ -1320,6 +1958,41 @@ class MeshInterface:
             if not self._reconnect_active.is_set():
                 break
             await self._stream_ownership_changed.wait()
+
+    async def _pulse_identity_confirmation(self) -> None:
+        async with self._identity_confirmation:
+            self._identity_confirmation.notify_all()
+
+    async def _hold_outgoing_write(self, *, only_during_exchange: bool = False) -> None:
+        """
+        Hold a write until the connected radio's identity is confirmed.
+
+        Readiness alone does not prove the radio now on the transport: it
+        stays set across a reconnect, whose staged exchange is only judged
+        when it completes, so a write in that interval would go out through
+        a replacement radio before it is refused. A startup exchange has
+        not confirmed anything either. The write waits for the exchange
+        that confirms the gateway, and fails if that gateway is refused
+        instead of returning success for a text the wrong radio received.
+        """
+        if not getattr(self._connection, "is_connected", True) and not self.identity_refused:
+            # no radio can receive the write, so it fails at once downstream
+            # instead of holding through an outage
+            return
+        async with self._identity_confirmation:
+            while (
+                self.is_running
+                and not self.identity_refused
+                and (
+                    self._reconnect_active.is_set()
+                    or bool(self._pending_config_completions)
+                    or (not only_during_exchange and not self._connected_node_ready.is_set())
+                )
+            ):
+                await self._identity_confirmation.wait()
+        if self.identity_refused:
+            msg = "Gateway identity was refused"
+            raise MeshGatewayIdentityError(msg)
 
     async def _wait_for_packet_loop_handover(self) -> None:
         """
@@ -1416,6 +2089,11 @@ class MeshInterface:
                 raise ClientApiNotConnectedError
 
             while self.is_running:
+                if self.identity_refused:
+                    # terminal: park until stop() instead of reconnecting to the
+                    # refused radio or spinning on its closed stream
+                    await self._is_stopped.wait()
+                    return
                 if self._reconnect_active.is_set():
                     # a reconnect owns the stream and stages its exchange; the
                     # loop must not register a listener that would also receive
@@ -1452,9 +2130,11 @@ class MeshInterface:
     async def _reconnect_while_running(self, *, force: bool = False) -> None:
         # Keep ownership across retry delays. A probe reconnecting during backoff
         # can report success while the packet loop is still asleep.
+        if self.identity_refused:
+            return
         in_progress = self._reconnect_lock.locked()
         async with self._reconnect_lock:
-            if in_progress:
+            if in_progress or self.identity_refused:
                 return
             # claim the stream before touching the transport, and do not send
             # the config request until the packet loop has dropped its session:
@@ -1466,6 +2146,7 @@ class MeshInterface:
                 await self._retry_connection(force=force)
             finally:
                 self._set_reconnect_active(active=False)
+                await self._pulse_identity_confirmation()
 
     async def _retry_connection(self, *, force: bool) -> None:
         force_reconnect = force
@@ -1483,7 +2164,7 @@ class MeshInterface:
             await asyncio.sleep(backoff)
             force_reconnect = True
 
-        while self.is_running:
+        while self.is_running and not self.identity_refused:
             if reconnect_counter < reconnect_counter_max:
                 reconnect_counter += 1
             else:
@@ -1492,7 +2173,7 @@ class MeshInterface:
 
             # staged per attempt and dropped with it: only a completed exchange
             # is committed, so a failed attempt cannot leave records behind
-            staged: list[mesh_pb2.FromRadio] = []
+            exchange = _StagedReconnectExchange()
             try:
                 self._logger.debug("Starting to reconnect")
                 await asyncio.wait_for(self._connection.reconnect(force=force_reconnect), timeout=30)
@@ -1506,12 +2187,18 @@ class MeshInterface:
                 configured = await asyncio.wait_for(
                     self._connection.request_config(
                         minimal=self.no_nodes,
-                        on_packet=functools.partial(self._stage_reconnect_packet, staged=staged),
+                        on_packet=functools.partial(self._stage_reconnect_packet, exchange=exchange),
                     ),
                     timeout=_CONFIG_EXCHANGE_TIMEOUT_S,
                 )
+                # the identity decision binds to the connection this exchange came
+                # from, checked before anything staged is committed or published;
+                # a different radio is refused whole, never retried against
+                if not self._staged_identity_matches(exchange, configured=configured):
+                    await self._refuse_gateway_identity()
+                    return
                 if configured:
-                    await self._commit_staged_reconnect_packets(staged)
+                    await self._commit_staged_reconnect_packets(exchange.packets)
             except asyncio.CancelledError:
                 # stop() cancels whoever drives the reconnect; swallowing it
                 # here would send a heartbeat driver back to its sleep/check
@@ -1520,6 +2207,13 @@ class MeshInterface:
                 self._logger.debug("Reconnecting cancelled", exc_info=True)
                 raise
             except Exception:  # noqa: BLE001
+                # with no further packet to rejudge on, a stale verdict
+                # must not refuse the gateway a mid-exchange confirmation
+                # just proved, nor retry against one it just ruled out
+                self._rejudge_staged_identity_if_stale(exchange)
+                if exchange.identity_mismatched:
+                    await self._refuse_gateway_identity()
+                    return
                 self._logger.debug("Reconnecting failed, retrying in %.0f seconds", reconnect_delay)
             else:
                 if configured:
@@ -1541,12 +2235,19 @@ class MeshInterface:
         except Exception:
             self._logger.debug("Stopping the rebooted radio's transport failed", exc_info=True)
         delay = _REBOOT_RESTART_RETRY_S
-        while not self._stop_requested:
+        while not self._stop_requested and not self.identity_refused:
             try:
                 await self.start()
                 # start() clears the node database and requests the config in the background
-                await asyncio.wait_for(self.connected_node_ready(), timeout=_REBOOT_CONFIG_TIMEOUT_S)
+                ready = await asyncio.wait_for(self.connected_node_ready(), timeout=_REBOOT_CONFIG_TIMEOUT_S)
+                if self.identity_refused:
+                    return
+                if not ready:
+                    msg = "Rebooted radio did not become ready"
+                    raise MeshInterfaceError(msg)  # noqa: TRY301
             except Exception:
+                if self.identity_refused:
+                    return
                 self._logger.warning(
                     "Could not reconnect to the rebooted radio, retrying in %.0f seconds", delay, exc_info=True
                 )
@@ -1564,6 +2265,8 @@ class MeshInterface:
 
     async def _start_config(self) -> None:
         async with self._connected_node_config_lock:
+            if self.identity_refused:
+                return
             if self._connected_node_ready.is_set():
                 # reconnect recovery completed an exchange while this waited for
                 # the lock; checked here, with no await before the clear below,
@@ -1576,11 +2279,13 @@ class MeshInterface:
                 # waits for it to finish and retries only if it did not recover.
                 return
             self._connected_node_ready.clear()
-            self._connected_node_info = None
-            self._connected_node_metadata = None
-            self._connected_node_channels = []
-            self._connected_node_queue_status = None
-            self._node_database = {}
+            self._clear_config_snapshot()
+            # the rebuild below is applied live by the packet loop and stays
+            # unconfirmed until its completion response arrives; live fields
+            # kept from an earlier unconfirmed rebuild were cleared with it
+            self._config_snapshot_unconfirmed = True
+            self._unconfirmed_live_nodes.clear()
+            self._unconfirmed_live_node_keys.clear()
 
             # The packet loop is listening (start() waits for that) and applies
             # the exchange in stream order, so this only sends the request and
@@ -1601,13 +2306,29 @@ class MeshInterface:
             finally:
                 self._pending_config_completions.pop(want_config_id, None)
 
-            if configured:
+            if self.identity_refused:
+                # the packet loop identified and refused a different gateway
+                # mid-exchange and failed this completion; the partial rebuild
+                # is the refused radio's and is not served or retried
+                self._node_database = {}
+            elif configured and not self._gateway_identity_matches(*self._connected_gateway_identity(), pin=True):
+                # readiness is the activation this exchange would publish, so the
+                # identity decision is enforced here, on this connection; the
+                # rebuilt database is the refused radio's and is not served
+                self._node_database = {}
+                await self._refuse_gateway_identity()
+            elif configured:
+                self._confirm_config_snapshot()
                 self._connected_node_ready.set()
             else:
                 # the stream ended before the exchange completed, so the node database just cleared
                 # above is only partly rebuilt; signalling readiness would let the coordinator
-                # replace its snapshot with the partial rebuild and strand the omitted nodes.
+                # replace its snapshot with the partial rebuild and strand the omitted nodes. The
+                # snapshot stays marked unconfirmed, so whichever retry completes first -- this
+                # exchange clearing it again, or a staged reconnect committing over it -- discards
+                # the partial instead of publishing records only it reported.
                 self._logger.debug("Config exchange did not complete, node not ready")
+            await self._pulse_identity_confirmation()
 
     def _add_background_task(self, coro: Awaitable[None], name: str | None = None) -> asyncio.Task:
         task = asyncio.create_task(cast("Coroutine[Any, Any, None]", coro), name=name)
@@ -1780,6 +2501,7 @@ class MeshInterface:
         want_response: bool = False,
         timeout: float = UNDEFINED,  # noqa: ASYNC109
     ) -> Packet:
+        await self._hold_outgoing_write()
         actual_timeout = (
             timeout if timeout is not UNDEFINED else (self._response_timeout if want_response else self._ack_timeout)
         )
@@ -1810,10 +2532,10 @@ class MeshInterface:
             done, _ = await asyncio.wait(
                 [abort_on_error_task, send_packet_task], timeout=actual_timeout, return_when=asyncio.FIRST_COMPLETED
             )
-            if done == {abort_on_error_task}:
-                raise cast("MeshRoutingError", next(iter(done)).result())
-            if done == {send_packet_task}:
-                return cast("Packet", next(iter(done)).result())
+            if abort_on_error_task in done:
+                raise abort_on_error_task.result()
+            if send_packet_task in done:
+                return cast("Packet", send_packet_task.result())
             if not ack_received.is_set():
                 msg = f"No acknowledgement received within {actual_timeout} seconds"
                 raise MeshInterfaceRequestError(msg)
@@ -1826,6 +2548,7 @@ class MeshInterface:
     async def send_admin_message(
         self, node: int, message: admin_pb2.AdminMessage, *, ack: bool = True
     ) -> Packet | None:
+        await self._hold_outgoing_write()
         return await self._connection.send_mesh_packet(
             channel_index=self._get_admin_channel_index(node=node),
             to_node=node,
@@ -1845,7 +2568,9 @@ class MeshInterface:
         expect_response: bool = True,
     ) -> Packet[admin_pb2.AdminMessage]:
         if node is None:
-            await self._connected_node_ready.wait()
+            if not await self.connected_node_ready():
+                msg = "Gateway identity was refused"
+                raise MeshGatewayIdentityError(msg)
             assert self._connected_node_info is not None  # noqa: S101  # dereferenced on the next line
             node = self._connected_node_info.my_node_num
         return await self._send_message_await_response(
@@ -1872,7 +2597,40 @@ class MeshInterface:
                 return c.index
         return 0
 
-    async def send_text_message(  # noqa: PLR0912, PLR0913
+    def _channel_identity(self, index: int) -> tuple[str, bytes] | None:
+        """Return the name and key a channel uses on air: a secondary one without a key has that of the primary."""
+        roles = channel_pb2.Channel.Role
+        enabled = [c for c in self._connected_node_channels or [] if c.role != roles.DISABLED]
+        channel = next((c for c in enabled if c.index == index), None)
+        if channel is None:
+            return None
+        primary_key = next((c.settings.psk for c in enabled if c.role == roles.PRIMARY), b"")
+        return self.channel_id(channel), channel.settings.psk or primary_key
+
+    @contextlib.asynccontextmanager
+    async def _text_turn(self, index: int) -> AsyncIterator[Callable[[], None]]:
+        """
+        Wait for the turn of a text and hold while a reconnect confirms the gateway.
+
+        Refuses the text when its slot got another channel meanwhile. The turn ends as for the connection's
+        ``text_turn``.
+        """
+        known = self._connected_node_ready.is_set()
+        before = self._channel_identity(index)
+
+        def check() -> None:
+            if self._channel_identity(index) != before:
+                msg = f"Channel #{index} changed before the message was sent"
+                raise ValueError(msg)
+
+        async with self._connection.text_turn(check) as end_turn:
+            await self._hold_outgoing_write()
+            if before is None and not known:
+                before = self._channel_identity(index)
+            check()
+            yield end_turn
+
+    async def send_text_message(  # noqa: PLR0913
         self,
         text: str,
         destination: MeshNode | MeshChannel | int | str | None = None,
@@ -1910,46 +2668,45 @@ class MeshInterface:
         else:
             to_node = self.BROADCAST_NUM
 
-        if channel_index is not None:
-            assert self._connected_node_channels is not None  # noqa: S101  # len() below would raise on None
-            if len(self._connected_node_channels) <= channel_index:
-                msg = "Unavailable channel index"
-                raise ValueError(msg)
-
-            channel = self._connected_node_channels[channel_index]
-            if channel.role == channel_pb2.Channel.Role.DISABLED:
-                msg = f"Channel #{channel_index} is disabled"
-                raise ValueError(msg)
-
         # 0 is the protobuf default for "not a reply", so it can't be the message a reaction refers to
         if is_reaction and not reply_id:
             msg = "reply_id is required when sending a reaction"
             raise ValueError(msg)
 
-        out_callback: Callable[[Packet], Awaitable[None]] | None
-        if on_message_sent is not None:
+        async with self._text_turn(channel_index or 0) as end_turn:
 
             async def out_callback(packet: Packet) -> None:
-                await on_message_sent(packet)
-        else:
-            out_callback = None
+                end_turn()
+                if on_message_sent is not None:
+                    await on_message_sent(packet)
 
-        assert self._connected_node_info is not None  # noqa: S101  # dereferenced in the call below
-        return await self._connection.send_mesh_packet(
-            channel_index=channel_index,
-            to_node=to_node,
-            from_node=self._connected_node_info.my_node_num,
-            message=text.encode("utf-8"),
-            port_num=portnums_pb2.PortNum.TEXT_MESSAGE_APP,
-            priority=priority or (MeshPacket.Priority.RELIABLE if want_ack else MeshPacket.Priority.DEFAULT),
-            want_response=False,
-            ack=want_ack,
-            hop_limit=min(self._connected_node_local_config.lora.hop_limit, self.MAX_HOP_LIMIT),
-            packet_id=packet_id,
-            reply_id=reply_id,
-            emoji=is_reaction,
-            out_callback=out_callback,
-        )
+            if channel_index is not None:
+                assert self._connected_node_channels is not None  # noqa: S101  # len() below would raise on None
+                if len(self._connected_node_channels) <= channel_index:
+                    msg = "Unavailable channel index"
+                    raise ValueError(msg)
+
+                channel = self._connected_node_channels[channel_index]
+                if channel.role == channel_pb2.Channel.Role.DISABLED:
+                    msg = f"Channel #{channel_index} is disabled"
+                    raise ValueError(msg)
+
+            assert self._connected_node_info is not None  # noqa: S101  # dereferenced in the call below
+            return await self._connection.send_mesh_packet(
+                channel_index=channel_index,
+                to_node=to_node,
+                from_node=self._connected_node_info.my_node_num,
+                message=text.encode("utf-8"),
+                port_num=portnums_pb2.PortNum.TEXT_MESSAGE_APP,
+                priority=priority or (MeshPacket.Priority.RELIABLE if want_ack else MeshPacket.Priority.DEFAULT),
+                want_response=False,
+                ack=want_ack,
+                hop_limit=min(self._connected_node_local_config.lora.hop_limit, self.MAX_HOP_LIMIT),
+                packet_id=packet_id,
+                reply_id=reply_id,
+                emoji=is_reaction,
+                out_callback=out_callback,
+            )
 
     def generate_packet_id(self) -> int:
         return self._connection.generate_packet_id()
