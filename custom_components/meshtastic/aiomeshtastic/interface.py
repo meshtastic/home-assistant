@@ -118,6 +118,8 @@ def _channel_stored_as_requested(requested: channel_pb2.Channel, stored: channel
         and stored.role == requested.role
         and stored.settings.name == name
         and stored.settings.psk in psks
+        and stored.settings.id == requested.settings.id
+        and stored.settings.use_aead == requested.settings.use_aead
         and stored.settings.uplink_enabled == requested.settings.uplink_enabled
         and stored.settings.downlink_enabled == requested.settings.downlink_enabled
         and stored.settings.module_settings.is_muted == requested.settings.module_settings.is_muted
@@ -1517,6 +1519,11 @@ class MeshInterface:
             # must merge into the confirmed snapshot, not discard it as the
             # partial rebuild of an interrupted exchange
             self._confirm_config_snapshot()
+            # the completed exchange rebuilt the channel list, so every slot
+            # it reported is confirmed; a slot it did not report stays blocked
+            self._unconfirmed_channel_slots.difference_update(
+                channel.index for channel in self._connected_node_channels or []
+            )
             pending.set_result(True)
 
     def _fail_pending_config_completions(self) -> None:
@@ -1762,8 +1769,12 @@ class MeshInterface:
         # while one restored exactly as last seen stays silent
         before.update(pre_restore)
         # the completed exchange is applied, so the snapshot it built (or
-        # merged into) is confirmed from here on
+        # merged into) is confirmed from here on; channel slots it reported
+        # are confirmed too, while a failed exchange never reaches this
         self._confirm_config_snapshot()
+        self._unconfirmed_channel_slots.difference_update(
+            packet.channel.index for packet in staged if packet.HasField("channel")
+        )
         for node_id, previous in before.items():
             if self._node_database.get(node_id) != previous:
                 await self._notify_node_update(node_id)
@@ -2663,7 +2674,15 @@ class MeshInterface:
         before = self._channel_identity(index)
 
         def check() -> None:
-            if index in self._unconfirmed_channel_slots:
+            # a secondary channel without its own key uses the primary's, so
+            # an unconfirmed primary slot blocks its texts too
+            roles = channel_pb2.Channel.Role
+            enabled = [c for c in self._connected_node_channels or [] if c.role != roles.DISABLED]
+            channel = next((c for c in enabled if c.index == index), None)
+            supplying = {index}
+            if channel is not None and not channel.settings.psk:
+                supplying.update(c.index for c in enabled if c.role == roles.PRIMARY)
+            if supplying & self._unconfirmed_channel_slots:
                 msg = f"Channel #{index} is not confirmed after a change; the message was not sent"
                 raise ValueError(msg)
             if self._channel_identity(index) != before:

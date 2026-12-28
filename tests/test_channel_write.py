@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -199,3 +200,84 @@ async def test_exact_default_key_readback_is_saved() -> None:
 
     assert stored.settings.name == ""
     assert stored.settings.psk == default_key
+
+
+@pytest.mark.parametrize("field", ["id", "use_aead"])
+async def test_a_readback_with_another_id_or_aead_setting_is_not_saved(field: str) -> None:
+    requested = _channel("New")
+    requested.settings.id = 77
+    requested.settings.use_aead = True
+    readback = _channel("New")
+    readback.settings.id = 77
+    readback.settings.use_aead = True
+    if field == "id":
+        readback.settings.id = 78
+    else:
+        readback.settings.use_aead = False
+    interface = _interface(_channel("Old"), readback)
+
+    with pytest.raises(MeshInterfaceRequestError, match="did not store"):
+        await interface.write_channel(requested)
+
+
+def _text_turn(interface: Any) -> None:
+    @asynccontextmanager
+    async def text_turn(check: Any = None) -> Any:
+        if check is not None:
+            check()
+        yield lambda: None
+
+    interface._connection.text_turn = text_turn
+    interface._connection.send_mesh_packet = AsyncMock()
+
+
+async def test_a_failed_primary_readback_blocks_a_secondary_inheriting_its_key() -> None:
+    primary = channel_pb2.Channel(index=0, role=Role.PRIMARY)
+    primary.settings.name = "Primary"
+    primary.settings.psk = b"o" * 32
+    secondary = _channel("Secondary", b"")
+    interface = _interface(secondary, MeshInterfaceRequestError("No response received"))
+    interface._connected_node_channels = [primary, secondary]
+    _text_turn(interface)
+
+    replacement = channel_pb2.Channel(index=0, role=Role.PRIMARY)
+    replacement.settings.name = "Primary"
+    replacement.settings.psk = b"n" * 32
+    with pytest.raises(MeshInterfaceRequestError, match="No response"):
+        await interface.write_channel(replacement)
+
+    with pytest.raises(ValueError, match="not confirmed"):
+        await interface.send_text_message("secret", channel_index=1)
+    interface._connection.send_mesh_packet.assert_not_awaited()
+
+
+async def test_a_completed_configuration_refresh_confirms_the_slot() -> None:
+    interface = _interface(_channel("Private"), MeshInterfaceRequestError("No response received"))
+    _text_turn(interface)
+    with pytest.raises(MeshInterfaceRequestError, match="No response"):
+        await interface.write_channel(_channel("Open", b"\x01"))
+
+    packet = mesh_pb2.FromRadio()
+    packet.channel.CopyFrom(_channel("Open", b"\x01"))
+    await interface._commit_staged_reconnect_packets([packet])
+
+    await interface.send_text_message("hello", channel_index=1)
+    interface._connection.send_mesh_packet.assert_awaited_once()
+
+
+async def test_a_completed_startup_exchange_confirms_the_slot() -> None:
+    interface = _interface(_channel("Open", b"\x01"), _channel("Open", b"\x01"))
+    _text_turn(interface)
+    interface._unconfirmed_channel_slots.add(1)
+    completed: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+    interface._pending_config_completions[5] = completed
+
+    interface._fail_pending_config_completions()
+    assert 1 in interface._unconfirmed_channel_slots
+
+    interface._pending_config_completions[5] = asyncio.get_running_loop().create_future()
+    packet = mesh_pb2.FromRadio(config_complete_id=5)
+    interface._resolve_pending_config_completion(packet)
+
+    await interface.send_text_message("hello", channel_index=1)
+    interface._connection.send_mesh_packet.assert_awaited_once()
