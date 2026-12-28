@@ -96,7 +96,7 @@ CHAT_STORAGE_VERSION = 1
 CHAT_STORAGE_SAVE_DELAY = 10  # seconds the history is held back before it is written to disk
 CHAT_TARGETS_TIMEOUT = 5
 CHAT_MAX_TEXT_BYTES = 200  # a Meshtastic text message, sender prefix included
-SEND_TEXT_TIMEOUT = 30  # seconds for a text to be sent and, if requested, acknowledged
+SEND_TEXT_TIMEOUT = 30  # seconds for the radio to take a text
 CHAT_ACK_TIMEOUT = 60  # seconds to wait for the mesh to acknowledge a message
 CHAT_DEDUPLICATE_WINDOW = 25  # the gateway can report the same packet more than once
 CHAT_HISTORY_PAGE_SIZE = 100
@@ -131,6 +131,7 @@ ATTR_SERVICE_DATA_TO = "to"
 ATTR_SERVICE_DATA_CHANNEL = "channel"
 ATTR_SERVICE_DATA_FROM = "from"
 ATTR_SERVICE_DATA_ACK = "ack"
+ATTR_SERVICE_DATA_ACCEPT_REPEAT = "accept_repeat"
 ATTR_SERVICE_DATA_REPLY_ID = "reply_id"
 ATTR_SERVICE_DATA_IS_REACTION = "is_reaction"
 
