@@ -359,6 +359,35 @@ async def test_stopping_fails_a_text_that_waits_for_a_change(
     assert radio.texts == []
 
 
+async def test_stopping_does_not_send_a_text_that_waits_for_space_in_the_radio(
+    radio: SlotRadio, interface: MeshInterface, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    radio.confirms_writes = False
+    radio._queue_status = mesh_pb2.QueueStatus(free=0, maxlen=16)
+    text = asyncio.create_task(interface.send_text_message("secret", channel_index=1))
+    await settle()
+    radio._queue_status = mesh_pb2.QueueStatus(free=1, maxlen=16)
+    write = await _start_write(radio, interface, OPEN)
+    assert not text.done()
+    send_disconnect = radio.send_disconnect
+
+    async def make_space_and_disconnect() -> bool:
+        await radio._update_queue_status(
+            mesh_pb2.FromRadio(queueStatus=mesh_pb2.QueueStatus(free=16, maxlen=16)),
+        )
+        await settle()
+        return await send_disconnect()
+
+    monkeypatch.setattr(radio, "send_disconnect", make_space_and_disconnect)
+    await interface.stop()
+
+    with pytest.raises(MeshtasticError):
+        await asyncio.wait_for(text, timeout=5)
+    with pytest.raises(MeshtasticError):
+        await asyncio.wait_for(write, timeout=5)
+    assert radio.texts == []
+
+
 async def test_a_change_during_which_the_connection_broke_is_read_back(
     radio: SlotRadio, interface: MeshInterface
 ) -> None:

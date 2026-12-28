@@ -889,10 +889,10 @@ class MeshInterface:
             return
 
         self._is_running.clear()
-        for index in list(self._channel_writes):
-            self._drop_channel_write(index)
         self._connected_node_ready.clear()
         self._is_stopped.set()
+        for index in list(self._channel_writes):
+            self._drop_channel_write(index)
         await self._pulse_identity_confirmation()
         # a startup exchange still waiting for the packet loop to drain will never
         # see its completion applied now; release it without signalling readiness
@@ -2739,6 +2739,8 @@ class MeshInterface:
         before = self._channel_identity(index)
 
         def check() -> None:
+            if self._is_stopped.is_set():
+                raise ClientApiNotConnectedError
             if self._channel_write_replacing(index) is not None:
                 raise _ChannelWritePendingError
             if self._channel_identity(index) != before:
