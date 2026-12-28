@@ -128,6 +128,7 @@ class SlotRadio(FakeRadio):
 @pytest.fixture(autouse=True)
 def _fast(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(interface_module, "_CHANNEL_READ_TIMEOUT_S", ACK_TIMEOUT, raising=False)
+    monkeypatch.setattr(interface_module, "_CHANNEL_READ_RETRY_S", ACK_TIMEOUT / 10, raising=False)
 
 
 @pytest.fixture
@@ -221,6 +222,35 @@ async def test_a_text_that_waits_for_its_turn_is_not_sent_on_a_channel_being_rep
     assert radio.texts == [b"first"]
 
 
+@pytest.mark.parametrize("is_lost", [True, False], ids=["lost", "applied"])
+async def test_a_text_that_waits_for_space_in_the_radio_waits_for_a_change_too(
+    radio: SlotRadio, interface: MeshInterface, *, is_lost: bool
+) -> None:
+    radio.confirms_writes = False
+    radio.loses_writes = is_lost
+    radio._queue_status = mesh_pb2.QueueStatus(free=0, maxlen=16)
+    text = asyncio.create_task(interface.send_text_message("hello", channel_index=1))
+    await settle()
+    write = asyncio.create_task(interface.write_channel(OPEN))
+    await settle()
+    assert not radio.wrote.is_set()
+    radio.receive(mesh_pb2.FromRadio(queueStatus=mesh_pb2.QueueStatus(free=16, maxlen=16)))
+    await asyncio.wait_for(radio.wrote.wait(), timeout=5)
+    await settle()
+    assert radio.texts == []
+
+    [saved] = await asyncio.gather(write, return_exceptions=True)
+    if is_lost:
+        assert isinstance(saved, MeshInterfaceRequestError)
+        await asyncio.wait_for(text, timeout=5)
+        assert radio.texts == [b"hello"]
+    else:
+        assert saved is None
+        with pytest.raises(ValueError, match="Channel #1 changed"):
+            await asyncio.wait_for(text, timeout=5)
+        assert radio.texts == []
+
+
 async def test_a_text_waits_for_a_lost_change_and_is_sent(radio: SlotRadio, interface: MeshInterface) -> None:
     radio.confirms_writes = False
     radio.loses_writes = True
@@ -271,21 +301,61 @@ async def test_a_text_on_a_channel_without_a_key_waits_for_the_key_of_the_primar
     assert radio.texts == []
 
 
-async def test_a_channel_that_cannot_be_read_back_is_learned_by_reconnecting(
+async def _reads(radio: SlotRadio, count: int) -> None:
+    async with asyncio.timeout(5):
+        for _ in range(count):
+            await radio.unanswered.get()
+
+
+async def test_a_text_waits_until_the_radio_answers_a_read_of_the_channel(
     radio: SlotRadio, interface: MeshInterface
 ) -> None:
-    radio.confirms_writes = False
-    radio.answers_reads = False
+    radio.confirms_writes = radio.answers_reads = False
+    radio.streams_old_channels = True
     write = await _start_write(radio, interface, OPEN)
     text = asyncio.create_task(interface.send_text_message("secret", channel_index=1))
 
     with pytest.raises(MeshInterfaceRequestError, match="No acknowledgement"):
         await write
+    await _reads(radio, 4)
+    assert radio.texts == []
+    assert not text.done()
+
+    radio.answers_reads = True
     with pytest.raises(ValueError, match="Channel #1 changed"):
         await asyncio.wait_for(text, timeout=5)
-
-    assert radio.connects > 1
     assert _known(interface) == OPEN
+    assert radio.texts == []
+
+
+async def test_reading_a_channel_back_keeps_a_working_connection(radio: SlotRadio, interface: MeshInterface) -> None:
+    radio.confirms_writes = radio.answers_reads = False
+    write = await _start_write(radio, interface, OPEN)
+
+    with pytest.raises(MeshInterfaceRequestError, match="No acknowledgement"):
+        await write
+    await _reads(radio, 4)
+
+    assert radio.connects == 1
+
+
+@pytest.mark.parametrize("is_read_back", [False, True], ids=["unconfirmed", "read-back"])
+async def test_stopping_fails_a_text_that_waits_for_a_change(
+    radio: SlotRadio, interface: MeshInterface, *, is_read_back: bool
+) -> None:
+    radio.confirms_writes = radio.answers_reads = False
+    write = await _start_write(radio, interface, OPEN)
+    text = asyncio.create_task(interface.send_text_message("secret", channel_index=1))
+    if is_read_back:
+        await _reads(radio, 1)
+    await settle()
+
+    await interface.stop()
+
+    with pytest.raises(MeshtasticError):
+        await asyncio.wait_for(text, timeout=1)
+    with pytest.raises(MeshtasticError):
+        await asyncio.wait_for(write, timeout=5)
     assert radio.texts == []
 
 
@@ -356,6 +426,8 @@ async def test_a_change_cancelled_while_it_is_read_back_holds_texts_until_it_is_
 
     with pytest.raises(asyncio.CancelledError):
         await write
+    assert not text.done()
+    radio.answers_reads = True
     with pytest.raises(ValueError, match="Channel #1 changed"):
         await asyncio.wait_for(text, timeout=5)
 
