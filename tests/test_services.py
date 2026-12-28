@@ -8,6 +8,7 @@ from collections import defaultdict
 from typing import Any
 from unittest.mock import AsyncMock
 
+import probatio as vol
 import pytest
 from homeassistant.core import HomeAssistant, ServiceCall
 
@@ -79,3 +80,32 @@ async def test_gateway_selection_with_partial_and_complete_metadata(
     else:
         assert result is services._SERVICE_CANT_HANDLE_RESPONSE
         send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("schema", "data"),
+    [
+        (services.SERVICE_SEND_TEXT_SCHEMA, {"text": "hi"}),
+        (services.SERVICE_SEND_DIRECT_MESSAGE_SCHEMA, {"to": "device", "message": "hi"}),
+        (services.SERVICE_BROADCAST_CHANNEL_MESSAGE_SCHEMA, {"channel": "entity", "message": "hi"}),
+    ],
+)
+@pytest.mark.parametrize("hop_limit", [0, 7])
+def test_the_send_actions_accept_a_hop_limit(schema: vol.Schema, data: dict[str, Any], hop_limit: int) -> None:
+    assert schema({**data, "hop_limit": hop_limit})["hop_limit"] == hop_limit
+
+
+@pytest.mark.parametrize(
+    ("schema", "data"),
+    [
+        (services.SERVICE_SEND_TEXT_SCHEMA, {"text": "hi"}),
+        (services.SERVICE_SEND_DIRECT_MESSAGE_SCHEMA, {"to": "device", "message": "hi"}),
+        (services.SERVICE_BROADCAST_CHANNEL_MESSAGE_SCHEMA, {"channel": "entity", "message": "hi"}),
+    ],
+)
+@pytest.mark.parametrize("hop_limit", [-1, 8])
+def test_the_send_actions_refuse_a_hop_limit_outside_the_firmware_range(
+    schema: vol.Schema, data: dict[str, Any], hop_limit: int
+) -> None:
+    with pytest.raises(vol.Invalid):
+        schema({**data, "hop_limit": hop_limit})

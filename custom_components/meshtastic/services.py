@@ -38,9 +38,11 @@ from .chat import DATA_CHAT, channel_conversation, node_conversation
 from .const import (
     ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_CHANNEL,
     ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_MESSAGE,
+    ATTR_SERVICE_DATA_ACCEPT_REPEAT,
     ATTR_SERVICE_DATA_ACK,
     ATTR_SERVICE_DATA_CHANNEL,
     ATTR_SERVICE_DATA_FROM,
+    ATTR_SERVICE_DATA_HOP_LIMIT,
     ATTR_SERVICE_DATA_IS_REACTION,
     ATTR_SERVICE_DATA_REPLY_ID,
     ATTR_SERVICE_DATA_TO,
@@ -64,6 +66,8 @@ from .data import DATA_COMPONENT, MeshtasticConfigEntry
 # a mesh packet id is never 0; 0 in the protobuf means "not a reply", so it would send a plain message or a reaction to
 # no message
 _REPLY_ID_SCHEMA = vol.All(vol.Coerce(int), vol.Range(min=1))
+# the firmware hop limit is three bits, so 7 is the most a message can ask for
+_HOP_LIMIT_SCHEMA = vol.All(vol.Coerce(int), vol.Range(min=0, max=7))
 
 SERVICE_SEND_TEXT_SCHEMA = vol.Schema(
     {
@@ -72,9 +76,11 @@ SERVICE_SEND_TEXT_SCHEMA = vol.Schema(
         vol.Optional(ATTR_SERVICE_DATA_FROM): cv.string,
         vol.Optional(ATTR_SERVICE_DATA_CHANNEL): cv.string,
         vol.Required(ATTR_SERVICE_DATA_ACK, default=False): cv.boolean,
+        vol.Optional(ATTR_SERVICE_DATA_ACCEPT_REPEAT, default=False): cv.boolean,
         vol.Optional(ATTR_SERVICE_SEND_TEXT_DATA_SENT_BY): vol.All(cv.string, vol.Length(max=CHAT_SENT_BY_MAX_LENGTH)),
         vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): _REPLY_ID_SCHEMA,
         vol.Optional(ATTR_SERVICE_DATA_IS_REACTION, default=False): cv.boolean,
+        vol.Optional(ATTR_SERVICE_DATA_HOP_LIMIT): _HOP_LIMIT_SCHEMA,
     }
 )
 
@@ -83,8 +89,10 @@ SERVICE_SEND_DIRECT_MESSAGE_SCHEMA = vol.Schema(
         vol.Required(ATTR_SERVICE_DATA_TO): cv.string,
         vol.Required(ATTR_SERVICE_SEND_DIRECT_MESSAGE_DATA_MESSAGE): cv.string,
         vol.Required(ATTR_SERVICE_DATA_ACK, default=True): cv.boolean,
+        vol.Optional(ATTR_SERVICE_DATA_ACCEPT_REPEAT, default=False): cv.boolean,
         vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): _REPLY_ID_SCHEMA,
         vol.Optional(ATTR_SERVICE_DATA_IS_REACTION, default=False): cv.boolean,
+        vol.Optional(ATTR_SERVICE_DATA_HOP_LIMIT): _HOP_LIMIT_SCHEMA,
     }
 )
 
@@ -95,6 +103,7 @@ SERVICE_BROADCAST_CHANNEL_MESSAGE_SCHEMA = vol.Schema(
         vol.Required(ATTR_SERVICE_DATA_ACK, default=True): cv.boolean,
         vol.Optional(ATTR_SERVICE_DATA_REPLY_ID): _REPLY_ID_SCHEMA,
         vol.Optional(ATTR_SERVICE_DATA_IS_REACTION, default=False): cv.boolean,
+        vol.Optional(ATTR_SERVICE_DATA_HOP_LIMIT): _HOP_LIMIT_SCHEMA,
     }
 )
 
@@ -121,6 +130,7 @@ _DEVICE_ID = re.compile(r"[0-9a-f]{32}")
 _ServiceHandler = Callable[[ServiceCall], Awaitable[ServiceResponse | object]]
 _ServiceImplementation = Callable[[ServiceCall, int, int | None], Awaitable[Mapping[str, Any] | None]]
 _service_handlers: dict[str, dict[str, _ServiceHandler]] = defaultdict(dict)
+_gateway_nums: dict[str, int] = {}
 
 SUPPORTED_SERVICES = {
     SERVICE_SEND_TEXT: SupportsResponse.OPTIONAL,
@@ -177,6 +187,7 @@ async def async_register_gateway(hass: HomeAssistant, entry: MeshtasticConfigEnt
 async def async_unregister_gateway(entry: MeshtasticConfigEntry) -> None:
     # the actions stay registered with no gateway loaded and answer with a validation error
     _service_handlers.pop(entry.entry_id, None)
+    _gateway_nums.pop(entry.entry_id, None)
 
 
 def _from_id(call: ServiceCall) -> str:
@@ -260,6 +271,11 @@ def _selected_entry_ids(hass: HomeAssistant, call: ServiceCall) -> set[str | Non
         if (data := getattr(entry, "runtime_data", None)) is None or data.proven_gateway_num is not None
     }
     return entry_ids & {d.config_entry_id for d in devices if d.via_device_id is not None} or None
+
+
+def _require_sent(*, sent: bool) -> None:
+    if not sent:
+        raise HomeAssistantError(translation_domain=DOMAIN, translation_key="message_not_sent")
 
 
 async def _build_default_handler(
@@ -368,19 +384,33 @@ async def _setup_service_send_direct_message_handler(
             gateway_node_id = next((int(i[1]) for i in gateway_device_entry.identifiers if i[0] == DOMAIN), None)
             if gateway_node_id != gateway_node["num"]:
                 return _SERVICE_CANT_HANDLE_RESPONSE
+        elif _gateway_nums.get(device_entry.config_entry_id) == to_node_id:
+            # the selected device is a gateway itself, so that gateway cannot be the sender; another
+            # gateway sends instead, unless there is none or the user has to choose between several
+            senders = [num for num in _gateway_nums.values() if num != to_node_id]
+            if not senders:
+                raise ServiceValidationError(translation_domain=DOMAIN, translation_key="direct_message_to_self")
+            if len(senders) > 1:
+                raise ServiceValidationError(translation_domain=DOMAIN, translation_key="direct_message_choose_sender")
+            if to_node_id == gateway_node["num"]:
+                return _SERVICE_CANT_HANDLE_RESPONSE
         if to_node_id == gateway_node["num"]:
             raise ServiceValidationError(translation_domain=DOMAIN, translation_key="direct_message_to_self")
 
         text = call.data[ATTR_SERVICE_SEND_DIRECT_MESSAGE_DATA_MESSAGE]
-        await client.send_text(
+        sent = await client.send_text(
             text=text,
             destination_id=cast("int", to_node_id),  # None is passed through as before
             want_ack=call.data[ATTR_SERVICE_DATA_ACK],
             reply_id=call.data.get(ATTR_SERVICE_DATA_REPLY_ID, None),
             is_reaction=call.data.get(ATTR_SERVICE_DATA_IS_REACTION, False),
+            accept_repeat=call.data[ATTR_SERVICE_DATA_ACCEPT_REPEAT],
+            hop_limit=call.data.get(ATTR_SERVICE_DATA_HOP_LIMIT),
         )
+        _require_sent(sent=sent)
         return None
 
+    _gateway_nums[entry.entry_id] = gateway_node["num"]
     _service_handlers[entry.entry_id][SERVICE_SEND_DIRECT_MESSAGE] = handle_service_call
 
 
@@ -415,13 +445,15 @@ async def _setup_service_broadcast_channel_message_handler(
         text = call.data[ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_MESSAGE]
         channel_index = await async_current_channel_index(entry, attributes[STATE_ATTRIBUTE_CHANNEL_INDEX])
 
-        await client.send_text(
+        sent = await client.send_text(
             text=text,
             channel_index=channel_index,
             want_ack=call.data[ATTR_SERVICE_DATA_ACK],
             reply_id=call.data.get(ATTR_SERVICE_DATA_REPLY_ID, None),
             is_reaction=call.data.get(ATTR_SERVICE_DATA_IS_REACTION, False),
+            hop_limit=call.data.get(ATTR_SERVICE_DATA_HOP_LIMIT),
         )
+        _require_sent(sent=sent)
         return None
 
     _service_handlers[entry.entry_id][SERVICE_BROADCAST_CHANNEL_MESSAGE] = handle_service_call
@@ -489,18 +521,22 @@ async def _setup_service_send_text_handler(
                     channel_index=channel_index,
                     want_ack=call.data[ATTR_SERVICE_DATA_ACK],
                     raise_on_error=True,
+                    hop_limit=call.data.get(ATTR_SERVICE_DATA_HOP_LIMIT),
                 )
             except vol.Invalid as e:
                 raise ServiceValidationError(str(e)) from e
             return
 
-        await client.send_text(
+        sent = await client.send_text(
             text=text,
             destination_id=to,
             channel_index=channel_index,
             want_ack=call.data[ATTR_SERVICE_DATA_ACK],
             reply_id=call.data.get(ATTR_SERVICE_DATA_REPLY_ID, None),
             is_reaction=call.data.get(ATTR_SERVICE_DATA_IS_REACTION, False),
+            accept_repeat=call.data[ATTR_SERVICE_DATA_ACCEPT_REPEAT],
+            hop_limit=call.data.get(ATTR_SERVICE_DATA_HOP_LIMIT),
         )
+        _require_sent(sent=sent)
 
     _service_handlers[entry.entry_id][SERVICE_SEND_TEXT] = await _build_default_handler(hass, entry, client, handler)
