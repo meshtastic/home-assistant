@@ -92,17 +92,21 @@ class SerialConnection(StreamingClientTransport, asyncio.Protocol):
                 self._writer = None
                 self._reader = None
                 writer.close()
-                closed = False
                 try:
                     # The port stays busy until the transport finishes closing, so a
                     # reload reopening it right away must wait for the release.
                     await asyncio.wait_for(writer.wait_closed(), _CLOSE_TIMEOUT_S)
-                    closed = True
+                except asyncio.CancelledError:
+                    writer.transport.abort()
+                    raise
                 except Exception:
                     self._logger.debug("Graceful close of serial port failed, aborting", exc_info=True)
-                finally:
-                    if not closed:
-                        writer.transport.abort()
+                    writer.transport.abort()
+                    # abort() returns before serialx closes the fd in a background
+                    # task, so wait bounded for that release too; a reload opening
+                    # the port meanwhile fails on the old fd's exclusive lock.
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(writer.wait_closed(), _CLOSE_TIMEOUT_S)
         finally:
             # Cancellation during the wait above must not skip log cleanup;
             # the CancelledError still propagates once this block finishes.

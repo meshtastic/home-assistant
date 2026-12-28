@@ -78,6 +78,42 @@ async def test_disconnect_does_not_hang_when_close_never_completes(
     assert connection._reader is None
 
 
+class AbortWriter(FakeWriter):
+    """A writer whose graceful close times out; abort frees the fd only when let go."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fd_release = asyncio.Event()
+        self.wait_calls = 0
+
+    async def wait_closed(self) -> None:
+        self.wait_calls += 1
+        if self.wait_calls == 1:
+            # The graceful close timed out, as wait_for reports it.
+            raise TimeoutError
+        await self.fd_release.wait()
+
+
+async def test_disconnect_waits_for_the_fd_release_after_aborting() -> None:
+    writer = AbortWriter()
+    connection = _connection(writer)
+
+    disconnect = asyncio.create_task(connection._disconnect())
+    await asyncio.sleep(0.05)
+
+    # abort() returned, but the fd still holds the port, so a reload must not
+    # reopen it yet.
+    assert writer.transport.aborted
+    assert not disconnect.done()
+
+    writer.fd_release.set()
+    await asyncio.wait_for(disconnect, 1)
+
+    assert writer.wait_calls == 2
+    assert connection._writer is None
+    assert connection._reader is None
+
+
 async def test_cancelled_disconnect_still_cleans_up_the_log_reader() -> None:
     writer = FakeWriter()
     connection = _connection(writer)
