@@ -9,6 +9,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import secrets
 from copy import deepcopy
 from datetime import timedelta
 from enum import StrEnum
@@ -34,7 +35,8 @@ from .aiomeshtastic import (
 from .aiomeshtastic import (
     TcpConnection as AioTcpConnection,
 )
-from .aiomeshtastic.errors import MeshRoutingError, MeshtasticError
+from .aiomeshtastic.const import TEXT_MESSAGE_INTERVAL
+from .aiomeshtastic.errors import MeshGatewayIdentityError, MeshRoutingError, MeshtasticError
 from .aiomeshtastic.protobuf import apponly_pb2, channel_pb2, mesh_pb2, portnums_pb2, storeforward_pb2
 from .const import (
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
@@ -44,12 +46,13 @@ from .const import (
     CONF_CONNECTION_TYPE,
     DOMAIN,
     LOGGER,
+    SEND_TEXT_TIMEOUT,
     ConnectionType,
 )
 from .renumber import canonical_node_num, node_public_key
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Iterable, Mapping, MutableMapping
+    from collections.abc import Awaitable, Callable, Coroutine, Iterable, Mapping, MutableMapping
     from types import TracebackType
 
     from google.protobuf.message import Message
@@ -126,14 +129,25 @@ class MeshtasticApiClientCommunicationError(
     """Exception to indicate a communication error."""
 
 
+class MeshtasticApiClientIdentityError(MeshtasticApiClientError):
+    """The endpoint serves a different radio than the entry was set up for."""
+
+
 class MeshtasticApiClient:
-    def __init__(
+    _texts_waiting = 0
+
+    def __init__(  # noqa: PLR0913
         self,
         data: Mapping[str, Any],
         hass: HomeAssistant,
         config_entry_id: str | None,
         *,
         no_nodes: bool = False,
+        expected_gateway_public_key: str | None = None,
+        expected_gateway_node_num: int | None = None,
+        gateway_identity_conflicted: bool = False,
+        on_gateway_key_learned: Callable[[str], None] | None = None,
+        on_gateway_identity_pinned: Callable[[int, str | None], None] | None = None,
     ) -> None:
         self._logger = LOGGER.getChild(self.__class__.__name__)
         self._connected = asyncio.Event()
@@ -165,7 +179,14 @@ class MeshtasticApiClient:
             raise ValueError(msg)
 
         self._interface = AioMeshInterface(
-            connection=connection, no_nodes=no_nodes, heartbeat_interval=timedelta(minutes=5)
+            connection=connection,
+            no_nodes=no_nodes,
+            heartbeat_interval=timedelta(minutes=5),
+            expected_gateway_public_key=expected_gateway_public_key,
+            expected_gateway_node_num=expected_gateway_node_num,
+            gateway_identity_conflicted=gateway_identity_conflicted,
+            on_gateway_key_learned=on_gateway_key_learned,
+            on_gateway_identity_pinned=on_gateway_identity_pinned,
         )
         self._packet_processor: asyncio.Task | None = None
         self._background_tasks: set[asyncio.Task] = set()
@@ -201,6 +222,8 @@ class MeshtasticApiClient:
     async def connect(self) -> None:
         try:
             await asyncio.wait_for(self._interface.start(), timeout=30)
+        except MeshGatewayIdentityError as e:
+            raise MeshtasticApiClientIdentityError from e
         except Exception as e:
             raise MeshtasticApiClientCommunicationError from e
 
@@ -214,6 +237,8 @@ class MeshtasticApiClient:
         if not ready:
             with contextlib.suppress(Exception):
                 await self._interface.stop()
+            if self.identity_refused:
+                raise MeshtasticApiClientIdentityError
             if exception:
                 raise MeshtasticApiClientCommunicationError from exception
             raise MeshtasticApiClientCommunicationError
@@ -244,8 +269,24 @@ class MeshtasticApiClient:
     def connection_state(self) -> ConnectionState:
         return self._interface.connection_state
 
+    @property
+    def identity_refused(self) -> bool:
+        return self._interface.identity_refused
+
     def add_connection_state_listener(self, listener: Callable[[ConnectionState], None]) -> Callable[[], None]:
         return self._interface.add_connection_state_listener(listener)
+
+    @property
+    def gateway_identity_version(self) -> int:
+        return self._interface.gateway_identity_version
+
+    @property
+    def expected_gateway_identity(self) -> tuple[int | None, str | None]:
+        return self._interface.expected_gateway_identity
+
+    def confirm_gateway_identity(self, node_num: int, public_key: str | None) -> None:
+        """Adopt the gateway identity entry setup proved and persisted."""
+        self._interface.confirm_gateway_identity(node_num, public_key)
 
     async def _async_wait_node_ready(self) -> None:
         # The readiness event is cleared whenever the connection drops or the node re-runs its config
@@ -256,6 +297,8 @@ class MeshtasticApiClient:
             msg = f"Node not ready after {NODE_READY_TIMEOUT} seconds"
             raise MeshtasticApiClientError(msg) from e
         if not ready:
+            if self.identity_refused:
+                raise MeshtasticApiClientIdentityError
             # readiness was cleared again before this waiter resumed
             msg = "Node stopped being ready"
             raise MeshtasticApiClientError(msg)
@@ -272,6 +315,16 @@ class MeshtasticApiClient:
         channels = self._interface.connected_node_channels()
         assert channels is not None  # noqa: S101  (iterated immediately; None raised TypeError already)
         return {channel.index: self._interface.channel_id(channel) for channel in channels}
+
+    def get_channels(self) -> tuple[list[Mapping[str, Any]], dict[int, str]] | None:
+        """Return the channels and the id firmware gives each, or None while the gateway is not ready."""
+        channels = self._interface.connected_node_channels()
+        if channels is None:
+            return None
+        return (
+            [self._message_to_dict(channel) for channel in channels],
+            {channel.index: self._interface.channel_id(channel) for channel in channels},
+        )
 
     async def async_get_node_local_config(self) -> dict:
         await self._async_wait_node_ready()
@@ -310,6 +363,10 @@ class MeshtasticApiClient:
             {node_id: MappingProxyType(node_info) for node_id, node_info in self._interface.nodes().items()}
         )
 
+    def get_node_view(self, node_id: int) -> Mapping[str, Any]:
+        """Return one node of ``get_nodes_view`` without going through the others; empty if the node is not known."""
+        return MappingProxyType(self._interface.nodes().get(node_id, {}))
+
     def _sender_names(self, node_id: int | None) -> tuple[str | None, str | None]:
         """
         Return the sender's (short name, long name) from the node DB, for message events.
@@ -340,13 +397,15 @@ class MeshtasticApiClient:
         self,
         text: str,
         message_id: int,
-        destination_id: int | str = MeshInterface.BROADCAST_ADDR,
-        channel_index: int | None = None,
+        destination_id: int = MeshInterface.BROADCAST_NUM,
+        channel_index: int = 0,
         *,
         reply_id: int | None = None,
         is_reaction: bool = False,
     ) -> None:
-        if destination_id == MeshInterface.BROADCAST_NUM or channel_index is not None:
+        to_channel: int | None
+        to_node: int | None
+        if destination_id == MeshInterface.BROADCAST_NUM:
             to_channel = channel_index
             to_node = None
         else:
@@ -373,6 +432,41 @@ class MeshtasticApiClient:
         event_data["message_id"] = message_id
         self._hass.bus.async_fire(EVENT_MESHTASTIC_API_TEXT_MESSAGE_OUT, event_data)
 
+    async def _send_text_message(
+        self,
+        timeout: float,  # noqa: ASYNC109
+        text: str,
+        *,
+        on_message_sent: Callable[[Packet], Awaitable[None]],
+        **kwargs: Any,
+    ) -> Packet | None:
+        """
+        Send a text, with time on top of ``timeout`` for the turns of the texts waiting before it.
+
+        Once the text is sent, ``timeout`` starts again for the acknowledgement.
+        """
+        limit = asyncio.timeout(timeout + self._texts_waiting * TEXT_MESSAGE_INTERVAL)
+        self._texts_waiting += 1
+        waiting = True
+
+        def stop_waiting() -> None:
+            nonlocal waiting
+            if waiting:
+                waiting = False
+                self._texts_waiting -= 1
+
+        async def _on_message_sent(packet: Packet) -> None:
+            stop_waiting()
+            if not limit.expired():
+                limit.reschedule(asyncio.get_running_loop().time() + timeout)
+            await on_message_sent(packet)
+
+        try:
+            async with limit:
+                return await self._interface.send_text_message(text, on_message_sent=_on_message_sent, **kwargs)
+        finally:
+            stop_waiting()
+
     async def send_text(  # noqa: PLR0913
         self,
         text: str,
@@ -397,25 +491,23 @@ class MeshtasticApiClient:
             await self._publish_event_text_message_out(
                 text,
                 packet.mesh_packet.id,
-                destination_id=destination_id,
-                channel_index=channel_index,
+                destination_id=packet.mesh_packet.to,
+                channel_index=packet.mesh_packet.channel,
                 reply_id=reply_id,
                 is_reaction=is_reaction,
             )
 
         try:
-            await asyncio.wait_for(
-                self._interface.send_text_message(
-                    text,
-                    destination=destination_id,
-                    want_ack=want_ack,
-                    channel_index=channel_index,
-                    packet_id=packet_id,
-                    reply_id=reply_id,
-                    is_reaction=is_reaction,
-                    on_message_sent=_on_message_sent,
-                ),
-                timeout=30,
+            await self._send_text_message(
+                SEND_TEXT_TIMEOUT,
+                text,
+                destination=destination_id,
+                want_ack=want_ack,
+                channel_index=channel_index,
+                packet_id=packet_id,
+                reply_id=reply_id,
+                is_reaction=is_reaction,
+                on_message_sent=_on_message_sent,
             )
         except TimeoutError:
             return False
@@ -451,17 +543,15 @@ class MeshtasticApiClient:
                 on_sent()
 
         try:
-            ack_packet = await asyncio.wait_for(
-                self._interface.send_text_message(
-                    text,
-                    destination=destination_id,
-                    want_ack=True,
-                    channel_index=channel_index,
-                    packet_id=packet_id,
-                    reply_id=reply_id,
-                    on_message_sent=_on_message_sent,
-                ),
-                timeout=ack_timeout,
+            ack_packet = await self._send_text_message(
+                ack_timeout,
+                text,
+                destination=destination_id,
+                want_ack=True,
+                channel_index=channel_index,
+                packet_id=packet_id,
+                reply_id=reply_id,
+                on_message_sent=_on_message_sent,
             )
         except TimeoutError:
             return None, None
@@ -906,6 +996,13 @@ class MeshtasticApiClient:
         except MeshtasticError as e:
             raise self._request_failed(e) from e
 
+    async def async_read_channel(self, index: int) -> None:
+        """Read a channel from the gateway again, as another client may have changed it since."""
+        try:
+            await self._interface.request_channel(index)
+        except MeshtasticError as e:
+            raise self._request_failed(e) from e
+
     async def async_write_channel(  # noqa: PLR0913
         self,
         index: int,
@@ -917,8 +1014,21 @@ class MeshtasticApiClient:
         downlink_enabled: bool,
         position_precision: int,
     ) -> Mapping[str, Any]:
-        """Write a channel to the gateway and return the channel as the gateway stored it."""
-        channel = channel_pb2.Channel(index=index, role=channel_pb2.Channel.Role.Value(role))
+        """
+        Write a channel to the gateway and return the channel as the gateway stored it.
+
+        Settings without a parameter keep the last known value. Another name or key gives a channel that has an id a
+        new one, as ``ChannelSettings.id`` asks for.
+        """
+        new_role = channel_pb2.Channel.Role.Value(role)
+        channel = channel_pb2.Channel()
+        current = next((c for c in self._interface.connected_node_channels() or [] if c.index == index), None)
+        if current is not None and channel_pb2.Channel.Role.DISABLED not in (current.role, new_role):
+            channel.CopyFrom(current)
+            if channel.settings.id and (channel.settings.name, channel.settings.psk) != (name, psk):
+                channel.settings.id = secrets.randbits(32)
+        channel.index = index
+        channel.role = new_role
         channel.settings.name = name
         channel.settings.psk = psk
         channel.settings.uplink_enabled = uplink_enabled
@@ -935,12 +1045,13 @@ class MeshtasticApiClient:
             stored = channel
         return self._message_to_dict(stored)
 
-    def channel_url(self, indexes: Iterable[int] | None = None, *, add: bool = False) -> str | None:
+    def channel_url(self, indexes: Iterable[int] | None = None, *, add: bool = False, lora: bool = True) -> str | None:
         """
         Build a meshtastic.org channel URL (the one the apps show as QR code).
 
         ``indexes`` limits the URL to those channels; ``add`` marks it as "add these channels" instead of
-        "replace all channels" for the app that scans it. None if no enabled channel matches.
+        "replace all channels" for the app that scans it. ``lora`` includes the LoRa settings of the gateway, which the
+        apps expect. None if no enabled channel matches.
         """
         channel_set = apponly_pb2.ChannelSet()
         for channel in self._interface.connected_node_channels() or []:
@@ -951,7 +1062,7 @@ class MeshtasticApiClient:
             channel_set.settings.append(channel.settings)
         if not channel_set.settings:
             return None
-        local_config = self._interface.connected_node_local_config()
+        local_config = self._interface.connected_node_local_config() if lora else None
         if local_config is not None:
             channel_set.lora_config.CopyFrom(local_config.lora)
         encoded = base64.urlsafe_b64encode(channel_set.SerializeToString()).decode("ascii").rstrip("=")

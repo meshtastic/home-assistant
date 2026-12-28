@@ -159,6 +159,9 @@ class FakeClient:
         self.calls += 1
         return self.nodes
 
+    def get_node_view(self, node_id: int) -> dict[str, Any]:
+        return self.nodes.get(node_id, {})
+
 
 class Sensor(MeshtasticNodeEntity):
     def _async_update_attrs(self) -> None:

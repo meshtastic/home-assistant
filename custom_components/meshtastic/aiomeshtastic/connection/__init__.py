@@ -6,7 +6,9 @@
 import asyncio
 import contextlib
 import logging
+import math
 import random
+import time
 from abc import abstractmethod
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
@@ -16,6 +18,7 @@ from typing import Any, Self
 import google
 from google.protobuf.message import Message
 
+from ..const import TEXT_MESSAGE_INTERVAL  # noqa: TID252
 from ..packet import Packet  # noqa: TID252
 from ..protobuf import mesh_pb2, portnums_pb2  # noqa: TID252
 from ..redact import without_secrets  # noqa: TID252
@@ -70,6 +73,11 @@ class ClientApiConnection:
         self._current_packet_id: int | None = None
         self._queue_status: mesh_pb2.QueueStatus | None = None
         self._queue_status_update = asyncio.Event()
+        self._link = 0
+        self._write_turn = asyncio.Lock()
+        self._text_turn = asyncio.Lock()
+        self._last_text_write = -math.inf
+        self._check_text: Callable[[], None] | None = None
         self._logger = LOGGER.getChild(self.__class__.__name__)
         self._reconnect_lock = asyncio.Lock()
         self._reconnect_in_progress = asyncio.Event()
@@ -84,6 +92,7 @@ class ClientApiConnection:
             raise
         except Exception as e:
             raise ClientApiConnectFailedError from e
+        self._start_new_link()
 
     async def disconnect(self) -> None:
         for listener in self._packet_stream_listeners:
@@ -134,14 +143,21 @@ class ClientApiConnection:
     ) -> None:
         await self.disconnect()
 
-    async def listen(self, on_start: Coroutine | None = None) -> AsyncGenerator[mesh_pb2.FromRadio, None]:
+    async def listen(
+        self, on_start: Coroutine | None = None, queue_size: int = 16
+    ) -> AsyncGenerator[mesh_pb2.FromRadio, None]:
+        """
+        Yield the received packets, after running ``on_start``.
+
+        Once ``queue_size`` packets wait to be taken, nothing more is received; 0 sets no limit.
+        """
         if not self.is_connected:
             if on_start is not None:
                 on_start.close()
             raise ClientApiNotConnectedError
 
         async with self._ensure_processing_packets():
-            with ClientApiConnectionPacketStreamListener() as listener:
+            with ClientApiConnectionPacketStreamListener(queue_size) as listener:
                 self._packet_stream_listeners.append(listener)
                 try:
                     if on_start is not None:
@@ -195,6 +211,22 @@ class ClientApiConnection:
             self._queue_status_update.set()
             self._queue_status_update.clear()
             self._logger.debug("New Queue Status: %s", repr(self._queue_status).replace("\n", ""))
+
+    def _start_new_link(self) -> None:
+        """Forget the packets counted on the previous link, and end the sends still waiting on it."""
+        self._link += 1
+        self._write_turn = asyncio.Lock()
+        if self._queue_status is not None:
+            maxlen = self._queue_status.maxlen
+            self._queue_status = mesh_pb2.QueueStatus(free=maxlen, maxlen=maxlen)
+        self._queue_status_update.set()
+        self._queue_status_update.clear()
+
+    def _require_link(self, link: int) -> None:
+        """Refuse a packet meant for an earlier link: the radio's channels may have changed since."""
+        if link != self._link:
+            msg = "Connection was replaced before the packet was sent"
+            raise ClientApiConnectionInterruptedError(msg)
 
     async def _notify_packet_stream_listeners(self, packet: mesh_pb2.FromRadio, *, sequential: bool = False) -> None:
         async def notify(listener: ClientApiConnectionPacketStreamListener, new_packet: mesh_pb2.FromRadio) -> None:
@@ -370,12 +402,13 @@ class ClientApiConnection:
                 except Exception:
                     self._logger.debug("Out callback failed", exc_info=True)
 
-        async for from_radio in self.listen(on_start=on_start()):
+        async for from_radio in self.listen(on_start=on_start(), queue_size=0):
             packet: Packet[Any] = Packet(from_radio)
-            if packet.data is None:
+            if packet.data is None or packet.data.request_id != to_radio.packet.id:
                 continue
 
-            if packet.data.request_id != to_radio.packet.id:
+            if packet.is_malformed:
+                self._logger.debug("Ignoring a malformed reply")
                 continue
 
             if packet.data.portnum == portnums_pb2.PortNum.ROUTING_APP:
@@ -422,12 +455,53 @@ class ClientApiConnection:
         finally:
             self._note_write(to_radio)
 
+    @asynccontextmanager
+    async def text_turn(self, check: Callable[[], None] | None = None) -> AsyncIterator[Callable[[], None]]:
+        """
+        Wait until the radio accepts another text; calling the given function after the write ends the turn.
+
+        ``check`` is called right before the write and refuses the text by raising an exception.
+        """
+        held = True
+
+        def end_turn() -> None:
+            nonlocal held
+            if held:
+                held = False
+                self._check_text = None
+                self._text_turn.release()
+
+        await self._text_turn.acquire()
+        self._check_text = check
+        try:
+            while (wait := self._text_gap()) > 0:  # noqa: ASYNC110
+                await asyncio.sleep(wait)
+            yield end_turn
+        finally:
+            end_turn()
+
+    def _text_gap(self) -> float:
+        """Return the seconds until the radio accepts another text."""
+        return self._last_text_write + TEXT_MESSAGE_INTERVAL - time.monotonic()
+
     async def forward(self, packet: bytes, to_radio: mesh_pb2.ToRadio) -> bool:
         """Send another client's ToRadio (the web client's or a proxy client's) to the radio as received."""
+        link = self._link
         try:
-            return await self._send_packet(packet)
+            async with self._write_turn:
+                self._require_link(link)
+                return await self._write(packet, to_radio)
         finally:
             self._note_write(to_radio)
+
+    async def _write(self, packet: bytes, to_radio: mesh_pb2.ToRadio) -> bool:
+        is_sent = True
+        try:
+            is_sent = await self._send_packet(packet)
+        finally:
+            if is_sent and to_radio.packet.decoded.portnum == portnums_pb2.PortNum.TEXT_MESSAGE_APP:
+                self._last_text_write = time.monotonic()
+        return is_sent
 
     def _note_write(self, to_radio: mesh_pb2.ToRadio) -> None:
         if self.on_write is not None:
@@ -438,30 +512,44 @@ class ClientApiConnection:
 
     async def _send_queued(self, to_radio: mesh_pb2.ToRadio) -> bool:
         packet: bytes = to_radio.SerializeToString()
+        link = self._link
 
         if not to_radio.HasField("packet"):
-            return await self._send_packet(packet)
+            async with self._write_turn:
+                self._require_link(link)
+                return await self._send_packet(packet)
         self._logger.debug(
             "Sending packet (id=0x%x fr=0x%x to=0x%x)",
             to_radio.packet.id,
             getattr(to_radio.packet, "from"),
             to_radio.packet.to,
         )
-        if self._queue_status is None:
-            self._logger.debug("No queue state available, sending directly")
-            return await self._send_packet(packet)
-        while self._queue_status.free == 0:
-            self._logger.debug("Queue is full, waiting")
-            queue_status_update_task = asyncio.create_task(self._queue_status_update.wait())
-            sleep_task = asyncio.create_task(asyncio.sleep(1.0))
-            try:
-                await asyncio.wait([queue_status_update_task, sleep_task], return_when=asyncio.FIRST_COMPLETED)
-            finally:  # also when the send itself is cancelled
-                queue_status_update_task.cancel()
-                sleep_task.cancel()
+        is_text = to_radio.packet.decoded.portnum == portnums_pb2.PortNum.TEXT_MESSAGE_APP
+        while True:
+            async with self._write_turn:
+                self._require_link(link)
+                is_queue_full = self._queue_status is not None and self._queue_status.free == 0
+                wait = self._text_gap() if is_text else 0
+                if not is_queue_full and wait <= 0:
+                    if is_text and self._check_text is not None:
+                        self._check_text()
+                    if self._queue_status is not None:
+                        self._queue_status.free -= 1
+                    return await self._write(packet, to_radio)
+            if is_queue_full:
+                await self._wait_for_queue_update()
+            else:
+                await asyncio.sleep(wait)
 
-        self._queue_status.free -= 1
-        return await self._send_packet(packet)
+    async def _wait_for_queue_update(self) -> None:
+        self._logger.debug("Queue is full, waiting")
+        queue_status_update_task = asyncio.create_task(self._queue_status_update.wait())
+        sleep_task = asyncio.create_task(asyncio.sleep(1.0))
+        try:
+            await asyncio.wait([queue_status_update_task, sleep_task], return_when=asyncio.FIRST_COMPLETED)
+        finally:  # also when the send itself is cancelled
+            queue_status_update_task.cancel()
+            sleep_task.cancel()
 
     @asynccontextmanager
     async def _ensure_processing_packets(self) -> AsyncIterator[None]:
@@ -566,6 +654,7 @@ class ClientApiConnection:
                         await self._disconnect()
                     self._logger.debug("Reconnect: disconnecting complete")
                 await self._connect()
+                self._start_new_link()
 
                 async with self._reconnect_status_lock:
                     self._reconnect_completed.set()

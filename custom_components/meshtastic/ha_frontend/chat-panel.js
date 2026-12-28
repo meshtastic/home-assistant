@@ -27,6 +27,7 @@ const TARGET_RETRY_MS = 10 * 1000;
 const TOOLTIP_DELAY_MS = 350;
 const OFFLINE_TEXT = "The gateway is not connected. History is still available.";
 const TARGETS_LOADING_TEXT = "Waiting for the channels and nodes of the gateway. History is still available.";
+const NO_SLOT_TEXT = "All channel slots are in use. You can create this channel as soon as one is free.";
 
 const STATUS_ICONS = {
   sending: { icon: "mdi:clock-outline", label: "Sending" },
@@ -556,6 +557,8 @@ class MeshtasticChatPanel extends HTMLElement {
     this._entryId = null;
     this._conversation = null;
     this._messages = new Map(); // `${entryId}|${conversation}` -> message[]
+    this._outdated = new Set(); // `${entryId}|${conversation}`, loaded again when opened
+    this._reloads = new Map(); // `${entryId}|${conversation}` -> updates received during its latest reload
     this._filter = "";
     this._menu = null; // the open choices, as "section:kind"
     this._showThread = false;
@@ -572,6 +575,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._loadError = null;
     this._onReady = null;
     this._details = null; // { kind: "node" | "channel", id, data, error, loading, busy, results }
+    this._creating = new Map(); // entry_id -> the details of the new channel that the gateway is still creating
     this._telemetryType = TELEMETRY_TYPES[0][0];
     this._mapCard = null;
     this._mapStates = null;
@@ -597,6 +601,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._narrow = narrow;
     if (this._menuButton) this._menuButton.narrow = narrow;
     this._applyLayout();
+    if (this._initialized) this._markReadAtEnd();
   }
 
   set panel(panel) {
@@ -610,7 +615,7 @@ class MeshtasticChatPanel extends HTMLElement {
   connectedCallback() {
     if (this._hass && this._initialized && !this._unsubscribe) {
       this._subscribe();
-      this._loadGateways();
+      this._reload();
     }
     this._addReadyListener();
     this._startRefresh();
@@ -629,10 +634,7 @@ class MeshtasticChatPanel extends HTMLElement {
   // reload after the websocket reconnected; registered only while the element is in the document
   _addReadyListener() {
     if (this._onReady || !this._hass || !this._initialized) return;
-    this._onReady = () => {
-      this._loadGateways();
-      this._reloadOpenConversation();
-    };
+    this._onReady = () => this._reload();
     this._hass.connection.addEventListener("ready", this._onReady);
   }
 
@@ -732,7 +734,7 @@ class MeshtasticChatPanel extends HTMLElement {
   _onUpdate(update) {
     const gateway = this._gateways.find((g) => g.entry_id === update.entry_id);
     if (update.kind === "gateway") {
-      const atEnd = this._isAtEnd();
+      const atEnd = this._isAtEnd(8);
       this._linkChanges.set(update.entry_id, this._loadsStarted);
       if (gateway) Object.assign(gateway, { available: update.available, targets_loaded: false });
       this._renderList();
@@ -743,22 +745,20 @@ class MeshtasticChatPanel extends HTMLElement {
     }
 
     const key = `${update.entry_id}|${update.conversation}`;
+    this._reloads.get(key)?.push(update);
 
     if (update.kind === "cleared") {
       // the history is known to be empty now; an empty list keeps the thread rendered instead of "Loading…"
       this._messages.set(key, []);
+      this._outdated.delete(key);
       if (gateway) delete gateway.conversations[update.conversation];
-      this._render();
+      this._render({ keepScroll: true });
       return;
     }
 
     const message = update.message;
     const cached = this._messages.get(key);
-    if (cached) {
-      const index = cached.findIndex((m) => m.id === message.id);
-      if (index >= 0) cached[index] = message;
-      else cached.push(message);
-    }
+    if (cached) this._applyUpdate(cached, update);
 
     if (gateway && update.kind === "message") {
       const summary = gateway.conversations[update.conversation] || { count: 0 };
@@ -776,29 +776,80 @@ class MeshtasticChatPanel extends HTMLElement {
     }
 
     const isOpen = update.entry_id === this._entryId && update.conversation === this._conversation;
-    if (isOpen && this._isThreadVisible()) this._markRead();
     this._renderList();
-    if (isOpen) this._renderMessages({ stickToBottom: true });
+    if (isOpen) this._renderMessages({ stickToBottom: update.kind === "message" && this._isAtEnd() });
   }
 
+  _applyUpdate(messages, { kind, message }) {
+    const index = messages.findIndex((m) => m.id === message.id);
+    if (index >= 0) messages[index] = message;
+    else if (kind === "message") messages.push(message);
+  }
+
+  // older messages are only added in front of the message they were requested for, and only the latest reload counts;
+  // returns whether the messages were loaded
   async _loadHistory(entryId, conversation, before) {
     const key = `${entryId}|${conversation}`;
     const request = { type: "meshtastic/chat/history", entry_id: entryId, conversation, limit: HISTORY_LIMIT };
+    const updates = [];
     if (before) request.before = before;
+    else this._reloads.set(key, updates);
     try {
-      const messages = await this._hass.callWS(request);
-      const existing = before ? this._messages.get(key) || [] : [];
-      this._messages.set(key, [...messages, ...existing]);
+      let messages = before ? await this._hass.callWS(request) : await this._loadShownPages(key, request);
+      if (before) {
+        const shown = this._messages.get(key) || [];
+        if (!shown.length || shown[0].ts !== before) return false;
+        messages = [...messages, ...shown];
+      } else {
+        if (this._reloads.get(key) !== updates) return false;
+        this._reloads.delete(key);
+        for (const update of updates) {
+          if (update.kind === "cleared") messages = [];
+          else this._applyUpdate(messages, update);
+        }
+        this._outdated.delete(key);
+      }
+      this._messages.set(key, messages);
+      return true;
     } catch (err) {
-      this._messages.set(key, this._messages.get(key) || []);
+      if (!before && this._reloads.get(key) === updates) {
+        this._reloads.delete(key);
+        this._outdated.add(key);
+        if (!this._messages.has(key)) this._messages.set(key, []);
+      }
       this._showError(errorText(err));
+      return false;
     }
   }
 
-  async _reloadOpenConversation() {
+  // the newest page, and the older ones back to the first message shown now
+  async _loadShownPages(key, request) {
+    let page = await this._hass.callWS(request);
+    let messages = page;
+    const isShownEarlier = (first) => {
+      const [shown] = this._messages.get(key) || [];
+      return !!shown && !!first && shown.ts < first.ts;
+    };
+    while (isShownEarlier(page[0])) {
+      page = await this._hass.callWS({ ...request, before: page[0].ts });
+      messages = [...page, ...messages];
+    }
+    return messages;
+  }
+
+  // reload the gateways and the open conversation; the others are loaded again when they are opened
+  async _reload() {
+    const gateways = this._loadGateways();
+    const open = `${this._entryId}|${this._conversation}`;
+    for (const key of this._messages.keys()) this._outdated.add(key);
     if (!this._entryId || !this._conversation) return;
     await this._loadHistory(this._entryId, this._conversation);
-    this._renderMessages({ stickToBottom: true });
+    this._renderList();
+    this._renderMessages();
+    await gateways;
+    if (open !== `${this._entryId}|${this._conversation}`) return;
+    this._markReadAtEnd();
+    this._renderList();
   }
 
   // ---------- helpers ----------
@@ -838,22 +889,32 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _isUnread(gateway, conversation) {
     const summary = gateway.conversations[conversation];
-    if (!summary || summary.direction !== "in") return false;
+    if (!summary) return false;
     const lastRead = (this._persisted.lastRead[gateway.entry_id] || {})[conversation] || 0;
-    return summary.ts > lastRead;
+    const loaded = this._messages.get(`${gateway.entry_id}|${conversation}`) || [];
+    return [summary, ...loaded].some((m) => m.direction === "in" && m.ts > lastRead);
   }
 
+  _markReadAtEnd() {
+    const gateway = this._gateway();
+    if (!gateway || !this._isThreadVisible() || !this._isAtEnd(8) || !this._isUnread(gateway, this._conversation)) return;
+    this._markRead();
+    this._renderList();
+  }
+
+  // marks the open conversation as read up to the newest message shown
   _markRead() {
     const gateway = this._gateway();
-    if (!gateway || !this._conversation) return;
-    const summary = gateway.conversations[this._conversation];
+    const key = `${this._entryId}|${this._conversation}`;
+    const shown = this._messages.get(key) || [];
+    if (!gateway || !shown.length || this._outdated.has(key)) return;
     const lastRead = (this._persisted.lastRead[gateway.entry_id] = this._persisted.lastRead[gateway.entry_id] || {});
-    lastRead[this._conversation] = summary ? summary.ts : Date.now() / 1000;
+    lastRead[this._conversation] = Math.max(...shown.map((m) => m.ts));
     saveState(this._persisted);
   }
 
   _isThreadVisible() {
-    if (this._mapView) return false;
+    if (this._mapView || !this.isConnected) return false;
     return !this._narrow || (this._showThread && !this._details);
   }
 
@@ -956,7 +1017,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!this._entryId || !conversation) return;
 
     const key = `${this._entryId}|${conversation}`;
-    if (!this._messages.has(key)) {
+    if (!this._messages.has(key) || this._outdated.has(key)) {
       await this._loadHistory(this._entryId, conversation);
     }
     if (this._conversation === conversation) {
@@ -990,10 +1051,8 @@ class MeshtasticChatPanel extends HTMLElement {
       // was sent in. Normally the subscription delivers the message first; this covers a missing subscription.
       const cached = this._messages.get(`${gateway.entry_id}|${conversation}`);
       const stillOpen = this._entryId === gateway.entry_id && this._conversation === conversation;
-      if (cached && !cached.some((m) => m.id === message.id)) {
-        cached.push(message);
-        if (stillOpen) this._renderMessages({ stickToBottom: true });
-      }
+      if (cached && !cached.some((m) => m.id === message.id)) cached.push(message);
+      if (cached && stillOpen) this._renderMessages({ stickToBottom: true });
       if (stillOpen && this._textarea.value === draft) {
         this._textarea.value = "";
         this._autoGrow();
@@ -1109,11 +1168,9 @@ class MeshtasticChatPanel extends HTMLElement {
     const key = `${this._entryId}|${this._conversation}`;
     const messages = this._messages.get(key) || [];
     if (!messages.length) return;
-    const scroller = this._messagesEl;
-    const previousHeight = scroller.scrollHeight;
-    await this._loadHistory(this._entryId, this._conversation, messages[0].ts);
+    if (!(await this._loadHistory(this._entryId, this._conversation, messages[0].ts))) return;
+    if (key !== `${this._entryId}|${this._conversation}`) return;
     this._renderMessages();
-    scroller.scrollTop = scroller.scrollHeight - previousHeight;
   }
 
   async _toggleFavorite(num) {
@@ -1148,11 +1205,15 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _openNewChannel() {
     const gateway = this._gateway();
-    if (!gateway || !gateway.can_manage_channels || !(gateway.free_channel_indexes || []).length) return;
+    const free = (gateway && gateway.free_channel_indexes) || [];
+    const pending = gateway && this._creating.get(gateway.entry_id);
+    if (!gateway || !gateway.can_manage_channels || !(pending || free.length)) return;
+    const open = this._details;
+    const isOpen = open && open.kind === "new-channel" && open.entryId === gateway.entry_id;
     this._hideTooltip();
-    this._details = {
+    this._details = pending || {
       kind: "new-channel",
-      id: gateway.free_channel_indexes[0],
+      id: isOpen && free.includes(open.id) ? open.id : free[0],
       entryId: gateway.entry_id,
       data: {},
       error: null,
@@ -1183,8 +1244,12 @@ class MeshtasticChatPanel extends HTMLElement {
     const gateway = this._gateway();
     if (!gateway) return;
     this._hideTooltip();
+    const { thread, place } = this._mapView || {
+      thread: `${this._entryId}|${this._conversation}`,
+      place: this._readingPlace(),
+    };
     if (this._narrow) this._closeDetails({ render: false });
-    const view = { entryId: gateway.entry_id, data: null, error: null, focus, element: null, markers: new Map() };
+    const view = { entryId: gateway.entry_id, data: null, error: null, focus, element: null, markers: new Map(), thread, place };
     this._mapView = view;
     this._applyLayout();
     this._renderFullMap();
@@ -1198,12 +1263,13 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _closeFullMap({ render = true } = {}) {
     if (!this._mapView) return;
+    const { thread, place } = this._mapView;
     this._mapView = null;
     this._fullMapEl.hidden = true;
     this._fullMapEl.innerHTML = "";
     if (render) {
       this._applyLayout();
-      this._renderThread();
+      this._renderThread({ keepScroll: thread === `${this._entryId}|${this._conversation}`, place });
     }
   }
 
@@ -1362,6 +1428,7 @@ class MeshtasticChatPanel extends HTMLElement {
       const element = this._formField(form, name);
       if (!element) continue;
       if (element.type === "checkbox") element.checked = value;
+      else if (element.options && ![...element.options].some((option) => option.value === value)) continue;
       else element.value = value;
     }
     const custom = this._formField(form, "custom_key");
@@ -1397,7 +1464,15 @@ class MeshtasticChatPanel extends HTMLElement {
       this._showError(`Channel names are limited to ${gateway.channel_name_max_bytes} bytes`);
       return;
     }
+    if (!values.key) {
+      this._showError("Enter a key, or choose “No encryption”");
+      return;
+    }
     const creating = details.kind === "new-channel";
+    if (creating && !this._formField(form, "index").value) {
+      this._showError(this._gatewayNotice(gateway) || NO_SLOT_TEXT);
+      return;
+    }
     const current = creating ? null : details.data;
     const message = { type: "meshtastic/chat/channel/set", entry_id: gateway.entry_id, index: values.index };
     const changes = [];
@@ -1442,7 +1517,15 @@ class MeshtasticChatPanel extends HTMLElement {
           .join("\n")}\n\nThe gateway applies them immediately.`;
     // eslint-disable-next-line no-alert
     if (!window.confirm(prompt)) return;
-    await this._applyChannel(message, details, creating ? "Creating…" : "Saving…");
+    if (creating) this._creating.set(gateway.entry_id, details);
+    try {
+      await this._applyChannel(message, details, creating ? "Creating…" : "Saving…");
+    } finally {
+      if (creating) {
+        this._creating.delete(gateway.entry_id);
+        this._renderList();
+      }
+    }
   }
 
   async _disableChannel() {
@@ -1475,34 +1558,42 @@ class MeshtasticChatPanel extends HTMLElement {
     this._renderDetails();
     let result;
     try {
-      result = await this._hass.callWS(message);
+      // the slot can hold another channel by now; the gateway only applies the change to the one shown here
+      result = await this._hass.callWS({ ...message, expected_url: details.data.settings_url ?? null });
     } catch (err) {
       details.busy = null;
       if (this._details === details) this._renderDetails();
       this._showError(errorText(err));
       return;
     }
-    details.busy = null;
     await this._loadGateways();
+    details.busy = null;
     if (this._details !== details) return;
     if (result.role === "DISABLED") {
       this._closeDetails({ render: false });
       if (this._conversation === result.conversation) this._selectConversation(this._defaultConversation(this._gateway()), { showThread: false });
-      this._render();
+      this._render({ keepScroll: true });
       return;
     }
     // show the stored channel; a new channel also becomes the open conversation
     this._details = { ...details, kind: "channel", id: result.index, data: result, error: null, loading: false };
-    if (this._conversation !== result.conversation) {
+    this._detailsEl.querySelector("form.channel-form")?.remove();
+    const isOpen = this._conversation === result.conversation;
+    if (!isOpen) {
       this._conversation = result.conversation;
       this._showThread = !this._narrow;
       this._persisted.conversation = this._persisted.conversation || {};
       this._persisted.conversation[this._entryId] = result.conversation;
       saveState(this._persisted);
-      if (!this._messages.has(`${this._entryId}|${result.conversation}`)) this._loadHistory(this._entryId, result.conversation).then(() => this._renderMessages({ stickToBottom: true }));
+      const key = `${this._entryId}|${result.conversation}`;
+      if (!this._messages.has(key) || this._outdated.has(key)) {
+        this._loadHistory(this._entryId, result.conversation).then(() => {
+          if (key === `${this._entryId}|${this._conversation}`) this._renderMessages({ stickToBottom: true });
+        });
+      }
     }
     this._applyLayout();
-    this._render();
+    this._render({ keepScroll: isOpen });
   }
 
   async _copyText(text) {
@@ -1549,6 +1640,7 @@ class MeshtasticChatPanel extends HTMLElement {
       this._applyLayout();
       this._renderDetails();
       this._renderList();
+      this._markReadAtEnd();
     }
   }
 
@@ -2036,7 +2128,10 @@ class MeshtasticChatPanel extends HTMLElement {
         custom.hidden = ev.target.value !== "custom";
         if (!custom.hidden) custom.focus();
       }
-      if (ev.target.matches("select[name=index]") && this._details) this._details.id = Number(ev.target.value);
+      if (ev.target.matches("select[name=index]") && this._details) {
+        this._details.id = Number(ev.target.value);
+        ev.target.form.dataset.index = ev.target.value;
+      }
     });
 
     this._messagesEl.addEventListener("click", (ev) => {
@@ -2048,6 +2143,8 @@ class MeshtasticChatPanel extends HTMLElement {
       const quote = ev.target.closest("[data-action=goto]");
       if (quote) this._flashMessage(quote.dataset.id);
     });
+
+    this._messagesEl.addEventListener("scroll", () => this._markReadAtEnd());
 
     this._messagesEl.addEventListener("keydown", (ev) => {
       const quote = ev.target.closest("[data-action=goto]");
@@ -2243,7 +2340,8 @@ class MeshtasticChatPanel extends HTMLElement {
     const notice = this._gatewayNotice(gateway);
     const unavailable = notice ? `<p class="empty warning">${notice}</p>` : "";
 
-    const canCreate = gateway.can_manage_channels && !notice && (gateway.free_channel_indexes || []).length > 0;
+    const hasSlot = this._creating.has(gateway.entry_id) || (gateway.free_channel_indexes || []).length > 0;
+    const canCreate = gateway.can_manage_channels && !notice && hasSlot;
     const own = gateway.gateway || {};
     const gatewayOpen = this._details && this._details.kind === "node" && this._details.id === own.num;
     const gatewayRow =
@@ -2282,7 +2380,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _listItem(gateway, conversation, { avatar, title, badge = "", trailing = "", meta = "", node = null }) {
     const summary = gateway.conversations[conversation];
-    const unread = this._isUnread(gateway, conversation) && conversation !== this._conversation;
+    const unread = this._isUnread(gateway, conversation);
     const preview = summary
       ? `${summary.direction === "out" ? "You: " : ""}${summary.text}`
       : meta;
@@ -2312,7 +2410,7 @@ class MeshtasticChatPanel extends HTMLElement {
     `;
   }
 
-  _renderThread({ keepScroll = false } = {}) {
+  _renderThread({ keepScroll = false, place = null } = {}) {
     if (!this._headerEl) return;
     const gateway = this._gateway();
     const info = this._conversationInfo(gateway, this._conversation);
@@ -2369,7 +2467,7 @@ class MeshtasticChatPanel extends HTMLElement {
       info.kind === "channel"
         ? `Message ${info.name}${info.public ? " (public)" : ""}`
         : `Message ${info.long_name}`;
-    this._renderMessages({ stickToBottom: !keepScroll });
+    this._renderMessages({ stickToBottom: !keepScroll, place });
     this._updateComposer();
   }
 
@@ -2379,19 +2477,44 @@ class MeshtasticChatPanel extends HTMLElement {
     this._messagesEl.innerHTML = html;
   }
 
-  _isAtEnd() {
+  _isAtEnd(tolerance = 80) {
     const scroller = this._messagesEl;
-    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < tolerance;
   }
 
-  _renderMessages({ stickToBottom = false } = {}) {
+  // what the reader sees: the first message in view, or the last one of all at the end of the conversation
+  _readingPlace() {
+    const scroller = this._messagesEl;
+    if (!this._isThreadVisible() || !scroller.clientHeight) return null;
+    const rows = [...scroller.querySelectorAll("[data-message]")];
+    const top = scroller.getBoundingClientRect().top;
+    const atEnd = this._isAtEnd(8);
+    const row = atEnd ? rows.at(-1) : rows.find((r) => r.getBoundingClientRect().bottom > top);
+    return row ? { id: row.dataset.message, offset: row.getBoundingClientRect().top - top, atEnd } : null;
+  }
+
+  // goes back to that place; from the end it goes to the first message added since, as far down as there are messages
+  _showPlace({ id, offset, atEnd }) {
+    const scroller = this._messagesEl;
+    const rows = [...scroller.querySelectorAll("[data-message]")];
+    const index = rows.findIndex((r) => r.dataset.message === id);
+    const row = atEnd || index < 0 ? rows[index + 1] : rows[index];
+    if (!row) {
+      scroller.scrollTop = scroller.scrollHeight;
+      return;
+    }
+    const top = row.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    scroller.scrollTop += top - (atEnd || index < 0 ? 0 : offset);
+  }
+
+  _renderMessages({ stickToBottom = false, place = null } = {}) {
     if (!this._messagesEl) return;
     const gateway = this._gateway();
     if (!gateway || !this._conversation) return;
     const key = `${this._entryId}|${this._conversation}`;
     const messages = this._messages.get(key);
     const scroller = this._messagesEl;
-    const atBottom = this._isAtEnd();
+    const kept = place || this._readingPlace();
 
     if (!messages) {
       this._setMessagesHtml(`<p class="empty center">Loading…</p>`);
@@ -2457,7 +2580,9 @@ class MeshtasticChatPanel extends HTMLElement {
     }
 
     this._setMessagesHtml(html);
-    if (stickToBottom || atBottom) scroller.scrollTop = scroller.scrollHeight;
+    if (stickToBottom) scroller.scrollTop = scroller.scrollHeight;
+    else if (kept) this._showPlace(kept);
+    this._markReadAtEnd();
   }
 
   // the quoted message of a reply: who said what, kept with the reply; clicking it jumps to the original
@@ -2572,6 +2697,11 @@ class MeshtasticChatPanel extends HTMLElement {
     this._detailsErrorEl = el.querySelector(".error");
     const form = el.querySelector("form.channel-form");
     if (form && draft && draft.index === form.dataset.index) this._restoreChannelFormDraft(form, draft);
+    const slot = form && details.kind === "new-channel" ? this._formField(form, "index") : null;
+    if (slot && slot.value) {
+      details.id = Number(slot.value);
+      form.dataset.index = slot.value;
+    }
 
     const mapContainer = el.querySelector(".map");
     if (mapContainer) {
@@ -2843,6 +2973,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const creating = !channel;
     const primary = !creating && channel.role === "PRIMARY";
     const busy = details.busy;
+    const noSlot = creating && !busy && !(gateway.free_channel_indexes || []).length;
     const currentBits = creating ? 32 : channel.position_precision_bits || 0;
     const bits = PRECISION_BITS.includes(currentBits) ? PRECISION_BITS : [...PRECISION_BITS, currentBits].sort((a, b) => a - b);
     const precisionOptions = bits
@@ -2856,7 +2987,7 @@ class MeshtasticChatPanel extends HTMLElement {
            <select name="index">${(gateway.free_channel_indexes || [])
              .map((i) => `<option value="${i}" ${i === details.id ? "selected" : ""}>Channel ${i}</option>`)
              .join("")}</select>
-         </label>`
+         </label>${noSlot ? `<p class="hint" role="status">${escapeHtml(this._gatewayNotice(gateway) || NO_SLOT_TEXT)}</p>` : ""}`
       : "";
     const keyField = primary
       ? `<p class="hint">The key of the primary channel can only be changed in the Meshtastic app: a wrong key cuts the gateway off the mesh.</p>`
@@ -2880,7 +3011,7 @@ class MeshtasticChatPanel extends HTMLElement {
           <select name="position_precision" ${busy ? "disabled" : ""}>${precisionOptions}</select>
         </label>
         <div class="actions">
-          <button type="submit" class="chip-button primary" ${busy ? "disabled" : ""}>
+          <button type="submit" class="chip-button primary" ${busy || noSlot ? "disabled" : ""}>
             <ha-icon icon="${creating ? "mdi:plus" : "mdi:content-save-outline"}"></ha-icon>${busy || (creating ? "Create channel" : "Save changes")}
           </button>
           ${

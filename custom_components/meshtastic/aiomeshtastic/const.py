@@ -16,3 +16,7 @@ class Undefined:
 
 UNDEFINED: Any = Undefined()  # Any: it is the default of float-typed parameters
 LOGGER = logging.getLogger(__package__)
+
+# seconds between two texts; from 2.7 on, PhoneAPI::handleToRadioPacket in the firmware refuses a text within
+# TWO_SECONDS_MS of the last one, counted from when they arrive at the radio
+TEXT_MESSAGE_INTERVAL = 2.5
