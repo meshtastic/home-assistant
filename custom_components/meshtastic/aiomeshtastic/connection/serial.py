@@ -21,6 +21,10 @@ class SerialConnectionError(ClientApiConnectionError):
     pass
 
 
+# wait_closed() can hang while the transport releases the port; reload must not wait forever
+_CLOSE_TIMEOUT_S = 5.0
+
+
 class SerialConnection(StreamingClientTransport, asyncio.Protocol):
     def __init__(self, device: str, baud_rate: int = 115200, *, debug_logs: bool = False) -> None:
         super().__init__()
@@ -83,9 +87,21 @@ class SerialConnection(StreamingClientTransport, asyncio.Protocol):
 
     async def _disconnect(self) -> None:
         if self._writer:
-            self._writer.close()
+            writer = self._writer
             self._writer = None
             self._reader = None
+            writer.close()
+            closed = False
+            try:
+                # The port stays busy until the transport finishes closing, so a
+                # reload reopening it right away must wait for the release.
+                await asyncio.wait_for(writer.wait_closed(), _CLOSE_TIMEOUT_S)
+                closed = True
+            except Exception:
+                self._logger.debug("Graceful close of serial port failed, aborting", exc_info=True)
+            finally:
+                if not closed:
+                    writer.transport.abort()
 
         if self._log_reader:
             self._log_reader.at_eof()
