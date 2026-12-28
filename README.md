@@ -142,6 +142,9 @@ primary channel can get a new key. The entity's attributes, its logbook and the 
 channel after a reload or restart of the integration. When the channel is gone by then and another one has its slot, the
 old entity is removed and the other channel gets its own; automations using the old one need to point at a new one.
 
+Choosing the sending gateway in an action by its Home Assistant device or entity selects that gateway, even when
+another loaded gateway shares its node number after renumbering.
+
 The integration is classified as `local_push`: Home Assistant is notified as soon as new state is available.
 Polling is only a fallback should the push mechanism stop working.
 
@@ -149,7 +152,7 @@ Polling is only a fallback should the push mechanism stop working.
 Using notification platform and the generated `notify.mesh_*` entities is the recommended way to send messages to the mesh when you don't need control over all the details 
 (which gateway to use, acknowledgements, etc.)
 
-Messages travel as many hops as the gateway radio's own hop limit allows (in its LoRa settings, 3 by default).
+Messages travel as many hops as the gateway radio's own hop limit allows (in its LoRa settings, 3 by default). The `send_text`, `send_direct_message` and `broadcast_channel_message` actions take an optional `hop_limit` from 0 to 7 for that one message, for example one more than the hops a message took to arrive; leaving it out uses the radio's limit, and the radio's settings are not changed. A `hop_limit` of 0 reaches direct neighbours only and cannot be combined with requesting an acknowledgement, because the radio fills in its own limit for acknowledged messages.
 
 Depending on your needs, all nodes from the gateway's node database as well as the channels can be made available as notification targets.
 
@@ -167,6 +170,16 @@ for an example on how to use it, see [official documentation](https://www.home-a
 
 For nodes selected as part of the configuration, device triggers and device actions are available.
 Prefer using device actions and triggers in your automation over using (service) actions.
+
+With `ack: true`, the `send_direct_message`, `broadcast_channel_message` and `send_text` actions fail when no
+acknowledgement arrives within 60 seconds or the radio reports an error. A direct message has to be acknowledged by its
+recipient; it is not enough that another node repeated it. The message may have arrived even if the action fails, because
+the acknowledgement can get lost on the way back, so sending it again can make it show up twice. For a channel, the
+acknowledgement means that another node repeated the message. Use `ack: false`, or `continue_on_error: true` on the
+action, if the automation should go on regardless. While [Mesh Chat](#automations-and-other-chats) is enabled, `send_text`
+does not wait for the acknowledgement and the chat shows it instead, except for replies and reactions, which the chat
+does not record.
+Device actions and `notify` entities never fail because of a missing acknowledgement.
 
 #### Triggers
 There are triggers when messages have been sent or have been received.

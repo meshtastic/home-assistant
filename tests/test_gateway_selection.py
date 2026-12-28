@@ -18,6 +18,7 @@ from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.meshtastic.aiomeshtastic import MeshInterface
 from custom_components.meshtastic.const import (
+    CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_FILTER_NODES,
     DOMAIN,
     SERVICE_REQUEST_POSITION,
@@ -53,6 +54,12 @@ class Gateway(NamedTuple):
 
     def channel_entity_id(self, hass: HomeAssistant) -> str:
         unique_id = GatewayChannelEntity.build_unique_id(self.entry.entry_id, self.num, PRIVATE_CHANNEL_INDEX)
+        entity_id = er.async_get(hass).async_get_entity_id(DOMAIN, DOMAIN, unique_id)
+        assert entity_id is not None
+        return entity_id
+
+    def gateway_entity_id(self, hass: HomeAssistant) -> str:
+        unique_id = f"{self.entry.entry_id}_gateway_{self.num}"
         entity_id = er.async_get(hass).async_get_entity_id(DOMAIN, DOMAIN, unique_id)
         assert entity_id is not None
         return entity_id
@@ -365,3 +372,77 @@ async def test_a_channel_index_without_from_uses_the_first_gateway(
     gateway_a.client.send_text.assert_awaited_once()
     assert gateway_a.client.send_text.await_args.kwargs["destination_id"] == MeshInterface.BROADCAST_ADDR
     gateway_b.client.send_text.assert_not_awaited()
+
+
+# Bravo's own key: its entry was set up at GATEWAY_B_NUM, then the radio
+# renumbered onto Alpha's number reporting this key, so both loaded
+# gateways share GATEWAY_NUM with distinct devices and entities
+BRAVO_KEY = "YnJhdm8ta2V5LWJ5dGVzLWZvci10aGUtdGVzdHMtMDAwMDAwMDA="
+
+
+async def setup_shared_number_gateways(hass: HomeAssistant, *, bravo_first: bool) -> tuple[Gateway, Gateway]:
+    gateway_a = make_gateway(GATEWAY_NUM, PEER_A_NUM, "Alpha")
+    gateway_b = make_gateway(GATEWAY_NUM, PEER_B_NUM, "Bravo")
+    gateway_b.client.nodes[GATEWAY_NUM] = make_node(GATEWAY_NUM, "Bravo", BRAVO_KEY)
+    ordered = (gateway_b, gateway_a) if bravo_first else (gateway_a, gateway_b)
+    with (
+        patch(
+            "custom_components.meshtastic.MeshtasticApiClient",
+            side_effect=[gateway.client for gateway in ordered],
+        ),
+        patch("custom_components.meshtastic.fetch_meshtastic_hardware_names", AsyncMock(return_value={})),
+    ):
+        for gateway in ordered:
+            gateway.entry.add_to_hass(hass)
+            if gateway is gateway_b:
+                hass.config_entries.async_update_entry(
+                    gateway.entry,
+                    unique_id=str(GATEWAY_B_NUM),
+                    data={**gateway.entry.data, CONF_GATEWAY_PUBLIC_KEY: BRAVO_KEY},
+                )
+            assert await hass.config_entries.async_setup(gateway.entry.entry_id)
+            await hass.async_block_till_done()
+    return gateway_a, gateway_b
+
+
+@pytest.mark.parametrize("bravo_first", [False, True])
+@pytest.mark.parametrize("selector", ["device", "gateway_entity", "channel_entity"])
+async def test_from_selects_its_gateway_when_two_gateways_share_a_node_number(
+    hass: HomeAssistant, *, bravo_first: bool, selector: str
+) -> None:
+    gateway_a, gateway_b = await setup_shared_number_gateways(hass, bravo_first=bravo_first)
+    from_id = {
+        "device": gateway_b.device_id(hass, GATEWAY_NUM),
+        "gateway_entity": gateway_b.gateway_entity_id(hass),
+        "channel_entity": gateway_b.channel_entity_id(hass),
+    }[selector]
+    assert from_id != gateway_a.device_id(hass, GATEWAY_NUM)
+
+    await send_text(hass, channel=gateway_b.channel_entity_id(hass), **{"from": from_id})
+
+    gateway_a.client.send_text.assert_not_awaited()
+    gateway_b.client.send_text.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("action", "method", "data"),
+    [
+        (SERVICE_REQUEST_TELEMETRY, "request_telemetry", {"type": "device_metrics"}),
+        (SERVICE_REQUEST_POSITION, "request_position", {}),
+        (SERVICE_REQUEST_TRACEROUTE, "request_traceroute", {}),
+    ],
+)
+async def test_a_request_from_selects_its_gateway_when_two_gateways_share_a_node_number(
+    hass: HomeAssistant, action: str, method: str, data: dict[str, str]
+) -> None:
+    gateway_a, gateway_b = await setup_shared_number_gateways(hass, bravo_first=False)
+
+    await hass.services.async_call(
+        DOMAIN,
+        action,
+        {"to": str(PEER_B_NUM), "from": gateway_b.device_id(hass, GATEWAY_NUM), **data},
+        blocking=True,
+    )
+
+    getattr(gateway_a.client, method).assert_not_awaited()
+    getattr(gateway_b.client, method).assert_awaited_once()
