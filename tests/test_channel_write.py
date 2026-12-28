@@ -202,6 +202,30 @@ async def test_exact_default_key_readback_is_saved() -> None:
     assert stored.settings.psk == default_key
 
 
+async def test_a_public_channel_save_returns_the_firmware_limited_precision() -> None:
+    """Firmware 2.8.4 stores 15 bits on a public channel asked for 32; that save succeeded."""
+    requested = _channel("Open", b"\x01")
+    requested.settings.module_settings.position_precision = 32
+    readback = _channel("Open", b"\x01")
+    readback.settings.module_settings.position_precision = 15
+    interface = _interface(_channel("Private"), readback)
+
+    stored = await interface.write_channel(requested)
+
+    assert stored.settings.module_settings.position_precision == 15
+
+
+async def test_a_private_channel_precision_reduction_is_not_saved() -> None:
+    requested = _channel("Private", b"n" * 32)
+    requested.settings.module_settings.position_precision = 32
+    readback = _channel("Private", b"n" * 32)
+    readback.settings.module_settings.position_precision = 15
+    interface = _interface(_channel("Old"), readback)
+
+    with pytest.raises(MeshInterfaceRequestError, match="did not store"):
+        await interface.write_channel(requested)
+
+
 @pytest.mark.parametrize("field", ["id", "use_aead"])
 async def test_a_readback_with_another_id_or_aead_setting_is_not_saved(field: str) -> None:
     requested = _channel("New")
@@ -251,26 +275,41 @@ async def test_a_failed_primary_readback_blocks_a_secondary_inheriting_its_key()
     interface._connection.send_mesh_packet.assert_not_awaited()
 
 
-async def test_a_completed_configuration_refresh_confirms_the_slot() -> None:
+async def test_a_stale_reconnect_does_not_release_texts_on_the_slot() -> None:
+    """
+    A reconnect snapshot can predate the queued write, so it must not clear the block.
+
+    The write was acknowledged and its readback dropped; the reconnect then
+    reports the old private channel while the radio applies the queued
+    change to the public one. Only an explicit read confirms the slot.
+    """
     interface = _interface(_channel("Private"), MeshInterfaceRequestError("No response received"))
     _text_turn(interface)
     with pytest.raises(MeshInterfaceRequestError, match="No response"):
         await interface.write_channel(_channel("Open", b"\x01"))
 
     packet = mesh_pb2.FromRadio()
-    packet.channel.CopyFrom(_channel("Open", b"\x01"))
+    packet.channel.CopyFrom(_channel("Private"))
     await interface._commit_staged_reconnect_packets([packet])
+
+    with pytest.raises(ValueError, match="not confirmed"):
+        await interface.send_text_message("secret", channel_index=1)
+    interface._connection.send_mesh_packet.assert_not_awaited()
+
+    confirmed = SimpleNamespace(app_payload=admin_pb2.AdminMessage())
+    confirmed.app_payload.get_channel_response.CopyFrom(_channel("Open", b"\x01"))
+    interface.send_admin_message_await_response = AsyncMock(return_value=confirmed)
+    await interface.request_channel(1)
 
     await interface.send_text_message("hello", channel_index=1)
     interface._connection.send_mesh_packet.assert_awaited_once()
 
 
-async def test_a_completed_startup_exchange_confirms_the_slot() -> None:
+async def test_a_completed_startup_exchange_does_not_confirm_the_slot() -> None:
     interface = _interface(_channel("Open", b"\x01"), _channel("Open", b"\x01"))
     _text_turn(interface)
     interface._unconfirmed_channel_slots.add(1)
-    completed: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
-    interface._pending_config_completions[5] = completed
+    interface._pending_config_completions[5] = asyncio.get_running_loop().create_future()
 
     interface._fail_pending_config_completions()
     assert 1 in interface._unconfirmed_channel_slots
@@ -278,6 +317,15 @@ async def test_a_completed_startup_exchange_confirms_the_slot() -> None:
     interface._pending_config_completions[5] = asyncio.get_running_loop().create_future()
     packet = mesh_pb2.FromRadio(config_complete_id=5)
     interface._resolve_pending_config_completion(packet)
+    assert 1 in interface._unconfirmed_channel_slots
 
+    with pytest.raises(ValueError, match="not confirmed"):
+        await interface.send_text_message("secret", channel_index=1)
+    interface._connection.send_mesh_packet.assert_not_awaited()
+
+    confirmed = SimpleNamespace(app_payload=admin_pb2.AdminMessage())
+    confirmed.app_payload.get_channel_response.CopyFrom(_channel("Open", b"\x01"))
+    interface.send_admin_message_await_response = AsyncMock(return_value=confirmed)
+    await interface.request_channel(1)
     await interface.send_text_message("hello", channel_index=1)
     interface._connection.send_mesh_packet.assert_awaited_once()

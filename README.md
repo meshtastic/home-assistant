@@ -142,6 +142,11 @@ primary channel can get a new key. The entity's attributes, its logbook and the 
 channel after a reload or restart of the integration. When the channel is gone by then and another one has its slot, the
 old entity is removed and the other channel gets its own; automations using the old one need to point at a new one.
 
+Choosing the sending gateway in an action by its Home Assistant device or entity selects that gateway, even when
+another loaded gateway shares its node number after renumbering. A merged device standing for two loaded gateways
+is refused instead of sending through whichever loaded first, and so is the device or entity of a gateway that is
+not loaded, instead of sending through another gateway at the same number.
+
 The integration is classified as `local_push`: Home Assistant is notified as soon as new state is available.
 Polling is only a fallback should the push mechanism stop working.
 
@@ -724,8 +729,11 @@ channel list gets a **+** to create a channel in a free slot.
   immediately without a reboot. If the slot holds a different channel by then, nothing is changed and you are asked
   to open the channel again.
   A change only counts as saved once the gateway reads the slot back with the new
-  settings; if the gateway rejects the write or the readback fails, the change is reported as failed, and
-  messages on that slot are refused until a read confirms which channel it holds.
+  settings; if the gateway rejects the write, the change is reported as failed.
+- If the gateway doesn't confirm a change, the channel is read again to see whether it was applied, which can take
+  about 45 seconds. Until the outcome is known, messages for a channel that gets another name or key wait, and they
+  fail if that takes too long. They are not sent if the channel was replaced. If an acknowledged change cannot be
+  read back, messages on that slot are refused until a read confirms which channel it holds.
 - The primary channel can be renamed and its flags changed, but its key and role stay as they are: a wrong primary
   key cuts the gateway off the mesh, so that change is left to the Meshtastic app on the device.
 - Share: the QR code and link contain the channel settings including the key, in the same format the Meshtastic
