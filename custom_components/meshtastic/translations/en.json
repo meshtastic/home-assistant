@@ -274,6 +274,10 @@
         "is_reaction": {
           "name": "Send as Reaction",
           "description": "Send the message as a reaction (emoji). Requires Reply ID to be set and the message must be a single emoji."
+        },
+        "hop_limit": {
+          "name": "Hop Limit",
+          "description": "How many hops this one message may travel, from 0 to 7. Leave it out to use the gateway radio's own hop limit. The radio's settings are not changed. A hop limit of 0 reaches direct neighbours only and cannot be combined with requesting an acknowledgement."
         }
       }
     },
@@ -300,6 +304,10 @@
         "is_reaction": {
           "name": "Send as Reaction",
           "description": "Send the message as a reaction (emoji). Requires Reply ID to be set and the message must be a single emoji."
+        },
+        "hop_limit": {
+          "name": "Hop Limit",
+          "description": "How many hops this one message may travel, from 0 to 7. Leave it out to use the gateway radio's own hop limit. The radio's settings are not changed. A hop limit of 0 reaches direct neighbours only and cannot be combined with requesting an acknowledgement."
         }
       }
     },
@@ -326,6 +334,10 @@
         "is_reaction": {
           "name": "Send as Reaction",
           "description": "Send the message as a reaction (emoji). Requires Reply ID to be set and the message must be a single emoji."
+        },
+        "hop_limit": {
+          "name": "Hop Limit",
+          "description": "How many hops this one message may travel, from 0 to 7. Leave it out to use the gateway radio's own hop limit. The radio's settings are not changed. A hop limit of 0 reaches direct neighbours only and cannot be combined with requesting an acknowledgement."
         }
       }
     },
@@ -790,6 +802,9 @@
     "direct_message_to_self": {
       "message": "Can't send direct message to oneself"
     },
+    "direct_message_choose_sender": {
+      "message": "More than one gateway can send this direct message. Select the device as it appears under the gateway to send from"
+    },
     "service_call_failed": {
       "message": "Unhandled exception while handling service call"
     },
@@ -804,6 +819,12 @@
     },
     "channel_send_failed": {
       "message": "Could not send to channel"
+    },
+    "message_not_sent": {
+      "message": "The radio did not take the message in time"
+    },
+    "not_acknowledged": {
+      "message": "Message not acknowledged: {error}"
     },
     "no_telemetry_response": {
       "message": "No response for {telemetry_type}"

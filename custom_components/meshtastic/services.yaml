@@ -48,6 +48,14 @@ send_text:
       default: false
       selector:
         boolean: {}
+    hop_limit:
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 7
+          step: 1
+          mode: box
 
 send_direct_message:
   fields:
@@ -76,6 +84,14 @@ send_direct_message:
       default: false
       selector:
         boolean: {}
+    hop_limit:
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 7
+          step: 1
+          mode: box
 
 broadcast_channel_message:
   fields:
@@ -106,6 +122,14 @@ broadcast_channel_message:
       default: false
       selector:
         boolean: {}
+    hop_limit:
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 7
+          step: 1
+          mode: box
 
 request_telemetry:
   fields:

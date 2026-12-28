@@ -410,6 +410,37 @@ async def test_unload_withdraws_even_when_platform_unload_fails(
     assert "entry1" not in meshtastic_tcp._servers
 
 
+async def test_unload_cancellation_during_disconnect_withdraws_proxy(
+    fake_proxy: tuple[AsyncMock, AsyncMock],
+) -> None:
+    """Cancelling unload while disconnect waits must still stop the proxy."""
+    server, aiozc = fake_proxy
+    entry = FakeEntry("entry1", _node(1, "AAAA"))
+    disconnecting = asyncio.Event()
+
+    async def _disconnect() -> None:
+        disconnecting.set()
+        await asyncio.Event().wait()
+
+    entry.runtime_data.client.disconnect = AsyncMock(side_effect=_disconnect)  # type: ignore[attr-defined]
+    await meshtastic_tcp.async_setup_tcp_proxy(MagicMock(), entry)  # type: ignore[arg-type]
+    info = aiozc.async_register_service.await_args.args[0]
+
+    hass = MagicMock()
+    hass.config_entries.async_unload_platforms = AsyncMock(return_value=True)
+
+    unload = asyncio.create_task(async_unload_entry(hass, entry))  # type: ignore[arg-type]
+    await asyncio.wait_for(disconnecting.wait(), timeout=5)
+    unload.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await unload
+
+    aiozc.async_unregister_service.assert_awaited_once_with(info)
+    server.stop.assert_awaited_once()
+    assert "entry1" not in meshtastic_tcp._advertisements
+    assert "entry1" not in meshtastic_tcp._servers
+
+
 async def test_cancellation_during_announcement_withdraws_record(
     fake_proxy: tuple[AsyncMock, AsyncMock],
 ) -> None:
