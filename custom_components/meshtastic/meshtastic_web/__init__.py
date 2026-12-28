@@ -455,6 +455,14 @@ class MeshtasticWebApiV1ToRadioView(MeshtasticWebApiV1View):
             raise web.HTTPBadRequest from None
 
         response = web.Response()
+        if to_radio.HasField("disconnect"):
+            # never forward disconnect: firmware closes the shared session on presence, whatever the value,
+            # so one tab disconnecting would drop the gateway for everyone. The session is not removed
+            # either: tabs sharing one token share its cookie, so removal would end a session another
+            # tab is still polling, and a delayed disconnect could remove its replacement. A session
+            # nobody polls expires on its own.
+            self._add_protobuf_headers(response)
+            return response
         if to_radio.HasField("want_config_id"):
             config_id = str(to_radio.want_config_id)
             self._context.add_session(request, config_id)
