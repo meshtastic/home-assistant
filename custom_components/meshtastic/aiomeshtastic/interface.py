@@ -2460,39 +2460,41 @@ class MeshInterface:
         if node is not None:
             await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
             return
-        before = next((c for c in self._connected_node_channels or [] if c.index == channel.index), None)
-        self._start_channel_write(channel)
+        before = list(self._connected_node_channels or [])
+        write = self._start_channel_write(channel)
         try:
             await self._send_channel_write(admin_message)
         except (MeshRoutingError, MeshGatewayIdentityError):
-            self._settle_channel_write(channel.index)
+            self._settle_channel_write(channel.index, write)
             raise
         except asyncio.CancelledError:
-            self._start_channel_read_back(channel.index)
+            self._start_channel_read_back(channel.index, write)
             raise
         except Exception:
-            read_back = self._start_channel_read_back(channel.index)
+            read_back = self._start_channel_read_back(channel.index, write)
             done, _ = await asyncio.wait([read_back], timeout=_CHANNEL_READ_TIMEOUT_S)
             stored = read_back.result() if done and not read_back.cancelled() else None
             if stored is None or not self._has_stored(channel, stored, before):
                 raise
             self._logger.debug("Channel %s was changed, but its confirmation got lost", channel.index)
         else:
-            self._store_connected_node_channel(channel)
+            if self._channel_writes.get(channel.index) is write:
+                self._store_connected_node_channel(channel)
 
     def _has_stored(
-        self, channel: channel_pb2.Channel, stored: channel_pb2.Channel, before: channel_pb2.Channel | None
+        self, channel: channel_pb2.Channel, stored: channel_pb2.Channel, before: list[channel_pb2.Channel]
     ) -> bool:
         """
-        Say whether ``stored`` is what the own node made of ``channel``.
+        Say whether ``stored`` is what the own node, with the channels ``before``, made of ``channel``.
 
-        A limited position precision only counts when the slot is not as it was ``before``: older firmware keeps the
-        requested one, so an unchanged slot means that the change got lost.
+        A limited position precision only counts when the slot has changed: older firmware keeps the requested one, so
+        an unchanged slot means that the change got lost.
         """
-        _, key = self._channel_identity(channel.index) or ("", b"")
+        after = [*(c for c in before if c.index != channel.index), stored]
+        _, key = self._channel_identity(channel.index, after) or ("", b"")
         expected = _as_stored(
             channel,
-            limits_precision=stored != before
+            limits_precision=stored not in before
             and _is_public_key(key)
             and stored.settings.module_settings.position_precision == _MAX_PUBLIC_POSITION_PRECISION,
             keeps_aead=key not in (b"", b"\x00") or stored.settings.use_aead,
@@ -2506,7 +2508,7 @@ class MeshInterface:
             msg = "The connection ended before the change was acknowledged"
             raise MeshInterfaceRequestError(msg)
 
-    def _start_channel_write(self, channel: channel_pb2.Channel) -> None:
+    def _start_channel_write(self, channel: channel_pb2.Channel) -> _ChannelWrite:
         before = self._connected_node_channels or []
         after = [*(c for c in before if c.index != channel.index), channel]
         replaces = {
@@ -2515,27 +2517,29 @@ class MeshInterface:
         earlier = self._channel_writes.get(channel.index)
         if earlier is not None:
             replaces |= earlier.replaces
-            self._settle_channel_write(channel.index)
-        self._channel_writes[channel.index] = _ChannelWrite(replaces)
+            self._settle_channel_write(channel.index, earlier)
+        write = self._channel_writes[channel.index] = _ChannelWrite(replaces)
+        return write
 
-    def _settle_channel_write(self, index: int) -> None:
-        write = self._channel_writes.pop(index, None)
-        if write is not None:
-            write.settled.set()
+    def _settle_channel_write(self, index: int, write: _ChannelWrite) -> None:
+        """End a change whose outcome is known; a newer change of the channel stays open."""
+        write.settled.set()
+        if self._channel_writes.get(index) is write:
+            del self._channel_writes[index]
 
     def _drop_channel_write(self, index: int) -> None:
         if (write := self._channel_writes.get(index)) is not None:
             write.is_dropped = True
-            self._settle_channel_write(index)
+            self._settle_channel_write(index, write)
 
     def _channel_write_replacing(self, index: int) -> _ChannelWrite | None:
         return next((write for write in self._channel_writes.values() if index in write.replaces), None)
 
-    def _start_channel_read_back(self, index: int) -> asyncio.Task[channel_pb2.Channel | None]:
+    def _start_channel_read_back(self, index: int, write: _ChannelWrite) -> asyncio.Task[channel_pb2.Channel | None]:
         """Read what a channel became, in a task of its own that also finishes when the change is cancelled."""
-        return self._add_background_task(self._read_channel_back(index), name="channel-read-back")
+        return self._add_background_task(self._read_channel_back(index, write), name="channel-read-back")
 
-    async def _read_channel_back(self, index: int) -> channel_pb2.Channel | None:
+    async def _read_channel_back(self, index: int, write: _ChannelWrite) -> channel_pb2.Channel | None:
         """
         Read what a channel became after an unconfirmed change, until the radio answers.
 
@@ -2543,7 +2547,8 @@ class MeshInterface:
         (``Router::enqueueReceivedMessage``), but not the config request. It queues a read of the channel too, so that
         one is answered after the change. A newer change of the channel ends this, as it has a read-back of its own.
         """
-        write = self._channel_writes.get(index)
+        if self._channel_writes.get(index) is not write:
+            return None
         while self.is_running and not self.identity_refused:
             try:
                 return await self.request_channel(index, timeout=_CHANNEL_READ_TIMEOUT_S)
@@ -2582,7 +2587,8 @@ class MeshInterface:
         return channel
 
     def _store_connected_node_channel(self, channel: channel_pb2.Channel) -> None:
-        self._settle_channel_write(channel.index)
+        if (write := self._channel_writes.get(channel.index)) is not None:
+            self._settle_channel_write(channel.index, write)
         if self._connected_node_channels is None:
             return
         while len(self._connected_node_channels) <= channel.index:

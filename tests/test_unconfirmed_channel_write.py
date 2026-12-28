@@ -65,6 +65,7 @@ class SlotRadio(FakeRadio):
         self.breaks_on_write = False
         self.streams_old_channels = False
         self.stores_as: channel_pb2.Channel | None = None
+        self.writes: list[mesh_pb2.MeshPacket] = []
         self.wrote = asyncio.Event()
         self.asked = asyncio.Event()
         self.unanswered: asyncio.Queue[mesh_pb2.MeshPacket] = asyncio.Queue()
@@ -91,6 +92,7 @@ class SlotRadio(FakeRadio):
     def _handle_admin(self, request: mesh_pb2.MeshPacket, admin: admin_pb2.AdminMessage) -> None:
         variant = admin.WhichOneof("payload_variant")
         if variant == "set_channel":
+            self.writes.append(request)
             self.wrote.set()
             if self.refuses_writes:
                 self.confirm(request, mesh_pb2.Routing.Error.NOT_AUTHORIZED)
@@ -212,6 +214,23 @@ async def test_a_change_that_the_firmware_stores_differently_succeeds(
     await interface.write_channel(requested)
 
     assert _known(interface) == stored
+
+
+async def test_a_channel_report_right_after_the_read_back_does_not_fail_the_change(
+    radio: SlotRadio, interface: MeshInterface, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    radio.confirms_writes = False
+    radio.stores_as = _channel(1, "open", b"\x01", precision=15)
+    request_channel = interface.request_channel
+
+    async def read_then_report(index: int, **kwargs: float) -> channel_pb2.Channel:
+        channel = await request_channel(index, **kwargs)
+        interface._store_connected_node_channel(FAMILY)
+        return channel
+
+    monkeypatch.setattr(interface, "request_channel", read_then_report)
+
+    await interface.write_channel(_channel(1, "open", b"\x01", precision=32))
 
 
 @pytest.mark.parametrize(
@@ -598,6 +617,53 @@ async def test_the_read_back_of_an_earlier_change_does_not_settle_a_newer_one(
     with pytest.raises(ValueError, match="Channel #1 changed"):
         await asyncio.wait_for(text, timeout=5)
     assert radio.texts == []
+
+
+@pytest.mark.parametrize(
+    "answer", [mesh_pb2.Routing.Error.NONE, mesh_pb2.Routing.Error.NOT_AUTHORIZED], ids=["confirmed", "refused"]
+)
+async def test_the_answer_to_an_earlier_change_does_not_settle_a_newer_one(
+    radio: SlotRadio, interface: MeshInterface, answer: mesh_pb2.Routing.Error.ValueType
+) -> None:
+    interface._ack_timeout = 25 * ACK_TIMEOUT
+    radio.confirms_writes = False
+    earlier = await _start_write(radio, interface, FAMILY_WITH_UPLINK)
+    radio.wrote.clear()
+    newer = await _start_write(radio, interface, OPEN)
+    text = asyncio.create_task(interface.send_text_message("secret", channel_index=1))
+
+    radio.confirm(radio.writes[0], answer)
+    await asyncio.wait([earlier], timeout=5)
+    await settle()
+    assert radio.texts == []
+    assert not text.done()
+
+    radio.confirm(radio.writes[1])
+    await asyncio.wait_for(newer, timeout=5)
+    with pytest.raises(ValueError, match="Channel #1 changed"):
+        await asyncio.wait_for(text, timeout=5)
+    await asyncio.gather(earlier, return_exceptions=True)
+    assert radio.texts == []
+    assert _known(interface) == OPEN
+
+
+async def test_an_earlier_change_that_times_out_does_not_settle_a_newer_one(
+    radio: SlotRadio, interface: MeshInterface
+) -> None:
+    radio.confirms_writes = False
+    earlier = await _start_write(radio, interface, FAMILY_WITH_UPLINK)
+    interface._ack_timeout = 25 * ACK_TIMEOUT
+    radio.wrote.clear()
+    newer = await _start_write(radio, interface, OPEN)
+
+    with pytest.raises(MeshInterfaceRequestError, match="No acknowledgement"):
+        await asyncio.wait_for(earlier, timeout=5)
+    assert not radio.asked.is_set()
+    assert not newer.done()
+
+    radio.confirm(radio.writes[1])
+    await asyncio.wait_for(newer, timeout=5)
+    assert _known(interface) == OPEN
 
 
 async def test_a_change_held_by_a_reconnect_still_holds_texts(radio: SlotRadio, interface: MeshInterface) -> None:
