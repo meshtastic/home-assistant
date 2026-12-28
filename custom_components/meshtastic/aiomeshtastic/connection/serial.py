@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import re
 from asyncio import StreamReader, StreamReaderProtocol, StreamWriter
+from typing import cast
 
 import serialx
 
@@ -104,9 +105,14 @@ class SerialConnection(StreamingClientTransport, asyncio.Protocol):
                     writer.transport.abort()
                     # abort() returns before serialx closes the fd in a background
                     # task, so wait bounded for that release too; a reload opening
-                    # the port meanwhile fails on the old fd's exclusive lock.
+                    # the port meanwhile fails on the old fd's exclusive lock. Wait
+                    # on the transport, not the writer: the timed-out wait above
+                    # cancelled the protocol's shared close future, so a second
+                    # writer.wait_closed() would raise CancelledError at once.
+                    # The transport's waiter is separate and resolves on release.
+                    transport = cast("serialx.BaseSerialTransport", writer.transport)
                     with contextlib.suppress(Exception):
-                        await asyncio.wait_for(writer.wait_closed(), _CLOSE_TIMEOUT_S)
+                        await asyncio.wait_for(transport.wait_closed(), _CLOSE_TIMEOUT_S)
         finally:
             # Cancellation during the wait above must not skip log cleanup;
             # the CancelledError still propagates once this block finishes.
