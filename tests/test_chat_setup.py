@@ -44,10 +44,20 @@ class FakeApiClient(FakeClient):
         self.metadata = {}
         self.connection_state = ConnectionState.CONNECTED
         self.state_listeners: list[Callable[[ConnectionState], None]] = []
+        self.gateway_identity_version = 0
+        self.expected_gateway_identity: tuple[int | None, str | None] = (GATEWAY, None)
+
+    identity_refused = False
 
     def add_connection_state_listener(self, listener: Callable[[ConnectionState], None]) -> Callable[[], None]:
         self.state_listeners.append(listener)
         return lambda: self.state_listeners.remove(listener)
+
+    def confirm_gateway_identity(self, node_num: int, public_key: str | None) -> None:
+        self.confirmed_identity = (node_num, public_key)
+        if self.expected_gateway_identity != (node_num, public_key):
+            self.expected_gateway_identity = (node_num, public_key)
+            self.gateway_identity_version += 1
 
     def set_connection_state(self, state: ConnectionState) -> None:
         self.connection_state = state
@@ -232,6 +242,14 @@ async def test_send_text_action_is_kept_in_chat_history(hass: HomeAssistant) -> 
     await hass.services.async_call(DOMAIN, "send_text", {"text": "primary", "ack": True}, blocking=True)
     await hass.async_block_till_done()
     assert chat.history("channel:0")[-1]["text"] == "primary"
+
+    # the broadcast address can also be written as a user id
+    await hass.services.async_call(
+        DOMAIN, "send_text", {"text": "everyone", "to": "!ffffffff", "channel": "1", "ack": True}, blocking=True
+    )
+    await hass.async_block_till_done()
+    assert client.sent[-1] == {"text": "everyone", "to": BROADCAST, "channel": 1, "timeout": 60}
+    assert chat.history("channel:1")[-1]["text"] == "everyone"
 
     # without ack (the default of the action) the message is sent once, without delivery tracking
     await hass.services.async_call(

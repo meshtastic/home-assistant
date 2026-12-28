@@ -16,6 +16,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .aiomeshtastic.interface import ConnectionState
+from .aiomeshtastic.packet import node_info_defaults
 from .api import (
     ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID,
     ATTR_EVENT_MESHTASTIC_API_DATA,
@@ -28,6 +29,7 @@ from .api import (
     MeshtasticApiClientError,
 )
 from .const import CONF_OPTION_FILTER_NODES, DOMAIN, LOGGER
+from .field_metadata import is_placeholder_user
 
 if TYPE_CHECKING:
     from collections.abc import MutableMapping
@@ -276,6 +278,12 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         if pending is not None and pending > (node.get("lastHeard") or 0):
             node["lastHeard"] = pending
 
+    def _keep_placeholder_user(self, node_id: int, node: MutableMapping[str, Any]) -> None:
+        """Keep a made-up user recognizable: its event leaves out the hwModel UNSET that tells it from a real one."""
+        stored = self.config_entry.runtime_data.client.get_node_view(node_id).get("user", {})
+        if is_placeholder_user(stored):
+            node["user"] = dict(stored)
+
     @meshtastic_api_event_callback
     async def _api_packet(self, node_id: int, data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
         """
@@ -328,13 +336,19 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         if self._touch_last_heard(updated, node_id, heard_at):
             self.async_set_updated_data(updated)
 
+    def _stored_marks(self, node_id: int) -> dict[str, Any]:
+        """Return the node's marks and channel as last recorded; its event leaves out a cleared mark and channel 0."""
+        stored = self.config_entry.runtime_data.client.get_node_view(node_id)
+        return {name: stored[name] for name in node_info_defaults() if name in stored}
+
     @meshtastic_api_event_callback
     async def _api_node_updated(self, node_id: int, node_data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
         # a selected node rejoining after a reboot starts from its announcement
         existing = self.data.get(node_id, {})
-        merged = {**existing, **node_data}
+        merged = {**existing, **node_data, **self._stored_marks(node_id)}
         self._preserve_last_heard(existing, merged)
         self._apply_pending_receipt(node_id, merged)
+        self._keep_placeholder_user(node_id, merged)
         if self.data.get(node_id) != merged:
             data = deepcopy(self.data)
             data[node_id] = merged
@@ -391,6 +405,10 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         data: Mapping[str, Any],
         **kwargs,  # noqa: ANN003, ARG002
     ) -> None:
+        if data.get("latitude") is None or data.get("longitude") is None:
+            self._logger.debug("Received position without coordinates, ignoring event")
+            return
+
         new_position = data
         existing_position = self.data.get(node_id, {}).get("position", {})
         if existing_position == new_position and node_id not in self._pending_receipts:

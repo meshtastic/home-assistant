@@ -68,7 +68,9 @@ async def test_coordinator_updates_add_only_entities_the_platform_lacks(hass: Ho
     entry = SimpleNamespace(
         entry_id="entry",
         async_on_unload=on_unload.append,
-        runtime_data=SimpleNamespace(coordinator=SimpleNamespace(async_add_listener=add_listener)),
+        runtime_data=SimpleNamespace(
+            coordinator=SimpleNamespace(async_add_listener=add_listener), proven_gateway_num=GATEWAY_NUM
+        ),
     )
     platform = SimpleNamespace(domain="sensor", entities={"sensor.a": entity("a")})
     added = []
@@ -260,9 +262,12 @@ async def test_connect_seeds_discovery_from_the_node_db(hass: HomeAssistant) -> 
 async def test_only_replayed_text_packets_do_not_refresh_sender_last_heard() -> None:
     """Receipt of replayed text is not contact; every other packet still is."""
     interface = object.__new__(MeshInterface)
+    interface._connected_node_info = None
     old = 1_700_000_000
     interface._node_database = {PEER_NUM: {"num": PEER_NUM, "lastHeard": old, "user": {"id": f"!{PEER_NUM:08x}"}}}
     interface._app_listeners = defaultdict(list)
+    interface._config_snapshot_unconfirmed = False
+    interface._unconfirmed_live_nodes = {}
 
     async def send(portnum: int, payload: bytes, rx_time: int, packet_id: int) -> None:
         mesh_packet = mesh_pb2.MeshPacket(

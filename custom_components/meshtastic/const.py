@@ -24,6 +24,10 @@ CONF_CONNECTION_SERIAL_PORT = "serial_port"
 CONF_CONNECTION_TCP_HOST = "tcp_host"
 CONF_CONNECTION_TCP_PORT = "tcp_port"
 CONF_GATEWAY_PUBLIC_KEY = "gateway_public_key"
+# the confirmed gateway node number, kept with the entry independently of
+# its unique id: another entry may own the number as its unique id, and a
+# heuristic renumber move must not erase which number was known before it
+CONF_GATEWAY_NODE_NUM = "gateway_node_num"
 
 CONF_OPTION_FILTER_NODES = "nodes"
 CONF_OPTION_NODE = "node"
@@ -92,6 +96,7 @@ CHAT_STORAGE_VERSION = 1
 CHAT_STORAGE_SAVE_DELAY = 10  # seconds the history is held back before it is written to disk
 CHAT_TARGETS_TIMEOUT = 5
 CHAT_MAX_TEXT_BYTES = 200  # a Meshtastic text message, sender prefix included
+SEND_TEXT_TIMEOUT = 30  # seconds for a text to be sent and, if requested, acknowledged
 CHAT_ACK_TIMEOUT = 60  # seconds to wait for the mesh to acknowledge a message
 CHAT_DEDUPLICATE_WINDOW = 25  # the gateway can report the same packet more than once
 CHAT_HISTORY_PAGE_SIZE = 100
@@ -140,6 +145,7 @@ ATTR_SERVICE_REQUEST_TELEMETRY_DATA_TYPE = "type"
 
 STATE_ATTRIBUTE_CHANNEL_INDEX = "index"
 STATE_ATTRIBUTE_CHANNEL_NODE = "node"
+ENTITY_OPTION_CHANNEL = "channel"
 
 
 class ConnectionType(enum.StrEnum):

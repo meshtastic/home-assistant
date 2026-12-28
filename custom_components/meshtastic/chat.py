@@ -79,6 +79,7 @@ from .const import (
     MeshtasticDomainMessageLogEventData,
 )
 from .entity import GatewayChannelEntity, GatewayDirectMessageEntity
+from .field_metadata import node_role
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -281,6 +282,8 @@ class MeshtasticChat:
         self._unsubscribe_coordinator: CALLBACK_TYPE | None = None
         self._gateway_available = True
         self._pending: set[asyncio.Task] = set()
+        # held while a channel is checked and written, so a change cannot pass the check of one still being written
+        self.channel_lock = asyncio.Lock()
 
     @property
     def requires_admin(self) -> bool:
@@ -524,7 +527,7 @@ class MeshtasticChat:
                     "num": node_id,
                     **_user_fields(node_id, user),
                     "hw_model": user.get("hwModel"),
-                    "role": user.get("role"),
+                    "role": node_role(user),
                     "last_heard": node.get("lastHeard"),
                     "hops_away": node.get("hopsAway"),
                     "snr": node.get("snr"),
@@ -595,7 +598,7 @@ class MeshtasticChat:
             "num": node_id,
             **_user_fields(node_id, user),
             "hw_model": user.get("hwModel"),
-            "role": user.get("role"),
+            "role": node_role(user),
             "is_licensed": bool(user.get("isLicensed", False)),
             "has_public_key": bool(user.get("publicKey")),
             "favorite": bool(node.get("isFavorite", False)),
@@ -768,6 +771,8 @@ class MeshtasticChat:
         if channel is None or channel.get("role") == CHAT_CHANNEL_ROLE_DISABLED:
             msg = f"Unknown channel {index}"
             raise vol.Invalid(msg)
+        # before the next await, so it belongs to the settings shown: the panel sends it back as expected_url
+        settings_url = client.channel_url([index], lora=False) if share_urls else None
         settings = channel.get("settings", {})
         module_settings = settings.get("moduleSettings", {})
         lora = (await client.async_get_node_local_config()).get("lora", {})
@@ -800,12 +805,14 @@ class MeshtasticChat:
             "conversation": channel_conversation(index),
             "url": client.channel_url([index], add=True) if share_urls else None,
             "url_all": client.channel_url() if share_urls else None,
+            "settings_url": settings_url,
         }
 
     async def async_set_channel(  # noqa: PLR0913
         self,
         index: int,
         *,
+        expected_url: str | None,
         role: str | None = None,
         name: str | None = None,
         key: str = CHAT_CHANNEL_KEY_KEEP,
@@ -817,6 +824,9 @@ class MeshtasticChat:
         """
         Create or change a channel on the gateway; fields left out keep their current value.
 
+        ``expected_url`` is the ``settings_url`` of the channel the caller means to change, None for a free slot. The
+        change is refused when the slot of the gateway holds something else by now, or when it can't be read.
+
         A disabled slot becomes a secondary channel with a fresh AES-256 key unless another key is chosen. The
         primary channel keeps its role and key: changing those would move the gateway to another mesh, which is
         left to the apps on purpose.
@@ -825,7 +835,11 @@ class MeshtasticChat:
             msg = f"Channel index must be between 0 and {CHAT_CHANNEL_COUNT - 1}"
             raise vol.Invalid(msg)
         client = self.entry.runtime_data.client
+        await client.async_read_channel(index)
         current = await self._async_get_channel(index)
+        if expected_url != client.channel_url([index], lora=False):
+            msg = f"Channel {index} changed since it was opened; close it and open it again"
+            raise vol.Invalid(msg)
         current_role = (current or {}).get("role", CHAT_CHANNEL_ROLE_DISABLED)
         settings = (current or {}).get("settings", {})
         creating = current_role == CHAT_CHANNEL_ROLE_DISABLED
@@ -939,6 +953,8 @@ class MeshtasticChat:
             channel_index = target
         else:
             destination = target
+            if destination == MeshInterface.BROADCAST_NUM:
+                channel_index = channel_index or 0
 
         gateway_id = self.gateway_id or 0
         long_name, short_name, user_id = self._node_names(gateway_id)
@@ -1040,7 +1056,7 @@ class MeshtasticChat:
         elif error != "NONE":
             message["status"] = MessageStatus.FAILED
             message["error"] = error
-        elif channel_index is None and ack_from == destination:
+        elif ack_from == destination:
             message["status"] = MessageStatus.DELIVERED
         else:
             message["status"] = MessageStatus.SENT
@@ -1057,8 +1073,8 @@ class MeshtasticChat:
                     "gateway": self.gateway_id,
                     "message_id": message["id"],
                     "to": {
-                        "node": destination if channel_index is None else None,
-                        "channel": channel_index,
+                        "node": None if destination == MeshInterface.BROADCAST_NUM else destination,
+                        "channel": channel_index if destination == MeshInterface.BROADCAST_NUM else None,
                     },
                     "message": message["text"],
                     "prefix": message.get("prefix"),
@@ -1073,7 +1089,8 @@ class MeshtasticChat:
         if gateway_id is None:
             return
         entity_registry = er.async_get(self.hass)
-        if channel_index is not None:
+        if destination == MeshInterface.BROADCAST_NUM:
+            assert channel_index is not None  # noqa: S101  (a broadcast always goes to a channel)
             unique_id = GatewayChannelEntity.build_unique_id(self.entry.entry_id, gateway_id, channel_index)
             from_name = f"{message['from_name']} ({message['from_user_id']})"
         else:
@@ -1091,7 +1108,7 @@ class MeshtasticChat:
             "from_id": message["from_user_id"],
             "from_short_name": message.get("from_short"),
             "from_long_name": message["from_name"],
-            "pki": channel_index is None,
+            "pki": destination != MeshInterface.BROADCAST_NUM,
             "message": message["text"],
         }
         self.hass.bus.async_fire(event_type=EVENT_MESHTASTIC_DOMAIN_MESSAGE_LOG, event_data=log_event)
@@ -1405,6 +1422,7 @@ async def websocket_chat_channel(
         vol.Optional("position_precision"): vol.All(
             vol.Coerce(int), vol.Range(min=0, max=CHAT_POSITION_PRECISION_FULL)
         ),
+        vol.Required("expected_url"): vol.Any(str, None),
     }
 )
 @websocket_api.async_response
@@ -1417,16 +1435,18 @@ async def websocket_chat_channel_set(
         connection.send_error(msg["id"], websocket_api.ERR_UNAUTHORIZED, "Channel management is not enabled for you")
         return
     try:
-        result = await chat.async_set_channel(
-            msg["index"],
-            role=msg.get("role"),
-            name=msg.get("name"),
-            key=msg["key"],
-            uplink_enabled=msg.get("uplink_enabled"),
-            downlink_enabled=msg.get("downlink_enabled"),
-            position_precision=msg.get("position_precision"),
-            user=connection.user,
-        )
+        async with chat.channel_lock:
+            result = await chat.async_set_channel(
+                msg["index"],
+                role=msg.get("role"),
+                name=msg.get("name"),
+                key=msg["key"],
+                uplink_enabled=msg.get("uplink_enabled"),
+                downlink_enabled=msg.get("downlink_enabled"),
+                position_precision=msg.get("position_precision"),
+                expected_url=msg["expected_url"],
+                user=connection.user,
+            )
     except vol.Invalid as e:
         connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
         return

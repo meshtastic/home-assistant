@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 from collections.abc import Mapping
-from functools import cached_property
+from functools import cache, cached_property
 from typing import Any, TypeVar, cast
 
 from google.protobuf import json_format
@@ -15,6 +15,16 @@ from .protobuf import admin_pb2, mesh_beacon_pb2, mesh_pb2, portnums_pb2, storef
 T = TypeVar(
     "T", None, mesh_pb2.Routing, telemetry_pb2.Telemetry, admin_pb2.AdminMessage, storeforward_pb2.StoreAndForward, str
 )
+
+
+@cache
+def node_info_defaults() -> Mapping[str, Any]:
+    """Return the marks and the channel of a node record, which protobuf leaves out when cleared or 0."""
+    return {
+        field.json_name: field.default_value
+        for field in mesh_pb2.NodeInfo.DESCRIPTOR.fields
+        if not field.has_presence and (field.type == field.TYPE_BOOL or field.name == "channel")
+    }
 
 
 class Packet[T]:
@@ -66,12 +76,33 @@ class Packet[T]:
     def hop_limit(self) -> int | None:
         return self.mesh_packet.hop_limit if self.mesh_packet is not None else None
 
+    def as_dict(self) -> dict[str, Any]:
+        """Return the decoded payload as a dict; protobuf leaves out fields at their default value."""
+        return cast("dict[str, Any]", json_format.MessageToDict(self.app_payload))
+
+    @property
+    def app_payload(self) -> Any:
+        """Return the decoded payload, or None when its port is not handled or the payload is malformed."""
+        return self._decoded_payload[0]
+
+    @property
+    def is_malformed(self) -> bool:
+        """Return whether the port is handled but the payload does not decode."""
+        return self._decoded_payload[1]
+
     @cached_property
-    def app_payload(self) -> Any:  # noqa: PLR0911, PLR0912
+    def _decoded_payload(self) -> tuple[Any, bool]:
         data = self.data
         if data is None or data.portnum is None:
-            return None
+            return None, False
 
+        try:
+            return self._decode_app_payload(data), False
+        except (DecodeError, UnicodeDecodeError):
+            self._logger.debug("Malformed payload from %s on port %s", self.from_id, data.portnum)
+            return None, True
+
+    def _decode_app_payload(self, data: mesh_pb2.Data) -> Any:  # noqa: PLR0911
         port_num = data.portnum
         payload = data.payload
 
@@ -110,11 +141,7 @@ class Packet[T]:
             return node_info
         if port_num == portnums_pb2.PortNum.STORE_FORWARD_APP:
             store_forward = storeforward_pb2.StoreAndForward()
-            try:
-                store_forward.ParseFromString(payload)
-            except DecodeError:
-                self._logger.debug("Malformed Store & Forward payload")
-                return None
+            store_forward.ParseFromString(payload)
             return store_forward
         if port_num == portnums_pb2.PortNum.TRACEROUTE_APP:
             route_discovery = mesh_pb2.RouteDiscovery()
@@ -147,6 +174,10 @@ class FullNodeInfoPacket(Packet[mesh_pb2.NodeInfo]):
     def app_payload(self) -> mesh_pb2.NodeInfo:
         return cast("mesh_pb2.FromRadio", self._packet).node_info
 
+    def as_dict(self) -> dict[str, Any]:
+        """Return the record as a dict; it is complete, so a missing MQTT mark means that it is not set."""
+        return {"viaMqtt": False, **super().as_dict()}
+
 
 class DatabaseNodeInfoPacket(FullNodeInfoPacket):
     def __init__(self, database: Mapping[str, Any]) -> None:
@@ -158,3 +189,8 @@ class DatabaseNodeInfoPacket(FullNodeInfoPacket):
             json_format.ParseDict(database["user"], from_radio.node_info.user)
 
         super().__init__(from_radio)
+        self._known_snr = {"snr": database["snr"]} if "snr" in database else {}
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return the record as a dict that keeps an SNR of 0 dB, which protobuf leaves out."""
+        return {**self._known_snr, **super().as_dict()}
