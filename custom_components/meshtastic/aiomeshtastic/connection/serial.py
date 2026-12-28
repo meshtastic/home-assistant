@@ -21,6 +21,10 @@ class SerialConnectionError(ClientApiConnectionError):
     pass
 
 
+# wait_closed() can hang while the transport releases the port; reload must not wait forever
+_CLOSE_TIMEOUT_S = 5.0
+
+
 class SerialConnection(StreamingClientTransport, asyncio.Protocol):
     def __init__(self, device: str, baud_rate: int = 115200, *, debug_logs: bool = False) -> None:
         super().__init__()
@@ -82,22 +86,37 @@ class SerialConnection(StreamingClientTransport, asyncio.Protocol):
             self._log_reader_task = asyncio.create_task(read_log(self._log_reader), name="log")
 
     async def _disconnect(self) -> None:
-        if self._writer:
-            self._writer.close()
-            self._writer = None
-            self._reader = None
+        try:
+            if self._writer:
+                writer = self._writer
+                self._writer = None
+                self._reader = None
+                writer.close()
+                closed = False
+                try:
+                    # The port stays busy until the transport finishes closing, so a
+                    # reload reopening it right away must wait for the release.
+                    await asyncio.wait_for(writer.wait_closed(), _CLOSE_TIMEOUT_S)
+                    closed = True
+                except Exception:
+                    self._logger.debug("Graceful close of serial port failed, aborting", exc_info=True)
+                finally:
+                    if not closed:
+                        writer.transport.abort()
+        finally:
+            # Cancellation during the wait above must not skip log cleanup;
+            # the CancelledError still propagates once this block finishes.
+            if self._log_reader:
+                self._log_reader.at_eof()
+                self._log_reader = None
 
-        if self._log_reader:
-            self._log_reader.at_eof()
-            self._log_reader = None
-
-        if self._log_reader_task is not None:
-            try:
-                with contextlib.suppress(asyncio.CancelledError):
-                    self._log_reader_task.cancel()
-                    await self._log_reader_task
-            finally:
-                self._log_reader_task = None
+            if self._log_reader_task is not None:
+                try:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        self._log_reader_task.cancel()
+                        await self._log_reader_task
+                finally:
+                    self._log_reader_task = None
 
     async def _on_other_data(self, data: bytes) -> None:
         if self.START1 in data or self.START2 in data:
