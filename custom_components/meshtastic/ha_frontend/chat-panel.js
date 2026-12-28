@@ -405,6 +405,7 @@ const escapeHtml = (value) =>
 // Home Assistant rejects a websocket call with { code, message }; fall back to what the error does carry rather
 // than printing "[object Object]"
 const errorText = (error) => {
+  if (error && error.error) return errorText(error.error);
   if (error && typeof error.message === "string" && error.message) return error.message;
   if (error && typeof error === "object") return error.code ? `Error: ${error.code}` : JSON.stringify(error);
   return String(error);
@@ -1226,7 +1227,8 @@ class MeshtasticChatPanel extends HTMLElement {
     const open = this._details;
     const isOpen = open && open.kind === "new-channel" && open.entryId === gateway.entry_id;
     this._hideTooltip();
-    this._details = pending || {
+    const tried = isOpen && isSet(open.triedSlot) ? open : null;
+    this._details = pending || tried || {
       kind: "new-channel",
       id: isOpen && free.includes(open.id) ? open.id : free[0],
       entryId: gateway.entry_id,
@@ -1488,6 +1490,7 @@ class MeshtasticChatPanel extends HTMLElement {
       this._showError(this._gatewayNotice(gateway) || NO_SLOT_TEXT);
       return;
     }
+    if (creating && this._triedSlotChannel(gateway, details)) return;
     const current = creating ? null : details.data;
     const message = { type: "meshtastic/chat/channel/set", entry_id: gateway.entry_id, index: values.index };
     const changes = [];
@@ -1543,6 +1546,29 @@ class MeshtasticChatPanel extends HTMLElement {
     }
   }
 
+  // the channel in the slot this form tried to create one in, once the gateway lists it
+  _triedSlotChannel(gateway, details) {
+    if (!gateway || details.kind !== "new-channel" || details.id !== details.triedSlot) return null;
+    return gateway.channels.find((channel) => channel.index === details.triedSlot) || null;
+  }
+
+  _triedSlotNotice(gateway, details) {
+    if (details.busy || details.id !== details.triedSlot) return "";
+    const channel = this._triedSlotChannel(gateway, details);
+    if (channel) {
+      const advice = (gateway.free_channel_indexes || []).length ? " If that is not the channel you want, choose another slot to create yours." : "";
+      return `
+        <div class="hint" role="status">Channel ${channel.index} now holds "${escapeHtml(channel.name)}".${advice}</div>
+        <div class="actions">
+          <button type="button" class="chip-button" data-action="open-channel" data-index="${channel.index}">
+            <ha-icon icon="mdi:information-outline"></ha-icon>Show channel ${channel.index}
+          </button>
+        </div>`;
+    }
+    if (!details.isUnconfirmed) return "";
+    return `<div class="hint" role="status">It is not known yet whether channel ${details.id} was created. You can try again in this slot: nothing is overwritten if it was.</div>`;
+  }
+
   async _disableChannel() {
     const details = this._details;
     const gateway = this._gateway();
@@ -1570,6 +1596,10 @@ class MeshtasticChatPanel extends HTMLElement {
       return;
     }
     details.busy = busyLabel;
+    if (details.kind === "new-channel" && details.triedSlot !== message.index) {
+      details.triedSlot = message.index;
+      details.isUnconfirmed = false;
+    }
     this._renderDetails();
     let result;
     try {
@@ -1577,8 +1607,13 @@ class MeshtasticChatPanel extends HTMLElement {
       result = await this._hass.callWS({ ...message, expected_url: details.data.settings_url ?? null });
     } catch (err) {
       details.busy = null;
-      if (this._details === details) this._renderDetails();
-      this._showError(errorText(err));
+      if (details.kind === "new-channel") {
+        if (!["invalid_format", "not_found", "unauthorized"].includes(err?.code)) details.isUnconfirmed = true;
+        if (err?.code === "invalid_format") await this._loadGateways();
+      }
+      const isShown = this._details === details;
+      if (isShown) this._renderDetails();
+      if (!isShown || !this._triedSlotChannel(this._gateway(), details)) this._showError(errorText(err));
       return;
     }
     await this._loadGateways();
@@ -2151,6 +2186,7 @@ class MeshtasticChatPanel extends HTMLElement {
       else if (dataset.action === "more-info") this._moreInfo(dataset.entity);
       else if (dataset.action === "open-conversation") this._selectConversation(dataset.conversation);
       else if (dataset.action === "open-node") this._openDetails("node", Number(dataset.node));
+      else if (dataset.action === "open-channel") this._openDetails("channel", Number(dataset.index));
       else if (dataset.action === "open-map") this._openFullMap(Number(dataset.node));
       else if (dataset.action === "copy") this._copyText(dataset.text);
       else if (dataset.action === "disable-channel") this._disableChannel();
@@ -2185,6 +2221,10 @@ class MeshtasticChatPanel extends HTMLElement {
       if (ev.target.matches("select[name=index]") && this._details) {
         this._details.id = Number(ev.target.value);
         ev.target.form.dataset.index = ev.target.value;
+        if (isSet(this._details.triedSlot)) {
+          this._renderDetails();
+          this._detailsEl.querySelector("select[name=index]")?.focus();
+        }
       }
     });
 
@@ -3032,7 +3072,10 @@ class MeshtasticChatPanel extends HTMLElement {
     const creating = !channel;
     const primary = !creating && channel.role === "PRIMARY";
     const busy = details.busy;
-    const noSlot = creating && !busy && !(gateway.free_channel_indexes || []).length;
+    const freeSlots = creating ? gateway.free_channel_indexes || [] : [];
+    const slots = isSet(details.triedSlot) ? [...new Set([...freeSlots, details.triedSlot])].sort((a, b) => a - b) : freeSlots;
+    const noSlot = creating && !busy && !freeSlots.length;
+    const isTaken = creating && !busy && !!this._triedSlotChannel(gateway, details);
     const currentBits = creating ? 32 : channel.position_precision_bits || 0;
     const bits = PRECISION_BITS.includes(currentBits) ? PRECISION_BITS : [...PRECISION_BITS, currentBits].sort((a, b) => a - b);
     const precisionOptions = bits
@@ -3043,10 +3086,10 @@ class MeshtasticChatPanel extends HTMLElement {
       .join("");
     const indexField = creating
       ? `<label>Slot
-           <select name="index">${(gateway.free_channel_indexes || [])
+           <select name="index" ${busy ? "disabled" : ""}>${slots
              .map((i) => `<option value="${i}" ${i === details.id ? "selected" : ""}>Channel ${i}</option>`)
              .join("")}</select>
-         </label>${noSlot ? `<p class="hint" role="status">${escapeHtml(this._gatewayNotice(gateway) || NO_SLOT_TEXT)}</p>` : ""}`
+         </label>${noSlot ? `<p class="hint" role="status">${escapeHtml(this._gatewayNotice(gateway) || NO_SLOT_TEXT)}</p>` : ""}${this._triedSlotNotice(gateway, details)}`
       : "";
     const keyField = primary
       ? `<p class="hint">The key of the primary channel can only be changed in the Meshtastic app: a wrong key cuts the gateway off the mesh.</p>`
@@ -3070,7 +3113,7 @@ class MeshtasticChatPanel extends HTMLElement {
           <select name="position_precision" ${busy ? "disabled" : ""}>${precisionOptions}</select>
         </label>
         <div class="actions">
-          <button type="submit" class="chip-button primary" ${busy || noSlot ? "disabled" : ""}>
+          <button type="submit" class="chip-button primary" ${busy || noSlot || isTaken ? "disabled" : ""}>
             <ha-icon icon="${creating ? "mdi:plus" : "mdi:content-save-outline"}"></ha-icon>${busy || (creating ? "Create channel" : "Save changes")}
           </button>
           ${
