@@ -3,6 +3,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+import re
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, cast
@@ -32,6 +33,7 @@ from homeassistant.helpers.selector import (
 from .aiomeshtastic import MeshInterface
 from .aiomeshtastic.interface import TelemetryType
 from .api import MeshtasticApiClient
+from .channel_identity import async_current_channel_index, async_same_channel_index
 from .chat import DATA_CHAT, channel_conversation, node_conversation
 from .const import (
     ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_CHANNEL,
@@ -56,7 +58,6 @@ from .const import (
     SERVICE_SEND_DIRECT_MESSAGE,
     SERVICE_SEND_TEXT,
     STATE_ATTRIBUTE_CHANNEL_INDEX,
-    STATE_ATTRIBUTE_CHANNEL_NODE,
 )
 from .data import DATA_COMPONENT, MeshtasticConfigEntry
 
@@ -116,9 +117,11 @@ SERVICE_REQUEST_POSITION_SCHEMA = SERVICE_BASE_REQUEST_SCHEMA.extend({})
 SERVICE_REQUEST_TRACEROUTE_SCHEMA = SERVICE_BASE_REQUEST_SCHEMA.extend({})
 
 _SERVICE_CANT_HANDLE_RESPONSE = object()
+_DEVICE_ID = re.compile(r"[0-9a-f]{32}")
 _ServiceHandler = Callable[[ServiceCall], Awaitable[ServiceResponse | object]]
 _ServiceImplementation = Callable[[ServiceCall, int, int | None], Awaitable[Mapping[str, Any] | None]]
 _service_handlers: dict[str, dict[str, _ServiceHandler]] = defaultdict(dict)
+_gateway_nums: dict[str, int] = {}
 
 SUPPORTED_SERVICES = {
     SERVICE_SEND_TEXT: SupportsResponse.OPTIONAL,
@@ -175,29 +178,102 @@ async def async_register_gateway(hass: HomeAssistant, entry: MeshtasticConfigEnt
 async def async_unregister_gateway(entry: MeshtasticConfigEntry) -> None:
     # the actions stay registered with no gateway loaded and answer with a validation error
     _service_handlers.pop(entry.entry_id, None)
+    _gateway_nums.pop(entry.entry_id, None)
 
 
-async def _build_default_handler(  # noqa: PLR0915
+def _from_id(call: ServiceCall) -> str:
+    return str(call.data.get(ATTR_SERVICE_DATA_FROM, "")).strip()
+
+
+async def _channel_index_on_gateway(
+    client: MeshtasticApiClient, owner: MeshtasticConfigEntry | None, index: int, entity_id: str, *, any_gateway: bool
+) -> int | None:
+    """Return the slot a channel entity's channel has on a gateway, None when the entity's own gateway is to send."""
+    if owner is None:
+        return index
+    if owner.runtime_data.client is client:
+        return await async_current_channel_index(owner, index)
+    return None if any_gateway else await async_same_channel_index(client, owner, index, entity_id)
+
+
+def _convert_device_id_to_node_id(hass: HomeAssistant, device_id: str) -> int | None:
+    device = dr.async_get(hass).async_get(device_id)
+    if device is None:
+        raise ServiceValidationError(
+            translation_domain=DOMAIN,
+            translation_key="device_not_found",
+            translation_placeholders={"device_id": device_id},
+        )
+
+    return next((int(i[1]) for i in device.identifiers if i[0] == DOMAIN), None)
+
+
+def _is_sender(hass: HomeAssistant, gateway_node: Mapping[str, Any], from_id: str) -> bool:
+    """
+    Return whether ``from_id`` names this gateway.
+
+    A text that is no id is ignored with a single gateway, as there is no other one it could mean. The id of a
+    device that no longer exists may be that of a removed gateway, so it is refused.
+    """
+    if from_id.startswith("!"):
+        return (gateway_node.get("user") or {}).get("id") == from_id
+    if from_id.isnumeric():
+        return int(from_id) == gateway_node["num"]
+    if _DEVICE_ID.fullmatch(from_id) or dr.async_get(hass).async_get(from_id) is not None:
+        return _convert_device_id_to_node_id(hass, from_id) == gateway_node["num"]
+
+    entity = er.async_get(hass).async_get(from_id)
+    device_id = entity.device_id if entity is not None else None
+    if device_id and _convert_device_id_to_node_id(hass, device_id) == gateway_node["num"]:
+        return True
+    if len(hass.config_entries.async_entries(DOMAIN, include_ignore=False)) == 1:
+        LOGGER.warning("Ignoring '%s' as the sender of an action: it does not name a gateway", from_id)
+        return True
+    return _convert_device_id_to_node_id(hass, device_id or from_id) == gateway_node["num"]
+
+
+def _selected_entry_ids(hass: HomeAssistant, call: ServiceCall) -> set[str | None] | None:
+    """
+    Return the config entries the channel entity, or else the target device, belongs to; None selects nothing.
+
+    ``from`` wins over both, so they select nothing when it is set. A device keeps its entry while another radio, not
+    confirmed to be its gateway, is loaded there. Such an entry is not selected.
+    """
+    if _from_id(call):
+        return None
+    channel = str(call.data.get(ATTR_SERVICE_DATA_CHANNEL, ""))
+    if channel and not channel.isnumeric():
+        entity = er.async_get(hass).async_get(channel)
+        if entity is None or hass.data[DATA_COMPONENT].get_entity(entity.entity_id) is None:
+            return None
+        return {entity.config_entry_id}
+
+    to = str(call.data.get(ATTR_SERVICE_DATA_TO, ""))
+    if to.isnumeric() or not to.isalnum():
+        return None
+    registry = dr.async_get(hass)
+    device = registry.async_get(to)
+    if not isinstance(device, dr.DeviceEntry):
+        return None
+    devices = registry.async_get_devices_for_composite_device_id(to) if device.is_composite_device else [device]
+    entry_ids: set[str | None] = {
+        entry.entry_id
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        if (data := getattr(entry, "runtime_data", None)) is None or data.proven_gateway_num is not None
+    }
+    return entry_ids & {d.config_entry_id for d in devices if d.via_device_id is not None} or None
+
+
+async def _build_default_handler(
     hass: HomeAssistant,
+    entry: MeshtasticConfigEntry,
     client: MeshtasticApiClient,
     implementation: _ServiceImplementation,
 ) -> _ServiceHandler:
-    device_registry = dr.async_get(hass)
     entity_registry = er.async_get(hass)
     gateway_node = await client.async_get_own_node()
 
-    def _convert_device_id_to_node_id(device_id: str) -> int | None:
-        device = device_registry.async_get(device_id)
-        if device is None:
-            raise ServiceValidationError(
-                translation_domain=DOMAIN,
-                translation_key="device_not_found",
-                translation_placeholders={"device_id": device_id},
-            )
-
-        return next((int(i[1]) for i in device.identifiers if i[0] == DOMAIN), None)
-
-    def _convert_entity_to_channel_index(entity_id: str) -> int:
+    async def _convert_entity_to_channel_index(entity_id: str, *, any_gateway: bool) -> int | None:
         entity = entity_registry.async_get(entity_id)
         if entity is None:
             raise ServiceValidationError(
@@ -216,21 +292,16 @@ async def _build_default_handler(  # noqa: PLR0915
 
         attributes = channel_entity.extra_state_attributes
         assert attributes is not None  # noqa: S101 - subscripted on the next line
-        return attributes[STATE_ATTRIBUTE_CHANNEL_INDEX]
+        index = attributes[STATE_ATTRIBUTE_CHANNEL_INDEX]
+        owner = hass.config_entries.async_get_entry(entity.config_entry_id) if entity.config_entry_id else None
+        return await _channel_index_on_gateway(client, owner, index, entity.entity_id, any_gateway=any_gateway)
 
     async def handle_service_call(call: ServiceCall) -> ServiceResponse | object:  # noqa: PLR0912
-        if ATTR_SERVICE_DATA_FROM in call.data:
-            from_id = call.data[ATTR_SERVICE_DATA_FROM]
-            if from_id.startswith("!"):
-                if (gateway_node.get("user") or {}).get("id") != from_id:
-                    return _SERVICE_CANT_HANDLE_RESPONSE
-            elif from_id.isnumeric():
-                if int(from_id) != gateway_node["num"]:
-                    return _SERVICE_CANT_HANDLE_RESPONSE
-            elif from_id.isalnum():
-                node_id = _convert_device_id_to_node_id(from_id)
-                if node_id != gateway_node["num"]:
-                    return _SERVICE_CANT_HANDLE_RESPONSE
+        if (from_id := _from_id(call)) and not _is_sender(hass, gateway_node, from_id):
+            return _SERVICE_CANT_HANDLE_RESPONSE
+        selected_entry_ids = _selected_entry_ids(hass, call)
+        if selected_entry_ids is not None and entry.entry_id not in selected_entry_ids:
+            return _SERVICE_CANT_HANDLE_RESPONSE
         try:
             if ATTR_SERVICE_DATA_TO in call.data:
                 to = call.data[ATTR_SERVICE_DATA_TO]
@@ -239,18 +310,19 @@ async def _build_default_handler(  # noqa: PLR0915
                 elif to.isnumeric():
                     to = int(to)
                 elif to.isalnum():
-                    to = int(cast("int", _convert_device_id_to_node_id(to)))  # None raises TypeError, as before
+                    to = int(cast("int", _convert_device_id_to_node_id(hass, to)))  # None raises TypeError, as before
             else:
                 to = MeshInterface.BROADCAST_ADDR
 
             if ATTR_SERVICE_DATA_CHANNEL in call.data:
                 channel = call.data[ATTR_SERVICE_DATA_CHANNEL]
-                if isinstance(channel, int):
-                    channel_index = channel
-                elif channel.isnumeric():
+                channel_index: int | None
+                if isinstance(channel, int) or channel.isnumeric():
                     channel_index = int(channel)
                 else:
-                    channel_index = _convert_entity_to_channel_index(channel)
+                    channel_index = await _convert_entity_to_channel_index(channel, any_gateway=not from_id)
+                    if channel_index is None:
+                        return _SERVICE_CANT_HANDLE_RESPONSE
             else:
                 channel_index = None
 
@@ -289,9 +361,6 @@ async def _setup_service_send_direct_message_handler(
             )
 
         to_node_id = next((int(i[1]) for i in device_entry.identifiers if i[0] == DOMAIN), None)
-        if to_node_id == gateway_node["num"]:
-            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="direct_message_to_self")
-
         parent_device_id = (
             device_entry.via_device_id if isinstance(device_entry, dr.DeviceEntry) else device_entry.parent_device_id
         )
@@ -301,6 +370,18 @@ async def _setup_service_send_direct_message_handler(
             gateway_node_id = next((int(i[1]) for i in gateway_device_entry.identifiers if i[0] == DOMAIN), None)
             if gateway_node_id != gateway_node["num"]:
                 return _SERVICE_CANT_HANDLE_RESPONSE
+        elif _gateway_nums.get(device_entry.config_entry_id) == to_node_id:
+            # the selected device is a gateway itself, so that gateway cannot be the sender; another
+            # gateway sends instead, unless there is none or the user has to choose between several
+            senders = [num for num in _gateway_nums.values() if num != to_node_id]
+            if not senders:
+                raise ServiceValidationError(translation_domain=DOMAIN, translation_key="direct_message_to_self")
+            if len(senders) > 1:
+                raise ServiceValidationError(translation_domain=DOMAIN, translation_key="direct_message_choose_sender")
+            if to_node_id == gateway_node["num"]:
+                return _SERVICE_CANT_HANDLE_RESPONSE
+        if to_node_id == gateway_node["num"]:
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="direct_message_to_self")
 
         text = call.data[ATTR_SERVICE_SEND_DIRECT_MESSAGE_DATA_MESSAGE]
         await client.send_text(
@@ -312,6 +393,7 @@ async def _setup_service_send_direct_message_handler(
         )
         return None
 
+    _gateway_nums[entry.entry_id] = gateway_node["num"]
     _service_handlers[entry.entry_id][SERVICE_SEND_DIRECT_MESSAGE] = handle_service_call
 
 
@@ -319,7 +401,6 @@ async def _setup_service_broadcast_channel_message_handler(
     hass: HomeAssistant, entry: MeshtasticConfigEntry, client: MeshtasticApiClient
 ) -> None:
     entity_registry = er.async_get(hass)
-    gateway_node = await client.async_get_own_node()
 
     async def handle_service_call(call: ServiceCall) -> ServiceResponse | object:
         channel = call.data[ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_CHANNEL]
@@ -339,14 +420,13 @@ async def _setup_service_broadcast_channel_message_handler(
                 translation_placeholders={"entity_id": entity_entry.entity_id},
             )
 
-        attributes = channel_entity.extra_state_attributes
-        assert attributes is not None  # noqa: S101 - subscripted on the next line
-        gateway_node_id = attributes[STATE_ATTRIBUTE_CHANNEL_NODE]
-        if gateway_node_id != gateway_node["num"]:
+        if entity_entry.config_entry_id != entry.entry_id:
             return _SERVICE_CANT_HANDLE_RESPONSE
 
+        attributes = channel_entity.extra_state_attributes
+        assert attributes is not None  # noqa: S101 - subscripted below
         text = call.data[ATTR_SERVICE_BROADCAST_CHANNEL_MESSAGE_DATA_MESSAGE]
-        channel_index = attributes[STATE_ATTRIBUTE_CHANNEL_INDEX]
+        channel_index = await async_current_channel_index(entry, attributes[STATE_ATTRIBUTE_CHANNEL_INDEX])
 
         await client.send_text(
             text=text,
@@ -367,7 +447,9 @@ async def _setup_service_request_telemetry_handler(
         metric_type = next(t for t in TelemetryType if t.value == call.data[ATTR_SERVICE_REQUEST_TELEMETRY_DATA_TYPE])
         return await entry.runtime_data.client.request_telemetry(to, metric_type)
 
-    _service_handlers[entry.entry_id][SERVICE_REQUEST_TELEMETRY] = await _build_default_handler(hass, client, handler)
+    _service_handlers[entry.entry_id][SERVICE_REQUEST_TELEMETRY] = await _build_default_handler(
+        hass, entry, client, handler
+    )
 
 
 async def _setup_service_request_position_handler(
@@ -376,7 +458,9 @@ async def _setup_service_request_position_handler(
     async def handler(call: ServiceCall, to: int, channel_index: int | None) -> Mapping[str, Any]:  # noqa: ARG001
         return await entry.runtime_data.client.request_position(to)
 
-    _service_handlers[entry.entry_id][SERVICE_REQUEST_POSITION] = await _build_default_handler(hass, client, handler)
+    _service_handlers[entry.entry_id][SERVICE_REQUEST_POSITION] = await _build_default_handler(
+        hass, entry, client, handler
+    )
 
 
 async def _setup_service_request_traceroute_handler(
@@ -385,7 +469,9 @@ async def _setup_service_request_traceroute_handler(
     async def handler(call: ServiceCall, to: int, channel_index: int | None) -> Mapping[str, Any]:  # noqa: ARG001
         return await entry.runtime_data.client.request_traceroute(to)
 
-    _service_handlers[entry.entry_id][SERVICE_REQUEST_TRACEROUTE] = await _build_default_handler(hass, client, handler)
+    _service_handlers[entry.entry_id][SERVICE_REQUEST_TRACEROUTE] = await _build_default_handler(
+        hass, entry, client, handler
+    )
 
 
 async def _setup_service_send_text_handler(
@@ -400,10 +486,14 @@ async def _setup_service_send_text_handler(
         if chat is not None and reply_id is None and not is_reaction:
             # Mesh Chat is enabled for this gateway: keep the message in the chat history and, when asked for,
             # track its delivery
-            if to in (MeshInterface.BROADCAST_ADDR, MeshInterface.BROADCAST_NUM):
+            if to == MeshInterface.BROADCAST_ADDR:
+                node_id = MeshInterface.BROADCAST_NUM
+            else:
+                node_id = int(to[1:], 16) if isinstance(to, str) else int(to)
+            if node_id == MeshInterface.BROADCAST_NUM:
                 conversation = channel_conversation(channel_index or 0)
             else:
-                conversation = node_conversation(int(to[1:], 16) if isinstance(to, str) else int(to))
+                conversation = node_conversation(node_id)
             try:
                 await chat.async_send(
                     conversation,
@@ -426,4 +516,4 @@ async def _setup_service_send_text_handler(
             is_reaction=call.data.get(ATTR_SERVICE_DATA_IS_REACTION, False),
         )
 
-    _service_handlers[entry.entry_id][SERVICE_SEND_TEXT] = await _build_default_handler(hass, client, handler)
+    _service_handlers[entry.entry_id][SERVICE_SEND_TEXT] = await _build_default_handler(hass, entry, client, handler)

@@ -232,6 +232,8 @@
       "cannot_connect": "Unable to connect to the device.",
       "connection": "Unable to connect to the device.",
       "unknown": "Unknown error occurred.",
+      "invalid_node": "The node to add is no longer in the radio's node list.",
+      "nodes_changed": "The selected nodes changed while this form was open. Check them and submit again.",
       "option_invalid": "Option configuration invalid",
       "port_in_use": "Port already in use"
     }
@@ -247,7 +249,7 @@
         },
         "from": {
           "name": "From",
-          "description": "Select the gateway node to send the message from. If not provided, the best gateway node is chosen automatically. Can be a home assistant device, meshtastic node number or meshtastic user id."
+          "description": "Select the gateway node to send the message from. If not provided, the gateway of the channel entity or device is used, otherwise the first gateway. Can be a home assistant device or one of its entities, a meshtastic node number or a meshtastic user id."
         },
         "to": {
           "name": "To",
@@ -773,6 +775,9 @@
     }
   },
   "exceptions": {
+    "different_gateway": {
+      "message": "The gateway at this address is a different radio than the one this entry was set up for"
+    },
     "no_gateway_for_request": {
       "message": "No gateway could handle the request"
     },
@@ -785,11 +790,20 @@
     "direct_message_to_self": {
       "message": "Can't send direct message to oneself"
     },
+    "direct_message_choose_sender": {
+      "message": "More than one gateway can send this direct message. Select the device as it appears under the gateway to send from"
+    },
     "service_call_failed": {
       "message": "Unhandled exception while handling service call"
     },
     "no_gateway_available": {
       "message": "No gateway available"
+    },
+    "channel_gone": {
+      "message": "The radio no longer has the channel \"{channel}\" this entity stands for. Reload the integration to update its channels"
+    },
+    "channel_not_on_gateway": {
+      "message": "The gateway to send from does not have the channel of {entity_id}"
     },
     "channel_send_failed": {
       "message": "Could not send to channel"
