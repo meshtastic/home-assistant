@@ -266,29 +266,91 @@ def _devices_for_sender(
     return [device]
 
 
-def _is_sender_devices(devices: list[dr.DeviceEntry | dr.ChildDeviceEntry], entry_id: str, gateway_num: int) -> bool:
-    matching = [device for device in devices if _device_node_num(device) == gateway_num]
-    if not matching:
-        return False
-    # only a record owned by an entry whose loaded gateway is this radio can
-    # name the sender: a peer record under another gateway, and a record of
-    # another integration, name the radio without being able to send from it
-    owners = {device.config_entry_id for device in matching if _gateway_nums.get(device.config_entry_id) == gateway_num}
+def _device_node_nums(device: dr.DeviceEntry | dr.ChildDeviceEntry) -> set[int]:
+    return {int(identifier[1]) for identifier in device.identifiers if identifier[0] == DOMAIN}
+
+
+def _proven_gateway_nums(hass: HomeAssistant) -> dict[str, int]:
+    proven: dict[str, int] = {}
+    for entry in hass.config_entries.async_entries(DOMAIN, include_ignore=True):
+        data = getattr(entry, "runtime_data", None)
+        if entry.entry_id in _gateway_nums and data is not None and data.proven_gateway_num is not None:
+            proven[entry.entry_id] = data.proven_gateway_num
+    return proven
+
+
+def _resolve_sender_by_num(
+    devices: list[dr.DeviceEntry | dr.ChildDeviceEntry], gateway_num: int, proven: Mapping[str, int]
+) -> str | None:
+    # only a record owned by an entry proven to be this radio can name the
+    # sender: a peer record under another gateway, a record of another
+    # integration, and a record left standing by a gateway that loaded on
+    # this number without proving continuity name the radio without being
+    # able to send from it
+    owners = {
+        device.config_entry_id
+        for device in devices
+        if gateway_num in _device_node_nums(device) and proven.get(device.config_entry_id) == gateway_num
+    }
     if len(owners) > 1:
         # one id standing for the gateway devices of two entries at the same number names neither
         raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_gateway_for_request")
     if owners:
-        return entry_id in owners
-    # peer and foreign records leave the number itself to name the gateway,
-    # which it can only do when one loaded gateway has that number
-    if list(_gateway_nums.values()).count(gateway_num) > 1:
+        return owners.pop()
+    # those records leave the number itself to name the gateway, which it
+    # can only do when one loaded gateway is proven to be that radio; with
+    # none proven, a single loaded gateway at the number is still itself
+    proven_entries = {
+        entry_id
+        for entry_id, proven_num in proven.items()
+        if proven_num == gateway_num and _gateway_nums.get(entry_id) == gateway_num
+    }
+    if len(proven_entries) > 1:
         raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_gateway_for_request")
-    return True
+    if proven_entries:
+        return proven_entries.pop()
+    loaded_entries = {entry_id for entry_id, num in _gateway_nums.items() if num == gateway_num}
+    if len(loaded_entries) > 1:
+        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_gateway_for_request")
+    return loaded_entries.pop() if loaded_entries else None
 
 
-def _is_sender_device(
-    registry: dr.DeviceRegistry, entry_id: str, gateway_node: Mapping[str, Any], device_id: str
-) -> bool:
+def _resolve_sender_entry(
+    hass: HomeAssistant,
+    devices: list[dr.DeviceEntry | dr.ChildDeviceEntry],
+    *,
+    entity_owner_id: str | None = None,
+    primary_device: dr.DeviceEntry | dr.ChildDeviceEntry | None = None,
+) -> str | None:
+    """Return the entry whose gateway a device or entity selector names, None when it names no loaded gateway."""
+    proven = _proven_gateway_nums(hass)
+    named_nums = set().union(*(_device_node_nums(device) for device in devices)) if devices else set()
+    matched_nums = named_nums & set(_gateway_nums.values())
+    if entity_owner_id is not None:
+        owner_num = _gateway_nums.get(entity_owner_id)
+        primary_nums = _device_node_nums(primary_device) if primary_device is not None else set()
+        primary_matched = primary_nums & set(_gateway_nums.values())
+        # a gateway or channel entity names its own gateway, even when the
+        # merged device it sits on also holds a record of another gateway;
+        # an entity of a peer node names that node instead, so an automation
+        # naming the peer keeps sending through the gateway it names
+        if owner_num is not None and proven.get(entity_owner_id) == owner_num and primary_matched == {owner_num}:
+            return entity_owner_id
+        if len(matched_nums) > 1:
+            if len(primary_matched) == 1 and owner_num not in primary_matched:
+                return _resolve_sender_by_num(devices, primary_matched.pop(), proven)
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_gateway_for_request")
+    elif len(matched_nums) > 1:
+        # a composite standing for two loaded gateways names neither, however
+        # the records in it are owned; filtering by number first would let
+        # setup order pick the radio
+        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_gateway_for_request")
+    if not matched_nums:
+        return None
+    return _resolve_sender_by_num(devices, matched_nums.pop(), proven)
+
+
+def _is_sender_device(hass: HomeAssistant, registry: dr.DeviceRegistry, entry_id: str, device_id: str) -> bool:
     devices = _devices_for_sender(registry, device_id)
     if devices is None:
         raise ServiceValidationError(
@@ -296,10 +358,10 @@ def _is_sender_device(
             translation_key="device_not_found",
             translation_placeholders={"device_id": device_id},
         )
-    return _is_sender_devices(devices, entry_id, gateway_node["num"])
+    return _resolve_sender_entry(hass, devices) == entry_id
 
 
-def _is_sender(hass: HomeAssistant, entry_id: str, gateway_node: Mapping[str, Any], from_id: str) -> bool:  # noqa: PLR0911
+def _is_sender(hass: HomeAssistant, entry_id: str, gateway_node: Mapping[str, Any], from_id: str) -> bool:
     """
     Return whether ``from_id`` names this gateway.
 
@@ -314,18 +376,24 @@ def _is_sender(hass: HomeAssistant, entry_id: str, gateway_node: Mapping[str, An
         return int(from_id) == gateway_node["num"]
     registry = dr.async_get(hass)
     if _DEVICE_ID.fullmatch(from_id) or registry.async_get(from_id) is not None:
-        return _is_sender_device(registry, entry_id, gateway_node, from_id)
+        return _is_sender_device(hass, registry, entry_id, from_id)
 
     entity = er.async_get(hass).async_get(from_id)
     device_id = entity.device_id if entity is not None else None
     devices = _devices_for_sender(registry, device_id, include_composite_group=True) if device_id else None
-    if entity is not None and devices is not None and any(_device_node_num(d) == gateway_node["num"] for d in devices):
+    if entity is not None and devices is not None and any(_device_node_nums(d) for d in devices):
         meshtastic_entries = {e.entry_id for e in hass.config_entries.async_entries(DOMAIN, include_ignore=True)}
-        if entity.config_entry_id in meshtastic_entries:
-            return entity.config_entry_id == entry_id
+        # a Meshtastic entity names its gateway or the peer node it sits on;
         # another integration's entity names the gateway through the device
         # it sits on, whose composite group may hold the Meshtastic record
-        return _is_sender_devices(devices, entry_id, gateway_node["num"])
+        resolved = _resolve_sender_entry(
+            hass,
+            devices,
+            entity_owner_id=entity.config_entry_id if entity.config_entry_id in meshtastic_entries else None,
+            primary_device=registry.async_get(device_id) if device_id else None,
+        )
+        if resolved is not None:
+            return resolved == entry_id
     if len(hass.config_entries.async_entries(DOMAIN, include_ignore=False)) == 1:
         LOGGER.warning("Ignoring '%s' as the sender of an action: it does not name a gateway", from_id)
         return True

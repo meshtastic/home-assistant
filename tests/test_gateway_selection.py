@@ -578,3 +578,100 @@ async def test_a_request_from_selects_its_gateway_when_two_gateways_share_a_node
 
     getattr(gateway_a.client, method).assert_not_awaited()
     getattr(gateway_b.client, method).assert_awaited_once()
+
+
+async def test_a_preserved_peer_record_does_not_claim_an_unconfirmed_gateway(hass: HomeAssistant) -> None:
+    gateway_a, gateway_b = await setup_shared_number_gateways(hass, bravo_first=False)
+    # Bravo loaded on Alpha's number without proving continuity, leaving its
+    # peer record for that number standing; Alpha is the proven gateway there
+    gateway_b.entry.runtime_data.proven_gateway_num = None
+    await send_text(hass, **{"from": gateway_b.device_id(hass, GATEWAY_NUM)})
+
+    gateway_a.client.send_text.assert_awaited_once()
+    gateway_b.client.send_text.assert_not_awaited()
+
+
+async def test_a_preserved_peer_record_is_refused_without_a_proven_gateway(hass: HomeAssistant) -> None:
+    gateway_a, gateway_b = await setup_shared_number_gateways(hass, bravo_first=False)
+    gateway_a.entry.runtime_data.proven_gateway_num = None
+    gateway_b.entry.runtime_data.proven_gateway_num = None
+    with pytest.raises(ServiceValidationError) as error:
+        await send_text(hass, **{"from": gateway_b.device_id(hass, GATEWAY_NUM)})
+
+    assert error.value.translation_key == "no_gateway_for_request"
+    gateway_a.client.send_text.assert_not_awaited()
+    gateway_b.client.send_text.assert_not_awaited()
+
+
+async def test_a_peer_entity_from_selects_the_gateway_it_names(
+    hass: HomeAssistant, gateways: tuple[Gateway, Gateway]
+) -> None:
+    gateway_a, gateway_b = gateways
+    peer_record = dr.async_get(hass).async_get_or_create(
+        config_entry_id=gateway_b.entry.entry_id,
+        identifiers={(DOMAIN, str(GATEWAY_NUM))},
+        via_device_id=gateway_b.device_id(hass, GATEWAY_B_NUM),
+    )
+    entity = er.async_get(hass).async_get_or_create(
+        "sensor",
+        DOMAIN,
+        "peer-alpha",
+        config_entry=gateway_b.entry,
+        device_id=peer_record.id,
+    )
+
+    await send_text(hass, **{"from": entity.entity_id})
+
+    gateway_a.client.send_text.assert_awaited_once()
+    gateway_b.client.send_text.assert_not_awaited()
+
+
+async def test_a_composite_from_for_two_gateways_at_distinct_numbers_is_refused(
+    hass: HomeAssistant, gateways: tuple[Gateway, Gateway]
+) -> None:
+    gateway_a, gateway_b = gateways
+    composite_id = merge_as_before_the_split(
+        hass,
+        gateway_a.device_id(hass, GATEWAY_NUM),
+        gateway_b.device_id(hass, GATEWAY_B_NUM),
+        other_has_parent=False,
+    )
+
+    with pytest.raises(ServiceValidationError) as error:
+        await send_text(hass, **{"from": composite_id})
+
+    assert error.value.translation_key == "no_gateway_for_request"
+    gateway_a.client.send_text.assert_not_awaited()
+    gateway_b.client.send_text.assert_not_awaited()
+
+
+async def test_a_foreign_entity_from_is_refused_when_its_composite_names_two_gateways(
+    hass: HomeAssistant, gateways: tuple[Gateway, Gateway]
+) -> None:
+    gateway_a, gateway_b = gateways
+    other = MockConfigEntry(domain="other")
+    other.add_to_hass(hass)
+    foreign_record = dr.async_get(hass).async_get_or_create(
+        config_entry_id=other.entry_id,
+        identifiers={(DOMAIN, str(GATEWAY_B_NUM)), ("other", "node")},
+    )
+    entity = er.async_get(hass).async_get_or_create(
+        "sensor",
+        "other",
+        "gateway-node",
+        config_entry=other,
+        device_id=foreign_record.id,
+    )
+    merge_as_before_the_split(
+        hass,
+        gateway_a.device_id(hass, GATEWAY_NUM),
+        foreign_record.id,
+        other_has_parent=False,
+    )
+
+    with pytest.raises(ServiceValidationError) as error:
+        await send_text(hass, **{"from": entity.entity_id})
+
+    assert error.value.translation_key == "no_gateway_for_request"
+    gateway_a.client.send_text.assert_not_awaited()
+    gateway_b.client.send_text.assert_not_awaited()
