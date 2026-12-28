@@ -79,6 +79,8 @@ class SlotRadio(FakeRadio):
         sent = to_radio.packet
         if sent.decoded.portnum == portnums_pb2.PortNum.TEXT_MESSAGE_APP:
             self.texts.append(sent.decoded.payload)
+            if sent.want_ack:
+                self.confirm(sent)
         elif sent.decoded.portnum == portnums_pb2.PortNum.ADMIN_APP:
             self._handle_admin(sent, admin_pb2.AdminMessage.FromString(sent.decoded.payload))
         return True
@@ -222,14 +224,15 @@ async def test_a_text_that_waits_for_its_turn_is_not_sent_on_a_channel_being_rep
     assert radio.texts == [b"first"]
 
 
+@pytest.mark.parametrize("want_ack", [False, True], ids=["no-ack", "ack"])
 @pytest.mark.parametrize("is_lost", [True, False], ids=["lost", "applied"])
 async def test_a_text_that_waits_for_space_in_the_radio_waits_for_a_change_too(
-    radio: SlotRadio, interface: MeshInterface, *, is_lost: bool
+    radio: SlotRadio, interface: MeshInterface, *, is_lost: bool, want_ack: bool
 ) -> None:
     radio.confirms_writes = False
     radio.loses_writes = is_lost
     radio._queue_status = mesh_pb2.QueueStatus(free=0, maxlen=16)
-    text = asyncio.create_task(interface.send_text_message("hello", channel_index=1))
+    text = asyncio.create_task(interface.send_text_message("hello", channel_index=1, want_ack=want_ack))
     await settle()
     write = asyncio.create_task(interface.write_channel(OPEN))
     await settle()

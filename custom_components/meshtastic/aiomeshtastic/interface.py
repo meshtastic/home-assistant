@@ -216,10 +216,6 @@ def _read_tzif(zone: str) -> bytes:
 _RESTART_TIMERS = {"reboot_seconds": "reboot", "reboot_ota_seconds": "reboot", "shutdown_seconds": "shutdown"}
 
 
-class _ChannelWritePendingError(Exception):
-    """A text was about to go out on a channel that is being changed."""
-
-
 @dataclass
 class _ChannelWrite:
     """
@@ -2737,13 +2733,14 @@ class MeshInterface:
         """
         known = self._connected_node_ready.is_set()
         before = self._channel_identity(index)
+        is_held = False
 
         def check() -> None:
+            nonlocal is_held
             if self._is_stopped.is_set():
                 raise ClientApiNotConnectedError
-            if self._channel_write_replacing(index) is not None:
-                raise _ChannelWritePendingError
-            if self._channel_identity(index) != before:
+            is_held = self._channel_write_replacing(index) is not None
+            if is_held or self._channel_identity(index) != before:
                 msg = f"Channel #{index} changed before the message was sent"
                 raise ValueError(msg)
 
@@ -2752,7 +2749,8 @@ class MeshInterface:
                 await write.settled.wait()
                 if write.is_dropped:
                     raise ClientApiNotConnectedError
-            with contextlib.suppress(_ChannelWritePendingError):
+            is_held = False
+            try:
                 async with self._connection.text_turn(check) as end_turn:
                     await self._hold_outgoing_write()
                     if self._channel_write_replacing(index) is not None:
@@ -2761,6 +2759,9 @@ class MeshInterface:
                         before = self._channel_identity(index)
                     check()
                     return await send(end_turn)
+            except Exception:
+                if not is_held:
+                    raise
 
     async def send_text_message(  # noqa: PLR0913
         self,
