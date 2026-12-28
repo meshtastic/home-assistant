@@ -142,6 +142,11 @@ primary channel can get a new key. The entity's attributes, its logbook and the 
 channel after a reload or restart of the integration. When the channel is gone by then and another one has its slot, the
 old entity is removed and the other channel gets its own; automations using the old one need to point at a new one.
 
+Choosing the sending gateway in an action by its Home Assistant device or entity selects that gateway, even when
+another loaded gateway shares its node number after renumbering. A merged device standing for two loaded gateways
+is refused instead of sending through whichever loaded first, and so is the device or entity of a gateway that is
+not loaded, instead of sending through another gateway at the same number.
+
 The integration is classified as `local_push`: Home Assistant is notified as soon as new state is available.
 Polling is only a fallback should the push mechanism stop working.
 
