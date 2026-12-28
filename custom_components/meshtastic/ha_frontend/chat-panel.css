@@ -9,8 +9,8 @@
 :host {
   display: block;
   /* the panel container has no explicit height, so size against the viewport */
-  height: 100vh;
-  height: 100dvh;
+  height: calc(100vh - var(--safe-area-inset-top, 0px) - var(--safe-area-inset-bottom, 0px));
+  height: calc(100dvh - var(--safe-area-inset-top, 0px) - var(--safe-area-inset-bottom, 0px));
   overflow: hidden;
   background: var(--primary-background-color);
   color: var(--primary-text-color);
