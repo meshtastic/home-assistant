@@ -41,8 +41,9 @@ class BluetoothConnectionError(ClientApiConnectionError):
 class BluetoothPairingRequiredError(BluetoothConnectionError):
     def __init__(self) -> None:
         super().__init__(
-            "The radio requires Bluetooth pairing and pairing did not succeed. Home Assistant cannot enter a PIN: "
-            "pair the radio with the host or Bluetooth proxy first, or set its Bluetooth pairing mode to No PIN"
+            "The radio requires Bluetooth pairing and pairing did not succeed. Enter its fixed PIN in the gateway's "
+            "connection settings for a local Bluetooth adapter, set the PIN up in the Bluetooth proxy, or set the "
+            "radio's Bluetooth pairing mode to No PIN"
         )
 
 
@@ -67,6 +68,12 @@ def _is_auth_error(err: BaseException) -> bool:
     return False
 
 
+def _bluez_device_path(ble_device: Any) -> str | None:
+    """Return the BlueZ object path of a device a local adapter found, None for one behind a Bluetooth Proxy."""
+    details = getattr(ble_device, "details", None)
+    return details.get("path") if isinstance(details, dict) else None
+
+
 class BluetoothConnectionServiceNotFoundError(ClientApiConnectionError):
     def __init__(self) -> None:
         super().__init__("Bluetooth meshtastic service not found")
@@ -84,18 +91,29 @@ class BluetoothConnection(ClientApiConnection):
     BTM_CHARACTERISTIC_FROM_NUM_UUID = "ed9da18c-a800-4f66-a670-aa7547e34453"
     BTM_CHARACTERISTIC_LOG_UUID = "5a3d6e49-06e6-4423-9944-e9de8cdf9547"
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         ble_address: str,
         ble_device_provider: Callable[[], Any | None] | None = None,
         bleak_client_backend: type[BaseBleakClient] | None = None,
         connect_timeout: float = 10.0,
+        *,
+        pin: str | None = None,
+        replace_bond: bool = False,
     ) -> None:
+        """
+        Connect to a radio over Bluetooth.
+
+        The fixed ``pin`` is used when a local BlueZ adapter found the device ``ble_device_provider`` returned; a
+        Bluetooth Proxy supplies its own. ``replace_bond`` makes the first connect pair again with it.
+        """
         super().__init__()
         self._ble_address = ble_address
         self._ble_device_provider = ble_device_provider
         self._bleak_client_backend = bleak_client_backend
         self._connect_timeout = connect_timeout
+        self._pin = pin
+        self._replace_bond = replace_bond
         self._ble_meshtastic_service: BleakGATTService | None = None
         self._ble_from_radio: BleakGATTCharacteristic
         self._ble_to_radio: BleakGATTCharacteristic
@@ -151,12 +169,27 @@ class BluetoothConnection(ClientApiConnection):
             if not self._bleak_client.is_connected:
                 await self._open_client()
 
+    async def _pair_with_pin(self, ble_device: Any) -> None:
+        """
+        Pair before connecting, where a PIN is set and BlueZ has not paired the radio yet.
+
+        ``_gatt`` cannot do it on a local adapter: when the radio demands authentication BlueZ starts to pair by
+        itself, finds no agent to ask, and the operation hangs or fails without naming authentication.
+        """
+        if self._pin is None or (device_path := _bluez_device_path(ble_device)) is None:
+            return
+        from .bluez_pairing import pair_with_pin  # noqa: PLC0415 - needs dbus_fast, installed on Linux only
+
+        await pair_with_pin(device_path, self._pin, replace_bond=self._replace_bond)
+        self._replace_bond = False
+
     async def _open_client(self) -> None:
         if self._ble_device_provider is not None:
             # a device from an earlier connect can name an adapter or proxy that is gone
             ble_device = self._ble_device_provider()
             if ble_device is None:
                 raise BluetoothDeviceNotFoundError(self._ble_address)
+            await self._pair_with_pin(ble_device)
             self._bleak_client = await establish_connection(
                 client_class=BleakClient,
                 device=ble_device,

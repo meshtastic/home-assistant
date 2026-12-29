@@ -13,6 +13,7 @@ from homeassistant.components.diagnostics import async_redact_data
 from .aiomeshtastic.protobuf import __version__ as PROTOBUF_VERSION  # noqa: N812
 from .const import (
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
+    CONF_CONNECTION_BLUETOOTH_PIN,
     CONF_CONNECTION_SERIAL_PORT,
     CONF_CONNECTION_TCP_HOST,
     CONF_GATEWAY_PUBLIC_KEY,
@@ -43,6 +44,7 @@ TO_REDACT = set(sensitive_json_names()) | {
     # entry data and options
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
+    CONF_CONNECTION_BLUETOOTH_PIN,
     CONF_CONNECTION_SERIAL_PORT,
     CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_TCP_PROXY_PASSWORD,

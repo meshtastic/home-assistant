@@ -29,18 +29,24 @@
         }
       },
       "manual_bluetooth": {
-        "description": "Connect Device via Bluetooth.\n**IMPORTANT**: A PIN cannot be entered here. Set the radio to No PIN, or use a fixed PIN that the host or Bluetooth Proxy is already set up to pair with.\n\nPlease be patient, initial setup takes a while when device has a large node db",
+        "description": "Connect Device via Bluetooth.\n**IMPORTANT**: Set the radio's pairing mode to Fixed PIN or No PIN; a random PIN is not supported. Through a Bluetooth Proxy a fixed PIN is set up in the proxy, not here.\n\nPlease be patient, initial setup takes a while when device has a large node db",
         "data": {
-          "bluetooth_address": "Bluetooth Address"
+          "bluetooth_address": "Bluetooth Address",
+          "bluetooth_pin": "Fixed PIN"
         },
         "data_description": {
-          "bluetooth_address": "Device address in form of 00:11:22:33:FF:EE"
+          "bluetooth_address": "Device address in form of 00:11:22:33:FF:EE",
+          "bluetooth_pin": "The radio's six digit fixed PIN, for a local Bluetooth adapter. Leave empty when the radio uses No PIN or is reached through a Bluetooth Proxy."
         }
       },
       "discovery_bluetooth_confirm": {
-        "description": "Connect Device via Bluetooth.\n**IMPORTANT**: A PIN cannot be entered here. Set the radio to No PIN, or use a fixed PIN that the host or Bluetooth Proxy is already set up to pair with.\n\nPlease be patient, initial setup takes a while when device has a large node db",
+        "description": "Connect Device via Bluetooth.\n**IMPORTANT**: Set the radio's pairing mode to Fixed PIN or No PIN; a random PIN is not supported. Through a Bluetooth Proxy a fixed PIN is set up in the proxy, not here.\n\nPlease be patient, initial setup takes a while when device has a large node db",
         "data": {
-          "bluetooth_address": "Bluetooth Address"
+          "bluetooth_address": "Bluetooth Address",
+          "bluetooth_pin": "Fixed PIN"
+        },
+        "data_description": {
+          "bluetooth_pin": "The radio's six digit fixed PIN, for a local Bluetooth adapter. Leave empty when the radio uses No PIN or is reached through a Bluetooth Proxy."
         }
       },
       "manual_serial": {
@@ -80,12 +86,14 @@
         }
       },
       "reconfigure_bluetooth": {
-        "description": "Connect Device via Bluetooth.\n**IMPORTANT**: A PIN cannot be entered here. Set the radio to No PIN, or use a fixed PIN that the host or Bluetooth Proxy is already set up to pair with.",
+        "description": "Connect Device via Bluetooth.\n**IMPORTANT**: Set the radio's pairing mode to Fixed PIN or No PIN; a random PIN is not supported. Through a Bluetooth Proxy a fixed PIN is set up in the proxy, not here.",
         "data": {
-          "bluetooth_address": "Bluetooth Address"
+          "bluetooth_address": "Bluetooth Address",
+          "bluetooth_pin": "Fixed PIN"
         },
         "data_description": {
-          "bluetooth_address": "Device address in form of 00:11:22:33:FF:EE"
+          "bluetooth_address": "Device address in form of 00:11:22:33:FF:EE",
+          "bluetooth_pin": "The radio's six digit fixed PIN, for a local Bluetooth adapter. Leave empty when the radio uses No PIN or is reached through a Bluetooth Proxy. An empty field also removes a PIN entered earlier."
         }
       },
       "reconfigure_serial": {
@@ -154,6 +162,8 @@
     },
     "error": {
       "cannot_connect": "Unable to connect to the device.",
+      "invalid_pin": "The PIN must be six digits.",
+      "pairing_failed": "The radio did not pair with this PIN. Check that its pairing mode is Fixed PIN and that the PIN is the same.",
       "unknown": "Unknown error occurred.",
       "not_meshtastic_device": "Not a Meshtastic device",
       "invalid_node": "Invalid node",

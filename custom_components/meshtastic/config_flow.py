@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import re
 import socket
+from contextlib import suppress
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -27,11 +29,13 @@ from homeassistant.helpers.selector import (
 
 from . import CONF_OPTION_WEB_CLIENT, CURRENT_CONFIG_VERSION_MINOR
 from .aiomeshtastic import TcpConnection
+from .aiomeshtastic.connection.errors import ClientApiPairingError
 from .api import (
     MeshtasticApiClient,
 )
 from .const import (
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
+    CONF_CONNECTION_BLUETOOTH_PIN,
     CONF_CONNECTION_SERIAL_PORT,
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
@@ -111,7 +115,10 @@ CONNECTION_DATA_KEYS = (
     CONF_CONNECTION_TCP_PORT,
     CONF_CONNECTION_SERIAL_PORT,
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
+    CONF_CONNECTION_BLUETOOTH_PIN,
 )
+
+_BLUETOOTH_PIN = re.compile(r"[0-9]{6}")
 
 
 def _step_user_data_connection_tcp_schema_factory(host: str | None = "", port: int | None = None) -> vol.Schema:
@@ -127,8 +134,23 @@ def _step_user_data_connection_bluetooth_schema_factory(address: str | None = ""
     return vol.Schema(
         {
             vol.Required(CONF_CONNECTION_BLUETOOTH_ADDRESS, default=address): cv.string,
+            # a stored PIN is never sent back to the form
+            vol.Optional(CONF_CONNECTION_BLUETOOTH_PIN): TextSelector(
+                TextSelectorConfig(type=TextSelectorType.PASSWORD, autocomplete="off")
+            ),
         }
     )
+
+
+def _read_bluetooth_input(errors: dict[str, str], user_input: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return the Bluetooth form's input without an empty PIN, and set an error for a malformed one."""
+    if user_input is None:
+        return None
+    if not (pin := user_input.get(CONF_CONNECTION_BLUETOOTH_PIN, "").strip()):
+        return {key: value for key, value in user_input.items() if key != CONF_CONNECTION_BLUETOOTH_PIN}
+    if not _BLUETOOTH_PIN.fullmatch(pin):
+        errors[CONF_CONNECTION_BLUETOOTH_PIN] = "invalid_pin"
+    return {**user_input, CONF_CONNECTION_BLUETOOTH_PIN: pin}
 
 
 def _step_user_data_connection_serial_schema_factory(device: str | None = "") -> vol.Schema:
@@ -313,7 +335,7 @@ def _build_chat_schema(
 
 
 async def validate_input_for_connection(
-    hass: HomeAssistant, data: Mapping[str, Any], *, no_nodes: bool = False
+    hass: HomeAssistant, data: Mapping[str, Any], *, no_nodes: bool = False, replace_bluetooth_bond: bool = False
 ) -> tuple[Mapping[str, Any], Mapping[int, Mapping[str, Any]]]:
     try:
         async with MeshtasticApiClient(
@@ -321,12 +343,15 @@ async def validate_input_for_connection(
             hass=hass,
             config_entry_id=None,
             no_nodes=no_nodes,
+            replace_bluetooth_bond=replace_bluetooth_bond,
         ) as client:
             gateway_node = await client.async_get_own_node()
             nodes = await client.async_get_all_nodes()
             return gateway_node, nodes
     except IntegrationError as e:
         _LOGGER.warning("Failed to connect to meshtastic device", exc_info=True)
+        if isinstance(e.__cause__, ClientApiPairingError):
+            raise PairingFailedError from e
         raise CannotConnectError from e
 
 
@@ -396,10 +421,17 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult | None:
         try:
             assert user_input is not None  # noqa: S101 - data.update(None) below would raise
+            # an earlier attempt's PIN must not outlive the field being cleared
+            self.data.pop(CONF_CONNECTION_BLUETOOTH_PIN, None)
             self.data.update(user_input)
-            gateway_node, nodes = await validate_input_for_connection(self.hass, dict(self.data), no_nodes=no_full_load)
-        except CannotConnectError:
-            errors["base"] = "cannot_connect"
+            gateway_node, nodes = await validate_input_for_connection(
+                self.hass,
+                dict(self.data),
+                no_nodes=no_full_load,
+                replace_bluetooth_bond=CONF_CONNECTION_BLUETOOTH_PIN in user_input,
+            )
+        except CannotConnectError as e:
+            errors["base"] = e.form_error
         except Exception:
             _LOGGER.warning("Unexpected exception", exc_info=True)
             errors["base"] = "unknown"
@@ -484,7 +516,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_manual_bluetooth(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         self.data[CONF_CONNECTION_TYPE] = ConnectionType.BLUETOOTH.value
         errors: dict[str, str] = {}
-        if user_input is not None:
+        user_input = _read_bluetooth_input(errors, user_input)
+        if user_input is not None and not errors:
             res = await self._handle_connection_user_input(errors, user_input)
             if res is not None:
                 return res
@@ -492,7 +525,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="manual_bluetooth",
             data_schema=_step_user_data_connection_bluetooth_schema_factory(
-                self.data.get(CONF_CONNECTION_BLUETOOTH_ADDRESS)
+                (user_input or self.data).get(CONF_CONNECTION_BLUETOOTH_ADDRESS)
             ),
             errors=errors,
         )
@@ -551,7 +584,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             "name": title,
         }
 
-        if user_input is not None:
+        user_input = _read_bluetooth_input(errors, user_input)
+        if user_input is not None and not errors:
             res = await self._handle_connection_user_input(errors, user_input)
             if res is not None:
                 return res
@@ -559,7 +593,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="discovery_bluetooth_confirm",
             data_schema=_step_user_data_connection_bluetooth_schema_factory(
-                self.data.get(CONF_CONNECTION_BLUETOOTH_ADDRESS)
+                (user_input or self.data).get(CONF_CONNECTION_BLUETOOTH_ADDRESS)
             ),
             description_placeholders=self.context["title_placeholders"],
             errors=errors,
@@ -868,12 +902,33 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     async def async_step_reconfigure_bluetooth(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        return await self._async_reconfigure_connection(
-            ConnectionType.BLUETOOTH,
-            "reconfigure_bluetooth",
-            lambda d: _step_user_data_connection_bluetooth_schema_factory(d.get(CONF_CONNECTION_BLUETOOTH_ADDRESS, "")),
-            user_input,
-        )
+        errors: dict[str, str] = {}
+        user_input = _read_bluetooth_input(errors, user_input)
+        entry = self._get_reconfigure_entry()
+        unloaded = False
+        if not errors and user_input and CONF_CONNECTION_BLUETOOTH_PIN in user_input:
+            # the entry's own client keeps reconnecting without this PIN, and BlueZ cannot pair in the middle of that
+            async with entry.setup_lock:
+                pass  # a setup in progress cannot be unloaded; it gives up by itself when the radio wants a PIN
+            with suppress(config_entries.OperationNotAllowed):
+                unloaded = await self.hass.config_entries.async_unload(entry.entry_id)
+            if not unloaded:
+                errors["base"] = "reconfigure_not_possible"
+        result: ConfigFlowResult | None = None
+        try:
+            result = await self._async_reconfigure_connection(
+                ConnectionType.BLUETOOTH,
+                "reconfigure_bluetooth",
+                lambda d: _step_user_data_connection_bluetooth_schema_factory(
+                    d.get(CONF_CONNECTION_BLUETOOTH_ADDRESS, "")
+                ),
+                user_input,
+                errors,
+            )
+        finally:
+            if unloaded and (result is None or result.get("reason") != "reconfigure_successful"):
+                self.hass.config_entries.async_schedule_reload(entry.entry_id)
+        return result
 
     async def async_step_reconfigure_serial(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         return await self._async_reconfigure_connection(
@@ -889,21 +944,27 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         step_id: str,
         schema_factory: Callable[[Mapping[str, Any]], vol.Schema],
         user_input: dict[str, Any] | None,
+        errors: dict[str, str] | None = None,
     ) -> ConfigFlowResult:
         entry = self._get_reconfigure_entry()
-        errors: dict[str, str] = {}
-        if user_input is not None:
+        errors = {} if errors is None else errors
+        if user_input is not None and not errors:
             known_before = _known_gateway_identity(self.hass, entry)
             # stale keys of the previous connection type must not survive a switch
             validation_data = {k: v for k, v in entry.data.items() if k not in CONNECTION_DATA_KEYS}
             validation_data |= {CONF_CONNECTION_TYPE: connection_type.value, **user_input}
             try:
                 # the entry's own client may hold the only API connection, so this can fail until it is released
-                gateway_node, _ = await validate_input_for_connection(self.hass, validation_data, no_nodes=True)
+                gateway_node, _ = await validate_input_for_connection(
+                    self.hass,
+                    validation_data,
+                    no_nodes=True,
+                    replace_bluetooth_bond=CONF_CONNECTION_BLUETOOTH_PIN in user_input,
+                )
                 if not gateway_node.get("num"):
                     raise CannotConnectError  # noqa: TRY301
-            except CannotConnectError:
-                errors["base"] = "cannot_connect"
+            except CannotConnectError as e:
+                errors["base"] = e.form_error
             except Exception:
                 _LOGGER.warning("Unexpected exception", exc_info=True)
                 errors["base"] = "unknown"
@@ -1014,7 +1075,13 @@ def _known_gateway_identity(hass: HomeAssistant, entry: ConfigEntry) -> tuple[in
 
 
 class CannotConnectError(HomeAssistantError):
-    pass
+    form_error = "cannot_connect"
+
+
+class PairingFailedError(CannotConnectError):
+    """The radio did not pair with the PIN that was entered."""
+
+    form_error = "pairing_failed"
 
 
 def _find_picked_node(picked: dict[str, Any], nodes: Mapping[int, Mapping[str, Any]]) -> dict[str, Any] | None:
