@@ -681,7 +681,7 @@ class MeshtasticChatPanel extends HTMLElement {
     window.clearTimeout(this._retryTimer);
   }
 
-  async _loadGateways({ keepOnError = false } = {}) {
+  async _loadGateways() {
     this._loadsStarted += 1;
     const load = this._loadsStarted;
     try {
@@ -704,7 +704,13 @@ class MeshtasticChatPanel extends HTMLElement {
         this._retryTimer = window.setTimeout(() => this._loadGateways(), TARGET_RETRY_MS);
       }
     } catch (err) {
-      if (keepOnError || load < this._loadShown) return;
+      if (load < this._loadShown) return;
+      if (this._detailsEl.querySelector("form.channel-form")) {
+        this._showError(errorText(err));
+        window.clearTimeout(this._retryTimer);
+        if (this.isConnected) this._retryTimer = window.setTimeout(() => this._loadGateways(), TARGET_RETRY_MS);
+        return;
+      }
       this._loadShown = load;
       this._loadError = errorText(err);
       this._gateways = [];
@@ -1625,7 +1631,7 @@ class MeshtasticChatPanel extends HTMLElement {
       if (details.kind === "new-channel") {
         if (err?.code === "invalid_format") {
           details.isUnconfirmed = false;
-          await this._loadGateways({ keepOnError: true });
+          await this._loadGateways();
         } else if (!["not_found", "unauthorized"].includes(err?.code)) {
           details.isUnconfirmed = true;
         }
