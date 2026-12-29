@@ -17,7 +17,8 @@ import pytest
 from custom_components.meshtastic.aiomeshtastic import MeshInterface
 from custom_components.meshtastic.aiomeshtastic.errors import MeshInterfaceRequestError, MeshRoutingError
 from custom_components.meshtastic.aiomeshtastic.protobuf import admin_pb2, channel_pb2, mesh_pb2
-from custom_components.meshtastic.api import MeshtasticApiClient
+from custom_components.meshtastic.api import MeshtasticApiClient, MeshtasticApiClientError
+from custom_components.meshtastic.chat import MeshtasticChat
 
 Role = channel_pb2.Channel.Role
 
@@ -386,3 +387,74 @@ async def test_a_completed_startup_exchange_does_not_confirm_the_slot() -> None:
     await interface.request_channel(1)
     await interface.send_text_message("hello", channel_index=1)
     interface._connection.send_mesh_packet.assert_awaited_once()
+
+
+def _response(channel: channel_pb2.Channel | None) -> SimpleNamespace:
+    response = SimpleNamespace(app_payload=admin_pb2.AdminMessage())
+    if channel is not None:
+        response.app_payload.get_channel_response.CopyFrom(channel)
+    return response
+
+
+async def _unconfirmed_private_slot() -> Any:
+    """Private slot 1 was replaced by a public channel, but the readback was dropped."""
+    interface = _interface(_channel("Private"), MeshInterfaceRequestError("No response received"))
+    _text_turn(interface)
+    with pytest.raises(MeshInterfaceRequestError, match="No response"):
+        await interface.write_channel(_channel("Open", b"\x01"))
+    return interface
+
+
+async def test_a_read_of_another_slot_does_not_confirm_the_requested_slot() -> None:
+    interface = await _unconfirmed_private_slot()
+    other = channel_pb2.Channel(index=2, role=Role.SECONDARY)
+    other.settings.name = "Hikers"
+    interface.send_admin_message_await_response = AsyncMock(return_value=_response(other))
+
+    with pytest.raises(MeshInterfaceRequestError, match="did not identify the requested channel"):
+        await interface.request_channel(1)
+
+    assert interface.connected_node_channels()[1].settings.name == "Private"
+    with pytest.raises(ValueError, match="not confirmed"):
+        await interface.send_text_message("secret", channel_index=1)
+    interface._connection.send_mesh_packet.assert_not_awaited()
+
+    interface.send_admin_message_await_response = AsyncMock(return_value=_response(_channel("Open", b"\x01")))
+    await interface.request_channel(1)
+
+    assert interface.connected_node_channels()[1].settings.name == "Open"
+    await interface.send_text_message("hello", channel_index=1)
+    interface._connection.send_mesh_packet.assert_awaited_once()
+
+
+async def test_a_read_of_another_slot_does_not_let_a_stale_edit_through() -> None:
+    interface = await _unconfirmed_private_slot()
+    other = channel_pb2.Channel(index=2, role=Role.SECONDARY)
+    other.settings.name = "Hikers"
+    interface.send_admin_message_await_response = AsyncMock(return_value=_response(other))
+
+    client = object.__new__(MeshtasticApiClient)
+    client._interface = interface
+    client.async_write_channel = AsyncMock()
+    chat = object.__new__(MeshtasticChat)
+    chat.entry = SimpleNamespace(runtime_data=SimpleNamespace(client=client))
+
+    with pytest.raises(MeshtasticApiClientError):
+        await chat.async_set_channel(1, expected_url="stale", role="DISABLED")
+
+    client.async_write_channel.assert_not_awaited()
+    assert interface.connected_node_channels()[1].settings.name == "Private"
+
+
+async def test_a_read_without_a_channel_response_is_rejected_for_slot_zero() -> None:
+    primary = channel_pb2.Channel(index=0, role=Role.PRIMARY)
+    primary.settings.name = "Primary"
+    primary.settings.psk = b"o" * 32
+    interface = _interface(_channel("Private"), _channel("Private"))
+    interface._connected_node_channels = [primary, _channel("Private")]
+    interface.send_admin_message_await_response = AsyncMock(return_value=_response(None))
+
+    with pytest.raises(MeshInterfaceRequestError, match="did not identify the requested channel"):
+        await interface.request_channel(0)
+
+    assert interface.connected_node_channels()[0].settings.name == "Primary"

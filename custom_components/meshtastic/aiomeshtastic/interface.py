@@ -2717,6 +2717,9 @@ class MeshInterface:
         admin_message.get_channel_request = index + 1
         response = await self.send_admin_message_await_response(node=node, message=admin_message, timeout=timeout)
         channel = response.app_payload.get_channel_response
+        if not response.app_payload.HasField("get_channel_response") or channel.index != index:
+            msg = "Response did not identify the requested channel"
+            raise MeshInterfaceRequestError(msg)
         if node is None and self._channel_writes.get(index) is write:
             self._store_connected_node_channel(channel)
             self._resolve_channel_slot(index)
