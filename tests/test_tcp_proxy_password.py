@@ -13,10 +13,11 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from homeassistant.config_entries import SOURCE_USER
 from homeassistant.data_entry_flow import FlowResultType
 
 from custom_components.meshtastic.aiomeshtastic.protobuf import admin_pb2, mesh_pb2, portnums_pb2
-from custom_components.meshtastic.config_flow import _PASSWORD_UNCHANGED
+from custom_components.meshtastic.config_flow import _PASSWORD_UNCHANGED, ConfigFlow
 from custom_components.meshtastic.diagnostics import async_get_config_entry_diagnostics
 from custom_components.meshtastic.meshtastic_tcp import auth, server
 
@@ -243,6 +244,28 @@ def test_tracked_addresses_are_bounded() -> None:
     assert len(gate._failures) == auth._MAX_TRACKED_ADDRESSES
 
 
+def test_other_addresses_do_not_end_a_wait() -> None:
+    now = 1000.0
+    gate = auth.PasswordGate(PASSWORD, clock=lambda: now)
+    wrong = admin_pb2.LockdownAuth(passphrase=b"wrong")
+    for _ in range(4):
+        now += 6
+        gate.check("a", wrong)
+    for n in range(auth._MAX_TRACKED_ADDRESSES + 10):
+        gate.check(str(n), wrong)
+    right = admin_pb2.LockdownAuth(passphrase=PASSWORD.encode())
+    assert gate.check("a", right).lockdown_status.state == State.UNLOCK_FAILED
+
+
+def test_a_new_address_is_counted_while_all_others_wait() -> None:
+    gate = auth.PasswordGate(PASSWORD, clock=lambda: 1000.0)
+    wrong = admin_pb2.LockdownAuth(passphrase=b"wrong")
+    for n in range(auth._MAX_TRACKED_ADDRESSES):
+        for _ in range(3):
+            gate.check(str(n), wrong)
+    assert [gate.check("new", wrong).lockdown_status.backoff_seconds for _ in range(3)] == [0, 0, 5]
+
+
 async def test_the_form_keeps_changes_and_clears_the_password(
     hass: HomeAssistant,
     gateway: MockConfigEntry,  # noqa: F811
@@ -275,6 +298,109 @@ async def test_the_form_keeps_changes_and_clears_the_password(
         await submit(None)
         assert "password" not in gateway.options["tcp_proxy"]
     assert shown == ["", "", "", "", _PASSWORD_UNCHANGED, _PASSWORD_UNCHANGED]
+
+
+class OptionsForm:
+    """One open options form, next to which another one can save."""
+
+    def __init__(self, hass: HomeAssistant, entry: MockConfigEntry) -> None:
+        self.hass, self.entry = hass, entry
+
+    async def open(self) -> OptionsForm:
+        self.flow_id = (await self.hass.config_entries.options.async_init(self.entry.entry_id))["flow_id"]
+        return self
+
+    async def submit(self, password: str | None, port: int = 4999) -> Any:
+        proxy = {**SECTIONS["tcp_proxy"], "port": port} | ({} if password is None else {"password": password})
+        values = {"nodes": [str(GATEWAY_NUM)], **SECTIONS, "tcp_proxy": proxy}
+        return await self.hass.config_entries.options.async_configure(self.flow_id, values)
+
+    def save_elsewhere(self, password: str | None) -> None:
+        proxy = SECTIONS["tcp_proxy"] | ({} if password is None else {"password": password})
+        self.hass.config_entries.async_update_entry(self.entry, options={**self.entry.options, "tcp_proxy": proxy})
+
+    @property
+    def saved(self) -> str | None:
+        return self.entry.options["tcp_proxy"].get("password")
+
+
+BUSY_PORT = 5001
+
+
+@pytest.fixture
+async def form(hass: HomeAssistant, gateway: MockConfigEntry) -> AsyncIterator[OptionsForm]:  # noqa: F811
+    with (
+        patch("custom_components.meshtastic.config_flow._is_local_port_in_use", lambda port: port == BUSY_PORT),
+        patch.object(hass.config_entries, "async_reload", AsyncMock()),
+    ):
+        yield OptionsForm(hass, gateway)
+
+
+async def test_the_placeholder_without_a_password_is_an_error(form: OptionsForm) -> None:
+    await form.open()
+    result = await form.submit(_PASSWORD_UNCHANGED)
+    assert result["errors"] == {"base": "option_invalid", "tcp_proxy": "password_missing"}
+    assert "tcp_proxy" not in form.entry.options
+    assert (await form.submit(PASSWORD))["type"] is FlowResultType.CREATE_ENTRY
+    assert form.saved == PASSWORD
+
+
+async def test_the_placeholder_is_an_error_when_adding_a_gateway(hass: HomeAssistant) -> None:
+    flow = ConfigFlow()
+    flow.hass = hass
+    flow.context = {"source": SOURCE_USER}
+    with patch("custom_components.meshtastic.config_flow._is_local_port_in_use", return_value=False):
+        result = await flow.async_step_tcp_proxy({**SECTIONS["tcp_proxy"], "password": _PASSWORD_UNCHANGED})
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"password": "password_missing"}
+
+
+@pytest.mark.parametrize("rejected_first", [False, True])
+async def test_an_unchanged_field_keeps_the_password_saved_now(form: OptionsForm, *, rejected_first: bool) -> None:
+    form.save_elsewhere(PASSWORD)
+    await form.open()
+    if rejected_first:
+        assert (await form.submit(_PASSWORD_UNCHANGED, BUSY_PORT))["errors"]["tcp_proxy"] == "port_in_use"
+    form.save_elsewhere("changed elsewhere")
+    assert (await form.submit(_PASSWORD_UNCHANGED))["type"] is FlowResultType.CREATE_ENTRY
+    assert form.saved == "changed elsewhere"
+
+
+@pytest.mark.parametrize("rejected_first", [False, True])
+async def test_a_password_removed_elsewhere_is_not_restored(form: OptionsForm, *, rejected_first: bool) -> None:
+    form.save_elsewhere(PASSWORD)
+    await form.open()
+    if rejected_first:
+        await form.submit(_PASSWORD_UNCHANGED, BUSY_PORT)
+    form.save_elsewhere(None)
+    assert (await form.submit(_PASSWORD_UNCHANGED))["errors"]["tcp_proxy"] == "password_missing"
+    assert (await form.submit(None))["type"] is FlowResultType.CREATE_ENTRY
+    assert form.saved is None
+
+
+async def test_a_password_set_elsewhere_is_not_dropped_unasked(form: OptionsForm) -> None:
+    await form.open()
+    form.save_elsewhere(PASSWORD)
+    assert (await form.submit(None))["errors"]["tcp_proxy"] == "password_changed"
+    assert (await form.submit(_PASSWORD_UNCHANGED))["type"] is FlowResultType.CREATE_ENTRY
+    assert form.saved == PASSWORD
+
+
+async def test_a_typed_password_survives_a_rejected_submit(form: OptionsForm) -> None:
+    form.save_elsewhere(PASSWORD)
+    await form.open()
+    assert (await form.submit("typed in here", BUSY_PORT))["errors"]["tcp_proxy"] == "port_in_use"
+    form.save_elsewhere("changed elsewhere")
+    assert (await form.submit(_PASSWORD_UNCHANGED))["type"] is FlowResultType.CREATE_ENTRY
+    assert form.saved == "typed in here"
+
+
+async def test_a_cleared_password_stays_cleared_after_a_rejected_submit(form: OptionsForm) -> None:
+    form.save_elsewhere(PASSWORD)
+    await form.open()
+    assert (await form.submit(None, BUSY_PORT))["errors"]["tcp_proxy"] == "port_in_use"
+    assert (await form.submit(None))["type"] is FlowResultType.CREATE_ENTRY
+    assert form.saved is None
 
 
 async def test_diagnostics_only_say_that_a_password_is_set(hass: HomeAssistant) -> None:

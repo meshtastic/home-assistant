@@ -131,7 +131,7 @@
         },
         "data_description": {
           "advertise_zeroconf": "Off by default. When on, the proxy is advertised over zeroconf like a radio for service discovery. The proxy listens on every network interface, and the advertisement goes out on every address Home Assistant announces on, so without a password anyone who can reach Home Assistant on those networks can use the proxy and control the gateway. Older versions of this integration do not check the proxy marker and may offer an advertised proxy as a new gateway.",
-          "password": "Optional, 8 to 32 bytes. Leave empty for no password. When set, clients must send it before they can use the proxy: the Meshtastic Android app asks for it as the passphrase, clients that cannot send one, such as the Python CLI, are refused. The connection is not encrypted, so use the proxy only on networks you trust or over a VPN."
+          "password": "Optional, 8 to 32 bytes. Leave empty for no password. When set, clients must send it before they can use the proxy: the Meshtastic Android app asks for it as a passphrase. That prompt is for this proxy, not for the radio, and the lockdown mode the app then shows applies only to this connection. Clients that cannot send one, such as the Python CLI, are refused. The connection is not encrypted, so use the proxy only on networks you trust or over a VPN."
         }
       },
       "chat": {
@@ -160,7 +160,8 @@
       "invalid_connection_type": "Invalid connection type",
       "reconfigure_not_possible": "Reconfiguration currently not possible",
       "port_in_use": "Port already in use",
-      "password_length": "The password must be 8 to 32 bytes long"
+      "password_length": "The password must be 8 to 32 bytes long",
+      "password_missing": "There is no saved password to keep. Enter a password, or clear the field for none"
     },
     "abort": {
       "already_configured": "Meshtastic device is already configured",
@@ -210,7 +211,7 @@
             },
             "data_description": {
               "advertise_zeroconf": "Off by default. When on, the proxy is advertised over zeroconf like a radio for service discovery. The proxy listens on every network interface, and the advertisement goes out on every address Home Assistant announces on, so without a password anyone who can reach Home Assistant on those networks can use the proxy and control the gateway. Older versions of this integration do not check the proxy marker and may offer an advertised proxy as a new gateway.",
-              "password": "Optional, 8 to 32 bytes. Leave empty for no password. When set, clients must send it before they can use the proxy: the Meshtastic Android app asks for it as the passphrase, clients that cannot send one, such as the Python CLI, are refused. The connection is not encrypted, so use the proxy only on networks you trust or over a VPN."
+              "password": "Optional, 8 to 32 bytes. Leave empty for no password. When set, clients must send it before they can use the proxy: the Meshtastic Android app asks for it as a passphrase. That prompt is for this proxy, not for the radio, and the lockdown mode the app then shows applies only to this connection. Clients that cannot send one, such as the Python CLI, are refused. The connection is not encrypted, so use the proxy only on networks you trust or over a VPN."
             }
           },
           "chat": {
@@ -241,7 +242,9 @@
       "nodes_changed": "The selected nodes changed while this form was open. Check them and submit again.",
       "option_invalid": "Option configuration invalid",
       "port_in_use": "Port already in use",
-      "password_length": "The password must be 8 to 32 bytes long"
+      "password_length": "The password must be 8 to 32 bytes long",
+      "password_missing": "There is no saved password to keep. Enter a password, or clear the field for none",
+      "password_changed": "Another form set a proxy password while this one was open. Submit again to keep it, or clear the field to remove it"
     }
   },
   "services": {

@@ -13,7 +13,6 @@ speaks the same exchange. The password itself never reaches the radio.
 
 import hmac
 import time
-from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
@@ -68,7 +67,7 @@ class PasswordGate:
         self._password = password.encode()
         self._clock = clock
         # address -> wrong passwords so far and when the next one is looked at
-        self._failures: OrderedDict[str, tuple[int, float]] = OrderedDict()
+        self._failures: dict[str, tuple[int, float]] = {}
         self._locked: list[str] = []
 
     @contextmanager
@@ -104,8 +103,8 @@ class PasswordGate:
         backoff = 0
         if failures >= _FREE_FAILURES:
             backoff = min(_BACKOFF_BASE_S * 2 ** min(failures - _FREE_FAILURES, 10), _BACKOFF_MAX_S)
+        if address not in self._failures and len(self._failures) >= _MAX_TRACKED_ADDRESSES:
+            # make room by forgetting the address whose wait is over, or closest to it
+            del self._failures[min(self._failures, key=lambda tracked: self._failures[tracked][1])]
         self._failures[address] = (failures, self._clock() + backoff)
-        self._failures.move_to_end(address)
-        while len(self._failures) > _MAX_TRACKED_ADDRESSES:
-            self._failures.popitem(last=False)
         return lockdown_status(_State.UNLOCK_FAILED, backoff=backoff)
