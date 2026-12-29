@@ -1560,13 +1560,14 @@ class MeshtasticChatPanel extends HTMLElement {
     return isSet(details.triedSlot) ? [...new Set([...free, details.triedSlot])].sort((a, b) => a - b) : free;
   }
 
-  // choose a free slot when the chosen one is gone; the form shown now moves along, so that its draft is kept
+  // choose another slot when the chosen one is gone; the form shown now moves along, so that its draft is kept
   _leaveMissingSlot(gateway, details) {
-    const free = gateway.free_channel_indexes || [];
-    if (details.busy || !free.length || this._newChannelSlots(gateway, details).includes(details.id)) return;
+    const slots = this._newChannelSlots(gateway, details);
+    if (details.busy || !slots.length || slots.includes(details.id)) return;
+    const index = gateway.free_channel_indexes?.[0] ?? details.triedSlot;
     const form = this._detailsEl.querySelector("form.channel-form");
-    if (form && form.dataset.index === String(details.id)) form.dataset.index = free[0];
-    details.id = free[0];
+    if (form && form.dataset.index === String(details.id)) form.dataset.index = index;
+    details.id = index;
   }
 
   // the channel in the slot this form tried to create one in, once the gateway lists it
