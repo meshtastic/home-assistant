@@ -458,3 +458,73 @@ async def test_a_read_without_a_channel_response_is_rejected_for_slot_zero() -> 
         await interface.request_channel(0)
 
     assert interface.connected_node_channels()[0].settings.name == "Primary"
+
+
+@pytest.mark.parametrize(
+    ("old", "requested", "settled", "is_saved"),
+    [
+        (_channel("Private"), _channel("Open", b"\x01"), _channel("Private"), False),
+        (_channel("Private"), _channel("Open", b"\x01"), _channel("Open", b"\x01"), True),
+    ],
+    ids=["old-channel", "requested-channel"],
+)
+async def test_a_concurrent_read_before_the_ack_is_compared_before_reporting_saved(
+    old: channel_pb2.Channel, requested: channel_pb2.Channel, settled: channel_pb2.Channel, *, is_saved: bool
+) -> None:
+    """A read settling the slot while the write awaits its ACK does not prove the write stored."""
+    interface = _interface(old, settled)
+    write_sent = asyncio.Event()
+    release_ack = asyncio.Event()
+
+    async def answer(*, message: admin_pb2.AdminMessage, **_kwargs: Any) -> Any:
+        if message.HasField("set_channel"):
+            write_sent.set()
+            await release_ack.wait()
+            return SimpleNamespace()
+        return _response(settled)
+
+    interface.send_admin_message_await_response = AsyncMock(side_effect=answer)
+    write_task = asyncio.create_task(interface.write_channel(requested))
+    await write_sent.wait()
+
+    read = await interface.request_channel(1)
+    assert read.settings.name == settled.settings.name
+    release_ack.set()
+
+    if is_saved:
+        stored = await write_task
+        assert stored.settings.name == "Open"
+    else:
+        with pytest.raises(MeshInterfaceRequestError, match="did not store"):
+            await write_task
+    assert interface.connected_node_channels()[1].settings.name == settled.settings.name
+
+
+async def test_a_concurrent_read_before_the_ack_keeps_public_precision_normalisation() -> None:
+    """The settled comparison is acknowledged, so firmware-limited precision still counts as saved."""
+    old = _channel("Open", b"\x01")
+    old.settings.module_settings.position_precision = 15
+    requested = _channel("Open", b"\x01")
+    requested.settings.module_settings.position_precision = 32
+    settled = _channel("Open", b"\x01")
+    settled.settings.module_settings.position_precision = 15
+    interface = _interface(old, settled)
+    interface._connected_node_metadata = mesh_pb2.DeviceMetadata(firmware_version="2.8.4")
+    write_sent = asyncio.Event()
+    release_ack = asyncio.Event()
+
+    async def answer(*, message: admin_pb2.AdminMessage, **_kwargs: Any) -> Any:
+        if message.HasField("set_channel"):
+            write_sent.set()
+            await release_ack.wait()
+            return SimpleNamespace()
+        return _response(settled)
+
+    interface.send_admin_message_await_response = AsyncMock(side_effect=answer)
+    write_task = asyncio.create_task(interface.write_channel(requested))
+    await write_sent.wait()
+    await interface.request_channel(1)
+    release_ack.set()
+
+    stored = await write_task
+    assert stored.settings.module_settings.position_precision == 15

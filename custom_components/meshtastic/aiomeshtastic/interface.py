@@ -2537,8 +2537,14 @@ class MeshInterface:
             raise MeshInterfaceRequestError(msg)
         if self._channel_writes.get(channel.index) is not write:
             # a read of the slot already settled this change while it waited
-            # for its acknowledgement
-            return next((c for c in self._connected_node_channels or [] if c.index == channel.index), channel)
+            # for its acknowledgement, but that read can predate the write
+            # reaching the radio, so compare what it showed before reporting
+            # the change saved
+            settled = next((c for c in self._connected_node_channels or [] if c.index == channel.index), channel)
+            if not self._has_stored(channel, settled, before, is_acknowledged=True):
+                msg = f"The node did not store channel {channel.index} as requested"
+                raise MeshInterfaceRequestError(msg)
+            return settled
         # acknowledged: read the slot back before counting it saved, as the
         # acknowledgement can arrive even when the radio rejected the write
         try:
