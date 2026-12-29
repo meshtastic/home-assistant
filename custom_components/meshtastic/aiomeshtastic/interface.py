@@ -261,12 +261,15 @@ class _ChannelWrite:
 
     ``replaces`` holds the channels that have another name or key on air once the radio applies the change.
     ``is_dropped`` is set when the interface stopped before the outcome was known.
+    ``read_back`` keeps what the read that settled the change showed, as the
+    local copy can be replaced again before the change is judged against it.
     """
 
     replaces: set[int] = field(default_factory=set)
     is_dropped: bool = False
     is_superseded: bool = False
     is_acknowledged: bool = False
+    read_back: channel_pb2.Channel | None = None
     settled: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -2539,9 +2542,9 @@ class MeshInterface:
             # a read of the slot already settled this change while it waited
             # for its acknowledgement, but that read can predate the write
             # reaching the radio, so compare what it showed before reporting
-            # the change saved
-            settled = next((c for c in self._connected_node_channels or [] if c.index == channel.index), channel)
-            if not self._has_stored(channel, settled, before, is_acknowledged=True):
+            # the change saved; with no readback kept, nothing confirms it
+            settled = write.read_back
+            if settled is None or not self._has_stored(channel, settled, before, is_acknowledged=True):
                 msg = f"The node did not store channel {channel.index} as requested"
                 raise MeshInterfaceRequestError(msg)
             return settled
@@ -2659,6 +2662,9 @@ class MeshInterface:
         local copy and every outstanding change is settled. With a newer change open,
         only this change is settled; the slot stays unresolved until the newer one is.
         """
+        read_back = channel_pb2.Channel()
+        read_back.CopyFrom(stored)
+        write.read_back = read_back
         if self._channel_writes.get(index) is None and self._is_channel_write_unresolved(index, write):
             self._store_connected_node_channel(stored)
             self._resolve_channel_slot(index)
@@ -2733,6 +2739,9 @@ class MeshInterface:
 
     def _store_connected_node_channel(self, channel: channel_pb2.Channel) -> None:
         if (write := self._channel_writes.get(channel.index)) is not None:
+            read_back = channel_pb2.Channel()
+            read_back.CopyFrom(channel)
+            write.read_back = read_back
             self._settle_channel_write(channel.index, write)
         if self._connected_node_channels is None:
             return

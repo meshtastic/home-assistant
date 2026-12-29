@@ -528,3 +528,54 @@ async def test_a_concurrent_read_before_the_ack_keeps_public_precision_normalisa
 
     stored = await write_task
     assert stored.settings.module_settings.position_precision == 15
+
+
+async def _write_awaiting_ack(
+    interface: Any, requested: channel_pb2.Channel, settled: channel_pb2.Channel
+) -> tuple[asyncio.Task[channel_pb2.Channel], asyncio.Event]:
+    """Start a write whose acknowledgement waits until the event is set; reads answer ``settled``."""
+    write_sent = asyncio.Event()
+    release_ack = asyncio.Event()
+
+    async def answer(*, message: admin_pb2.AdminMessage, **_kwargs: Any) -> Any:
+        if message.HasField("set_channel"):
+            write_sent.set()
+            await release_ack.wait()
+            return SimpleNamespace()
+        return _response(settled)
+
+    interface.send_admin_message_await_response = AsyncMock(side_effect=answer)
+    write_task = asyncio.create_task(interface.write_channel(requested))
+    await write_sent.wait()
+    return write_task, release_ack
+
+
+async def test_a_late_stale_channel_packet_does_not_reject_a_settled_write() -> None:
+    """The confirming readback is compared, not whatever the packet loop last put in the cache."""
+    interface = _interface(_channel("Private"), _channel("Open", b"\x01"))
+    write_task, release_ack = await _write_awaiting_ack(interface, _channel("Open", b"\x01"), _channel("Open", b"\x01"))
+    await interface.request_channel(1)
+
+    packet = mesh_pb2.FromRadio()
+    packet.channel.CopyFrom(_channel("Private"))
+    await interface._process_connected_node_packets(packet)
+    assert interface.connected_node_channels()[1].settings.name == "Private"
+    release_ack.set()
+
+    stored = await write_task
+    assert stored.settings.name == "Open"
+
+
+async def test_a_write_settled_without_a_readback_is_not_reported_as_saved() -> None:
+    """No confirming readback means no comparison against the request itself."""
+    interface = _interface(_channel("Private"), _channel("Open", b"\x01"))
+    write_task, release_ack = await _write_awaiting_ack(interface, _channel("Open", b"\x01"), _channel("Open", b"\x01"))
+
+    # a stop drops the open write and the snapshot is cleared before the
+    # acknowledgement resumes, so the cache no longer holds the slot at all
+    interface._drop_channel_write(1)
+    interface._clear_config_snapshot()
+    release_ack.set()
+
+    with pytest.raises(MeshInterfaceRequestError, match="did not store"):
+        await write_task
