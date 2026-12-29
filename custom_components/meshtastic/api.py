@@ -41,6 +41,7 @@ from .aiomeshtastic.protobuf import apponly_pb2, channel_pb2, mesh_pb2, portnums
 from .const import (
     CHAT_ACK_TIMEOUT,
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
+    CONF_CONNECTION_BLUETOOTH_PIN,
     CONF_CONNECTION_SERIAL_PORT,
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
@@ -164,6 +165,7 @@ class MeshtasticApiClient:
         gateway_identity_conflicted: bool = False,
         on_gateway_key_learned: Callable[[str], None] | None = None,
         on_gateway_identity_pinned: Callable[[int, str | None], None] | None = None,
+        replace_bluetooth_bond: bool = False,
     ) -> None:
         self._logger = LOGGER.getChild(self.__class__.__name__)
         self._connected = asyncio.Event()
@@ -187,6 +189,8 @@ class MeshtasticApiClient:
             connection = AioBluetoothConnection(
                 ble_address=ble_address,
                 ble_device_provider=lambda: async_ble_device_from_address(hass, ble_address, connectable=True),
+                pin=data.get(CONF_CONNECTION_BLUETOOTH_PIN),
+                replace_bond=replace_bluetooth_bond,
             )
         elif connection_type == ConnectionType.SERIAL.value:
             connection = AioSerialConnection(device=data[CONF_CONNECTION_SERIAL_PORT])

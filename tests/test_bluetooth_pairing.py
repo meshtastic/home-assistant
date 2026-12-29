@@ -7,19 +7,28 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 from types import SimpleNamespace
-from typing import Any
-from unittest.mock import patch
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, call, patch
 
 import pytest
 from bleak.exc import BleakDBusError, BleakError, BleakGATTProtocolError
 
 from custom_components.meshtastic.aiomeshtastic.connection import bluetooth
 from custom_components.meshtastic.aiomeshtastic.connection.bluetooth import BluetoothConnection
-from custom_components.meshtastic.aiomeshtastic.connection.errors import ClientApiConnectionInterruptedError
+from custom_components.meshtastic.aiomeshtastic.connection.errors import (
+    ClientApiConnectionInterruptedError,
+    ClientApiPairingError,
+)
 from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2
 
+if TYPE_CHECKING:
+    from collections.abc import Generator
+
 ADDRESS = "AA:BB:CC:DD:EE:FF"
+BLUEZ_PATH = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
+PIN = "123456"
 INSUFFICIENT_AUTHENTICATION = 0x05
 INSUFFICIENT_ENCRYPTION = 0x0F
 UNLIKELY_ERROR = 0x0E  # what BlueZ answered a pair() on a radio without a PIN
@@ -266,3 +275,70 @@ async def test_only_the_write_that_was_in_progress_counts_as_interrupted() -> No
 
     assert connection.is_write_interrupted(1)
     assert not connection.is_write_interrupted(2)
+
+
+@pytest.fixture
+def pair_with_pin() -> Generator[AsyncMock]:
+    """Stand in for the BlueZ pairing, whose module needs dbus_fast and so cannot be imported everywhere."""
+    pairing = AsyncMock()
+    module = f"{bluetooth.__package__}.bluez_pairing"
+    with patch.dict(sys.modules, {module: SimpleNamespace(pair_with_pin=pairing)}):  # type: ignore[dict-item]
+        yield pairing
+
+
+def _pin_connection(details: Any, **kwargs: Any) -> BluetoothConnection:
+    device = SimpleNamespace(address=ADDRESS, details=details)
+    return BluetoothConnection(ADDRESS, ble_device_provider=lambda: device, **kwargs)
+
+
+async def test_a_radio_with_a_pin_is_paired_before_every_connect(pair_with_pin: AsyncMock) -> None:
+    # as Home Assistant's local scanner reports it: the source is the adapter's address
+    connection = _pin_connection({"source": "AA:BB:CC:DD:EE:00", "path": BLUEZ_PATH}, pin=PIN, replace_bond=True)
+
+    async def establish(**_: Any) -> FakeClient:
+        assert pair_with_pin.await_count == established.await_count
+        return FakeClient([])
+
+    with patch.object(bluetooth, "establish_connection", AsyncMock(side_effect=establish)) as established:
+        await connection.connect()
+        await connection.connect()
+
+    # only the first connect after the PIN was entered replaces the bond
+    assert pair_with_pin.await_args_list == [
+        call(BLUEZ_PATH, PIN, replace_bond=True),
+        call(BLUEZ_PATH, PIN, replace_bond=False),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("details", "pin"),
+    [
+        ({"path": BLUEZ_PATH}, None),
+        ({"source": "AA:BB:CC:DD:EE:00", "address_type": 1}, PIN),
+        (object(), PIN),
+    ],
+    ids=["no-pin", "proxy", "other-backend"],
+)
+async def test_no_other_connect_starts_by_pairing(pair_with_pin: AsyncMock, details: Any, pin: str | None) -> None:
+    connection = _pin_connection(details, pin=pin)
+
+    with patch.object(bluetooth, "establish_connection", AsyncMock(return_value=FakeClient([]))) as established:
+        await connection.connect()
+
+    pair_with_pin.assert_not_awaited()
+    established.assert_awaited_once()
+
+
+async def test_a_refused_pin_fails_the_connect_and_the_bond_is_still_replaced_next_time(
+    pair_with_pin: AsyncMock,
+) -> None:
+    pair_with_pin.side_effect = [ClientApiPairingError("refused"), None]
+    connection = _pin_connection({"path": BLUEZ_PATH}, pin=PIN, replace_bond=True)
+
+    with patch.object(bluetooth, "establish_connection", AsyncMock(return_value=FakeClient([]))) as established:
+        with pytest.raises(ClientApiPairingError):
+            await connection.connect()
+        established.assert_not_awaited()
+        await connection.connect()
+
+    assert [entry.kwargs for entry in pair_with_pin.await_args_list] == [{"replace_bond": True}] * 2

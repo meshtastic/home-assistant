@@ -6,11 +6,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import sys
 from ipaddress import ip_address
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.data_entry_flow import FlowResultType
@@ -22,10 +26,17 @@ from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components import meshtastic as meshtastic_module
+from custom_components.meshtastic.aiomeshtastic.connection import errors
+from custom_components.meshtastic.aiomeshtastic.connection.errors import ClientApiPairingError
 from custom_components.meshtastic.api import MeshtasticApiClientCommunicationError
-from custom_components.meshtastic.config_flow import CannotConnectError, validate_input_for_connection
+from custom_components.meshtastic.config_flow import (
+    CannotConnectError,
+    PairingFailedError,
+    validate_input_for_connection,
+)
 from custom_components.meshtastic.const import (
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
+    CONF_CONNECTION_BLUETOOTH_PIN,
     CONF_CONNECTION_SERIAL_PORT,
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
@@ -46,6 +57,7 @@ from .conftest import GATEWAY_KEY, GATEWAY_NUM, HOST, PEER_KEY, PEER_NUM, canoni
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
+BLUETOOTH_ADDRESS = "AA:BB:CC:DD:EE:FF"
 NEW_HOST = "192.0.2.99"
 OTHER_NUM = 0x33333333
 
@@ -309,7 +321,7 @@ async def test_cannot_connect_shows_the_form_again(hass: HomeAssistant, validate
 
 
 def _suggested_input(result: config_entries.ConfigFlowResult) -> dict[str, Any]:
-    return {str(key): key.default() for key in result["data_schema"].schema}
+    return {str(key): key.default() for key in result["data_schema"].schema if key.default is not vol.UNDEFINED}
 
 
 @pytest.mark.parametrize(
@@ -375,6 +387,197 @@ async def test_failed_connection_to_a_discovered_radio_shows_the_error(
     assert _suggested_input(result) == user_input
 
 
+async def _bluetooth_form(hass: HomeAssistant, step_id: str, entry: MockConfigEntry) -> str:
+    """Open a form that asks for a Bluetooth address and return its flow."""
+    if step_id == "reconfigure_bluetooth":
+        result = await entry.start_reconfigure_flow(hass)
+    elif step_id == "discovery_bluetooth_confirm":
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_BLUETOOTH},
+            data=SimpleNamespace(name="Radio_1111", address=BLUETOOTH_ADDRESS),
+        )
+    else:
+        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
+    if result["type"] is FlowResultType.MENU:
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": step_id})
+    assert result["step_id"] == step_id
+    return result["flow_id"]
+
+
+BLUETOOTH_FORMS = pytest.mark.parametrize(
+    "step_id", ["manual_bluetooth", "discovery_bluetooth_confirm", "reconfigure_bluetooth"]
+)
+
+
+@BLUETOOTH_FORMS
+@pytest.mark.parametrize("pin", ["12345", "1234567", "12345a", "\uff11\uff12\uff13\uff14\uff15\uff16"])
+async def test_a_malformed_pin_is_refused_before_connecting(
+    hass: HomeAssistant, validate_input: AsyncMock, entry: MockConfigEntry, step_id: str, pin: str
+) -> None:
+    flow_id = await _bluetooth_form(hass, step_id, entry)
+    address = "00:11:22:33:FF:EE"
+
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {CONF_CONNECTION_BLUETOOTH_ADDRESS: address, CONF_CONNECTION_BLUETOOTH_PIN: pin}
+    )
+
+    assert (result["step_id"], result["errors"]) == (step_id, {CONF_CONNECTION_BLUETOOTH_PIN: "invalid_pin"})
+    assert _suggested_input(result) == {CONF_CONNECTION_BLUETOOTH_ADDRESS: address}
+    validate_input.assert_not_awaited()
+
+
+@BLUETOOTH_FORMS
+@pytest.mark.parametrize(
+    ("typed", "stored"),
+    [({CONF_CONNECTION_BLUETOOTH_PIN: " 012345 "}, "012345"), ({CONF_CONNECTION_BLUETOOTH_PIN: " "}, None), ({}, None)],
+    ids=["pin", "blank", "none"],
+)
+async def test_an_entered_pin_is_used_to_pair_again(  # noqa: PLR0913
+    hass: HomeAssistant,
+    validate_input: AsyncMock,
+    entry: MockConfigEntry,
+    step_id: str,
+    typed: dict[str, str],
+    stored: str | None,
+) -> None:
+    flow_id = await _bluetooth_form(hass, step_id, entry)
+
+    with _setup_entry_patch():
+        await hass.config_entries.flow.async_configure(
+            flow_id, {CONF_CONNECTION_BLUETOOTH_ADDRESS: BLUETOOTH_ADDRESS, **typed}
+        )
+        await hass.async_block_till_done()
+
+    data = validate_input.await_args.args[1]
+    assert (data[CONF_CONNECTION_BLUETOOTH_ADDRESS], data.get(CONF_CONNECTION_BLUETOOTH_PIN)) == (
+        BLUETOOTH_ADDRESS,
+        stored,
+    )
+    assert validate_input.await_args.kwargs["replace_bluetooth_bond"] is (stored is not None)
+
+
+@BLUETOOTH_FORMS
+async def test_a_refused_pin_shows_the_form_again_without_it(
+    hass: HomeAssistant, validate_input: AsyncMock, entry: MockConfigEntry, step_id: str
+) -> None:
+    validate_input.side_effect = PairingFailedError
+    flow_id = await _bluetooth_form(hass, step_id, entry)
+    address = {CONF_CONNECTION_BLUETOOTH_ADDRESS: BLUETOOTH_ADDRESS}
+
+    with _setup_entry_patch():
+        result = await hass.config_entries.flow.async_configure(
+            flow_id, {**address, CONF_CONNECTION_BLUETOOTH_PIN: "654321"}
+        )
+
+        assert (result["step_id"], result["errors"]) == (step_id, {"base": "pairing_failed"})
+        assert _suggested_input(result) == address
+        assert "654321" not in str(result["data_schema"].schema)
+
+        # a field left empty the second time means no PIN, not the one refused before
+        await hass.config_entries.flow.async_configure(flow_id, address)
+        await hass.async_block_till_done()
+
+    assert CONF_CONNECTION_BLUETOOTH_PIN not in validate_input.await_args.args[1]
+
+
+@pytest.mark.usefixtures("validate_input")
+async def test_reconfigure_replaces_or_removes_the_stored_pin(hass: HomeAssistant, entry: MockConfigEntry) -> None:
+    address = {CONF_CONNECTION_BLUETOOTH_ADDRESS: BLUETOOTH_ADDRESS}
+    for typed in ({CONF_CONNECTION_BLUETOOTH_PIN: "123456"}, {CONF_CONNECTION_BLUETOOTH_PIN: "654321"}, {}):
+        result = await entry.start_reconfigure_flow(hass)
+        flow_id = result["flow_id"]
+        await hass.config_entries.flow.async_configure(flow_id, {"next_step_id": "reconfigure_bluetooth"})
+        with _setup_entry_patch():
+            result = await hass.config_entries.flow.async_configure(flow_id, {**address, **typed})
+            await hass.async_block_till_done()
+
+        assert result["reason"] == "reconfigure_successful"
+        assert entry.data.get(CONF_CONNECTION_BLUETOOTH_PIN) == typed.get(CONF_CONNECTION_BLUETOOTH_PIN)
+
+
+async def _submit_bluetooth_reconfigure(hass: HomeAssistant, entry: MockConfigEntry, **pin: str) -> Any:
+    flow_id = await _bluetooth_form(hass, "reconfigure_bluetooth", entry)
+    result = await hass.config_entries.flow.async_configure(
+        flow_id, {CONF_CONNECTION_BLUETOOTH_ADDRESS: BLUETOOTH_ADDRESS, **pin}
+    )
+    await hass.async_block_till_done()
+    return result
+
+
+@pytest.mark.usefixtures("fake_client")
+@pytest.mark.parametrize(
+    ("pin", "outcome", "state_while_validating"),
+    [
+        ({CONF_CONNECTION_BLUETOOTH_PIN: "123456"}, None, ConfigEntryState.NOT_LOADED),
+        ({CONF_CONNECTION_BLUETOOTH_PIN: "123456"}, PairingFailedError, ConfigEntryState.NOT_LOADED),
+        ({CONF_CONNECTION_BLUETOOTH_PIN: "123456"}, "other-radio", ConfigEntryState.NOT_LOADED),
+        ({}, None, ConfigEntryState.LOADED),
+    ],
+    ids=["paired", "refused", "other-radio", "no-pin"],
+)
+async def test_the_entry_leaves_the_radio_alone_while_the_form_pairs(  # noqa: PLR0913
+    hass: HomeAssistant,
+    validate_input: AsyncMock,
+    entry: MockConfigEntry,
+    pin: dict[str, str],
+    outcome: Any,
+    state_while_validating: ConfigEntryState,
+) -> None:
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    states = []
+
+    async def validate(*_: Any, **__: Any) -> Any:
+        states.append(entry.state)
+        if outcome is PairingFailedError:
+            raise outcome
+        return (make_node(OTHER_NUM, "Other"), {}) if outcome else validate_input.return_value
+
+    validate_input.side_effect = validate
+    await _submit_bluetooth_reconfigure(hass, entry, **pin)
+
+    assert states == [state_while_validating]
+    # however it ended, the entry is running again
+    assert entry.state is ConfigEntryState.LOADED
+
+
+@pytest.mark.usefixtures("fake_client")
+async def test_a_pin_entered_while_the_entry_is_starting_waits_for_it(
+    hass: HomeAssistant, validate_input: AsyncMock, entry: MockConfigEntry
+) -> None:
+    flow_id = await _bluetooth_form(hass, "reconfigure_bluetooth", entry)
+    entry.mock_state(hass, ConfigEntryState.SETUP_IN_PROGRESS)
+    async with entry.setup_lock:
+        submit = hass.async_create_task(
+            hass.config_entries.flow.async_configure(
+                flow_id,
+                {CONF_CONNECTION_BLUETOOTH_ADDRESS: BLUETOOTH_ADDRESS, CONF_CONNECTION_BLUETOOTH_PIN: "123456"},
+            )
+        )
+        for _ in range(5):
+            await asyncio.sleep(0)
+        validate_input.assert_not_awaited()
+        entry.mock_state(hass, ConfigEntryState.SETUP_RETRY)
+
+    result = await submit
+    await hass.async_block_till_done()
+
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.state is ConfigEntryState.LOADED
+
+
+async def test_an_entry_that_cannot_be_unloaded_refuses_the_pin(
+    hass: HomeAssistant, validate_input: AsyncMock, entry: MockConfigEntry
+) -> None:
+    entry.mock_state(hass, ConfigEntryState.FAILED_UNLOAD)
+
+    result = await _submit_bluetooth_reconfigure(hass, entry, **{CONF_CONNECTION_BLUETOOTH_PIN: "123456"})
+
+    assert result["errors"] == {"base": "reconfigure_not_possible"}
+    validate_input.assert_not_awaited()
+
+
 async def test_unexpected_error_is_reported_as_unknown(hass: HomeAssistant, validate_input: AsyncMock) -> None:
     validate_input.side_effect = RuntimeError
     flow_id = await _start_manual_tcp(hass)
@@ -396,6 +599,26 @@ async def test_validate_input_maps_client_errors_to_cannot_connect(hass: HomeAss
         await validate_input_for_connection(
             hass, {CONF_CONNECTION_TYPE: "tcp", CONF_CONNECTION_TCP_HOST: HOST, CONF_CONNECTION_TCP_PORT: 4403}
         )
+
+
+async def test_validate_input_pairs_with_the_pin_and_reports_a_refused_one(hass: HomeAssistant) -> None:
+    device = SimpleNamespace(details={"path": "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"})
+    pair_with_pin = AsyncMock(side_effect=ClientApiPairingError("refused"))
+    # neither module can be imported everywhere: they need packages that are installed on Linux or with Bluetooth
+    modules = {
+        "homeassistant.components.bluetooth": SimpleNamespace(async_ble_device_from_address=lambda *_, **__: device),
+        f"{errors.__package__}.bluez_pairing": SimpleNamespace(pair_with_pin=pair_with_pin),
+    }
+    data = {
+        CONF_CONNECTION_TYPE: "bluetooth",
+        CONF_CONNECTION_BLUETOOTH_ADDRESS: BLUETOOTH_ADDRESS,
+        CONF_CONNECTION_BLUETOOTH_PIN: "123456",
+    }
+
+    with patch.dict(sys.modules, modules), pytest.raises(PairingFailedError):  # type: ignore[dict-item]
+        await validate_input_for_connection(hass, data, replace_bluetooth_bond=True)
+
+    pair_with_pin.assert_awaited_once_with(device.details["path"], "123456", replace_bond=True)
 
 
 async def _reconfigure(hass: HomeAssistant, entry: MockConfigEntry, host: str) -> Any:
@@ -420,7 +643,7 @@ async def test_reconfigure_updates_the_connection_of_the_same_gateway(
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
     assert entry.data[CONF_CONNECTION_TCP_HOST] == NEW_HOST
-    assert validate_input.await_args.kwargs == {"no_nodes": True}
+    assert validate_input.await_args.kwargs["no_nodes"] is True
 
 
 async def test_reconfigure_keeps_a_gateway_that_was_renumbered_with_the_same_key(
