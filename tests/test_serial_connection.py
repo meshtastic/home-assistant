@@ -17,9 +17,15 @@ from custom_components.meshtastic.aiomeshtastic.connection.serial import SerialC
 class FakeTransport:
     def __init__(self) -> None:
         self.aborted = False
+        self.abort_event = asyncio.Event()
+        self.release = asyncio.Event()
 
     def abort(self) -> None:
         self.aborted = True
+        self.abort_event.set()
+
+    async def wait_closed(self) -> None:
+        await self.release.wait()
 
 
 class FakeWriter:
@@ -74,6 +80,87 @@ async def test_disconnect_does_not_hang_when_close_never_completes(
 
     assert writer.close_called
     assert writer.transport.aborted
+    assert connection._writer is None
+    assert connection._reader is None
+
+
+class SharedCloseWriter(FakeWriter):
+    """
+    A writer like the real one: wait_closed() awaits one shared close future.
+
+    The transport keeps its own waiter, released only when the test says so,
+    the way serialx closes the fd in a background task after abort().
+    """
+
+    transport: "SharedCloseTransport"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.shared_close: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self.port_held = True
+
+    async def wait_closed(self) -> None:
+        await self.shared_close
+
+    def reopen(self) -> bool:
+        return not self.port_held
+
+
+class SharedCloseTransport(FakeTransport):
+    def __init__(self, writer: SharedCloseWriter) -> None:
+        super().__init__()
+        self._writer = writer
+
+    def release_port(self) -> None:
+        self._writer.port_held = False
+        self.release.set()
+
+
+def _shared_close_connection() -> tuple[SharedCloseWriter, SerialConnection]:
+    writer = SharedCloseWriter()
+    writer.transport = SharedCloseTransport(writer)
+    return writer, _connection(writer)
+
+
+async def test_disconnect_returns_after_the_fd_release_when_the_close_wait_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(serial, "_CLOSE_TIMEOUT_S", 0.1)
+    writer, connection = _shared_close_connection()
+
+    disconnect = asyncio.create_task(connection._disconnect())
+    await asyncio.wait_for(writer.transport.abort_event.wait(), 1)
+
+    # The graceful wait timed out and abort() returned, but the fd still
+    # holds the port, so a reload must not reopen it yet.
+    assert writer.port_held
+    assert not disconnect.done()
+
+    # Disconnect returns normally once the fd is released, even though the
+    # timed-out wait cancelled the writer's shared close future, and the
+    # port can reopen immediately.
+    writer.transport.release_port()
+    await asyncio.wait_for(disconnect, 1)
+    assert writer.shared_close.cancelled()
+    assert writer.reopen()
+    assert connection._writer is None
+    assert connection._reader is None
+
+
+async def test_cancelling_disconnect_during_the_fd_release_still_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(serial, "_CLOSE_TIMEOUT_S", 0.1)
+    writer, connection = _shared_close_connection()
+
+    disconnect = asyncio.create_task(connection._disconnect())
+    await asyncio.wait_for(writer.transport.abort_event.wait(), 1)
+    assert not disconnect.done()
+
+    disconnect.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await disconnect
+
     assert connection._writer is None
     assert connection._reader is None
 

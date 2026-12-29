@@ -10,6 +10,7 @@ import math
 import random
 import time
 from abc import abstractmethod
+from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterable, AsyncIterator, Awaitable, Callable, Coroutine
 from contextlib import asynccontextmanager
 from types import TracebackType
@@ -71,6 +72,7 @@ class ClientApiConnection:
         self._on_demand_streaming_processing_lock = asyncio.Lock()
         self._on_demand_streaming_processing_stop = asyncio.Event()
         self._current_packet_id: int | None = None
+        self._interrupted_writes: deque[int] = deque(maxlen=16)
         self._queue_status: mesh_pb2.QueueStatus | None = None
         self._queue_status_update = asyncio.Event()
         self._link = 0
@@ -164,11 +166,11 @@ class ClientApiConnection:
                         try:
                             await on_start
                         except Exception as e:
-                            raise ClientApiConnectionError from e
+                            raise ClientApiConnectionError(str(e)) from e
                     async for packet in listener:
                         yield packet
                 except Exception as e:
-                    raise ClientApiListenInterruptedError from e
+                    raise ClientApiListenInterruptedError(str(e)) from e
                 finally:
                     with contextlib.suppress(ValueError):
                         self._packet_stream_listeners.remove(listener)
@@ -339,8 +341,16 @@ class ClientApiConnection:
         packet_id: int | None = None,
         out_callback: Callable[[Packet], Awaitable[None]] | None = None,
         ack_callback: Callable[[Packet[mesh_pb2.Routing]], Awaitable[None]] | None = None,
+        ack_from: int | None = None,
         response_callback: Callable[[Packet], Awaitable[None]] | None = None,
     ) -> Packet | None:
+        """
+        Send a packet, and with ``ack`` or ``want_response`` wait for the answer to it.
+
+        With ``ack_from`` only that node can acknowledge it. The radio also acknowledges a packet itself, once it
+        hears another node repeat it. An answer is an acknowledgement too: the radio reports no other one after it.
+        An error ends the wait whoever reports it.
+        """
         mesh_packet = mesh_pb2.MeshPacket()
         if channel_index is not None:
             mesh_packet.channel = channel_index
@@ -366,7 +376,7 @@ class ClientApiConnection:
         to_radio.packet.CopyFrom(mesh_packet)
 
         if not ack and not want_response:
-            await self.send_packet(to_radio)
+            await self._send_or_raise(to_radio)
             if out_callback is not None:
                 try:
                     await out_callback(Packet(to_radio))
@@ -379,23 +389,25 @@ class ClientApiConnection:
             want_response=want_response,
             out_callback=out_callback,
             ack_callback=ack_callback,
+            ack_from=ack_from,
             response_callback=response_callback,
         )
 
-    async def _send_await_response(
+    async def _send_await_response(  # noqa: PLR0913
         self,
         to_radio: mesh_pb2.ToRadio,
         *,
         want_response: bool = False,
         out_callback: Callable[[Packet], Awaitable[None]] | None = None,
         ack_callback: Callable[[Packet[mesh_pb2.Routing]], Awaitable[None]] | None = None,
+        ack_from: int | None = None,
         response_callback: Callable[[Packet], Awaitable[None]] | None = None,
     ) -> Packet | None:
         ack_packet = None
         response_packet = None
 
         async def on_start() -> None:
-            await self.send_packet(to_radio)
+            await self._send_or_raise(to_radio)
             if out_callback is not None:
                 try:
                     await out_callback(Packet(to_radio))
@@ -413,29 +425,30 @@ class ClientApiConnection:
 
             if packet.data.portnum == portnums_pb2.PortNum.ROUTING_APP:
                 self._logger.debug("Received routing ACK: %s", packet.app_payload)
-                ack_packet = packet
+                is_error = packet.app_payload.error_reason != mesh_pb2.Routing.Error.NONE
+                if is_error or ack_from in (None, packet.from_id):
+                    ack_packet = packet
                 if ack_callback is not None:
                     try:
-                        await ack_callback(ack_packet)
+                        await ack_callback(packet)
                     except Exception:
                         self._logger.debug("Ack callback failed", exc_info=True)
             else:
                 self._logger.debug("Received response")
                 response_packet = packet
+                if ack_from in (None, packet.from_id):
+                    ack_packet = packet
                 if response_callback is not None:
                     try:
                         await response_callback(response_packet)
                     except Exception:
                         self._logger.debug("Response callback failed", exc_info=True)
 
-            if want_response and response_packet is None:
+            awaited_packet = response_packet if want_response else ack_packet
+            if awaited_packet is None:
                 continue
 
-            if want_response:
-                if response_packet is None:
-                    continue
-                return response_packet
-            return ack_packet
+            return awaited_packet
 
         return None
 
@@ -449,11 +462,20 @@ class ClientApiConnection:
         self._current_packet_id = next_packet_id | random_part
         return self._current_packet_id
 
+    def is_write_interrupted(self, packet_id: int) -> bool:
+        """Say whether the write of this packet was cancelled halfway, so the radio may have it."""
+        return packet_id in self._interrupted_writes
+
     async def send_packet(self, to_radio: mesh_pb2.ToRadio) -> bool:
         try:
             return await self._send_queued(to_radio)
         finally:
             self._note_write(to_radio)
+
+    async def _send_or_raise(self, to_radio: mesh_pb2.ToRadio) -> None:
+        if not await self.send_packet(to_radio):
+            msg = "The radio did not take the packet"
+            raise ClientApiConnectionInterruptedError(msg)
 
     @asynccontextmanager
     async def text_turn(self, check: Callable[[], None] | None = None) -> AsyncIterator[Callable[[], None]]:
