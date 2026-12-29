@@ -254,7 +254,7 @@ def _as_stored(channel: channel_pb2.Channel, *, limits_precision: bool, keeps_ae
     return stored
 
 
-@dataclass
+@dataclass(eq=False)
 class _ChannelWrite:
     """
     A channel change whose outcome is not known yet.
@@ -265,6 +265,8 @@ class _ChannelWrite:
 
     replaces: set[int] = field(default_factory=set)
     is_dropped: bool = False
+    is_superseded: bool = False
+    is_acknowledged: bool = False
     settled: asyncio.Event = field(default_factory=asyncio.Event)
 
 
@@ -332,6 +334,9 @@ class MeshInterface:
         self._connected_node_metadata: mesh_pb2.DeviceMetadata | None = None
         self._connected_node_channels: list[channel_pb2.Channel] | None = None
         self._channel_writes: dict[int, _ChannelWrite] = {}
+        # every write whose outcome is not known yet, by slot: a newer write replacing
+        # the slot, or being refused, does not settle an earlier one still outstanding
+        self._unresolved_channel_writes: dict[int, set[_ChannelWrite]] = {}
         # slots an acknowledged write left unconfirmed when its readback failed; texts on
         # them are refused until an explicit read of the slot confirms what it holds. A
         # reconnect snapshot does not clear this: it can predate the queued write
@@ -2466,6 +2471,22 @@ class MeshInterface:
 
         await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
 
+    async def _write_remote_channel(
+        self, channel: channel_pb2.Channel, node: int, admin_message: admin_pb2.AdminMessage
+    ) -> channel_pb2.Channel:
+        """Store a channel on another node and return it as that node stored it."""
+        await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
+        stored = await self.request_channel(channel.index, node=node)
+        before = []
+        if channel.index and stored.role != channel_pb2.Channel.Role.PRIMARY and not stored.settings.psk:
+            # a secondary channel without a key uses the primary's, so the
+            # remote primary decides whether this one is public or private
+            before = [await self.request_channel(0, node=node)]
+        if not self._has_stored(channel, stored, before, is_acknowledged=True):
+            msg = f"The node did not store channel {channel.index} as requested"
+            raise MeshInterfaceRequestError(msg)
+        return stored
+
     async def write_channel(self, channel: channel_pb2.Channel, node: int | None = None) -> channel_pb2.Channel:
         """
         Store a channel on ``node`` (default: own node) and return it as the node stored it.
@@ -2482,18 +2503,14 @@ class MeshInterface:
         admin_message = admin_pb2.AdminMessage()
         admin_message.set_channel.CopyFrom(channel)
         if node is not None:
-            await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
-            stored = await self.request_channel(channel.index, node=node)
-            if not self._has_stored(channel, stored, []):
-                msg = f"The node did not store channel {channel.index} as requested"
-                raise MeshInterfaceRequestError(msg)
-            return stored
+            return await self._write_remote_channel(channel, node, admin_message)
         before = list(self._connected_node_channels or [])
         write = self._start_channel_write(channel)
         try:
             await self._send_channel_write(admin_message)
         except (MeshRoutingError, MeshGatewayIdentityError):
             self._settle_channel_write(channel.index, write)
+            self._resolve_channel_write(channel.index, write)
             raise
         except asyncio.CancelledError:
             self._start_channel_read_back(channel.index, write)
@@ -2502,15 +2519,26 @@ class MeshInterface:
             read_back = self._start_channel_read_back(channel.index, write)
             done, _ = await asyncio.wait([read_back], timeout=_CHANNEL_READ_TIMEOUT_S)
             confirmed = read_back.result() if done and not read_back.cancelled() else None
-            if confirmed is None or not self._has_stored(channel, confirmed, before):
+            if confirmed is None:
+                raise
+            is_stored = self._has_stored(channel, confirmed, before)
+            self._confirm_channel_write(channel.index, write, confirmed)
+            if not is_stored:
                 raise
             self._logger.debug("Channel %s was changed, but its confirmation got lost", channel.index)
             return confirmed
-        if self._channel_writes.get(channel.index) is not write:
+        write.is_acknowledged = True
+        if write.is_superseded:
             # a newer change of the slot superseded this one while it waited
-            # for its acknowledgement; its own readback settles the outcome,
-            # and reading here would settle the newer change instead
-            return channel
+            # for its acknowledgement, so nothing has confirmed this change;
+            # it stays unresolved until a read settles the slot, and the
+            # newer change's tracking is left untouched
+            msg = f"Channel {channel.index} was superseded by a newer change before it was confirmed"
+            raise MeshInterfaceRequestError(msg)
+        if self._channel_writes.get(channel.index) is not write:
+            # a read of the slot already settled this change while it waited
+            # for its acknowledgement
+            return next((c for c in self._connected_node_channels or [] if c.index == channel.index), channel)
         # acknowledged: read the slot back before counting it saved, as the
         # acknowledgement can arrive even when the radio rejected the write
         try:
@@ -2518,30 +2546,40 @@ class MeshInterface:
         except BaseException:
             # the slot may already hold the new channel while the local copy
             # still names the old one, so refuse texts on it until an
-            # explicit read confirms what it holds
-            if self._channel_writes.get(channel.index) is write:
+            # explicit read confirms what it holds; a newer change that has
+            # already confirmed the slot leaves nothing to refuse
+            if self._is_channel_write_unresolved(channel.index, write):
                 self._unconfirmed_channel_slots.add(channel.index)
-                self._settle_channel_write(channel.index, write)
+            self._settle_channel_write(channel.index, write)
             raise
-        if not self._has_stored(channel, stored, before) and self._channel_writes.get(channel.index) is None:
+        is_stored = self._has_stored(channel, stored, before, is_acknowledged=True)
+        self._confirm_channel_write(channel.index, write, stored)
+        if not is_stored:
             msg = f"The node did not store channel {channel.index} as requested"
             raise MeshInterfaceRequestError(msg)
         return stored
 
     def _has_stored(
-        self, channel: channel_pb2.Channel, stored: channel_pb2.Channel, before: list[channel_pb2.Channel]
+        self,
+        channel: channel_pb2.Channel,
+        stored: channel_pb2.Channel,
+        before: list[channel_pb2.Channel],
+        *,
+        is_acknowledged: bool = False,
     ) -> bool:
         """
         Say whether ``stored`` is what the own node, with the channels ``before``, made of ``channel``.
 
-        A limited position precision only counts when the slot has changed: older firmware keeps the requested one, so
-        an unchanged slot means that the change got lost.
+        A limited position precision counts when the slot has changed, or when an acknowledged
+        change on firmware that limits it reads back unchanged at the limit: older firmware keeps
+        the requested precision, and a lost acknowledgement proves nothing, so an unchanged slot
+        there means that the change got lost.
         """
         after = [*(c for c in before if c.index != channel.index), stored]
         _, key = self._channel_identity(channel.index, after) or ("", b"")
         expected = _as_stored(
             channel,
-            limits_precision=stored not in before
+            limits_precision=(stored not in before or (is_acknowledged and self._firmware_limits_precision()))
             and _is_public_key(key)
             and stored.settings.module_settings.position_precision == _MAX_PUBLIC_POSITION_PRECISION,
             keeps_aead=key not in (b"", b"\x00") or stored.settings.use_aead,
@@ -2551,6 +2589,18 @@ class MeshInterface:
         if {channel.settings.psk, stored.settings.psk} <= {_DEFAULT_PSK, b"\x01"}:
             expected.settings.psk = stored.settings.psk
         return _without_empty_settings(stored) == _without_empty_settings(expected)
+
+    def _firmware_limits_precision(self) -> bool:
+        """Say whether the gateway's firmware limits a public channel's position precision (2.8 and later)."""
+        metadata = self._connected_node_metadata
+        if metadata is None:
+            return False
+        parts = metadata.firmware_version.split(".")
+        try:
+            version = (int(parts[0]), int(parts[1]))
+        except (IndexError, ValueError):
+            return False
+        return version >= (2, 8)
 
     async def _send_channel_write(self, message: admin_pb2.AdminMessage) -> None:
         """Send a change to the own node; a connection that ended without an answer has not confirmed it."""
@@ -2568,8 +2618,10 @@ class MeshInterface:
         earlier = self._channel_writes.get(channel.index)
         if earlier is not None:
             replaces |= earlier.replaces
+            earlier.is_superseded = True
             self._settle_channel_write(channel.index, earlier)
         write = self._channel_writes[channel.index] = _ChannelWrite(replaces)
+        self._unresolved_channel_writes.setdefault(channel.index, set()).add(write)
         return write
 
     def _settle_channel_write(self, index: int, write: _ChannelWrite) -> None:
@@ -2578,9 +2630,41 @@ class MeshInterface:
         if self._channel_writes.get(index) is write:
             del self._channel_writes[index]
 
+    def _is_channel_write_unresolved(self, index: int, write: _ChannelWrite) -> bool:
+        return write in self._unresolved_channel_writes.get(index, set())
+
+    def _resolve_channel_write(self, index: int, write: _ChannelWrite) -> None:
+        """Mark one change's outcome known; other changes of the slot stay unresolved."""
+        if (unresolved := self._unresolved_channel_writes.get(index)) is not None:
+            unresolved.discard(write)
+            if not unresolved:
+                del self._unresolved_channel_writes[index]
+
+    def _resolve_channel_slot(self, index: int) -> None:
+        """Mark a slot confirmed by a read, settling every change still outstanding on it."""
+        self._unresolved_channel_writes.pop(index, None)
+        self._unconfirmed_channel_slots.discard(index)
+
+    def _confirm_channel_write(self, index: int, write: _ChannelWrite, stored: channel_pb2.Channel) -> None:
+        """
+        Record what a read of the slot showed for a change whose outcome it settles.
+
+        With no newer change open, the read confirms the slot itself, so it enters the
+        local copy and every outstanding change is settled. With a newer change open,
+        only this change is settled; the slot stays unresolved until the newer one is.
+        """
+        if self._channel_writes.get(index) is None and self._is_channel_write_unresolved(index, write):
+            self._store_connected_node_channel(stored)
+            self._resolve_channel_slot(index)
+        else:
+            self._resolve_channel_write(index, write)
+
     def _drop_channel_write(self, index: int) -> None:
         if (write := self._channel_writes.get(index)) is not None:
             write.is_dropped = True
+            if write.is_acknowledged and self._is_channel_write_unresolved(index, write):
+                self._unconfirmed_channel_slots.add(index)
+            self._resolve_channel_write(index, write)
             self._settle_channel_write(index, write)
 
     def _channel_write_replacing(self, index: int) -> _ChannelWrite | None:
@@ -2635,7 +2719,7 @@ class MeshInterface:
         channel = response.app_payload.get_channel_response
         if node is None and self._channel_writes.get(index) is write:
             self._store_connected_node_channel(channel)
-            self._unconfirmed_channel_slots.discard(index)
+            self._resolve_channel_slot(index)
         return channel
 
     def _store_connected_node_channel(self, channel: channel_pb2.Channel) -> None:
@@ -2852,7 +2936,15 @@ class MeshInterface:
             supplying = {index}
             if channel is not None and not channel.settings.psk:
                 supplying.update(c.index for c in enabled if c.role == roles.PRIMARY)
-            if supplying & self._unconfirmed_channel_slots:
+            # a change still open holds the text below; one already superseded or
+            # settled with its outcome unknown refuses it until a read confirms the slot
+            is_unresolved = any(
+                index in write.replaces
+                for slot, writes in self._unresolved_channel_writes.items()
+                for write in writes
+                if self._channel_writes.get(slot) is not write
+            )
+            if supplying & self._unconfirmed_channel_slots or is_unresolved:
                 msg = f"Channel #{index} is not confirmed after a change; the message was not sent"
                 raise ValueError(msg)
             is_held = self._channel_write_replacing(index) is not None

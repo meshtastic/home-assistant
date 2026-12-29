@@ -226,6 +226,63 @@ async def test_a_private_channel_precision_reduction_is_not_saved() -> None:
         await interface.write_channel(requested)
 
 
+@pytest.mark.parametrize(
+    ("firmware_version", "is_saved"), [("2.8.4", True), ("2.7.15", False)], ids=["limits", "older"]
+)
+async def test_an_unchanged_normalised_precision_is_saved_only_when_the_firmware_limits_it(
+    firmware_version: str, *, is_saved: bool
+) -> None:
+    """A retry of a public channel already at 15 is not a failure on firmware that limits it to 15."""
+    old = _channel("Open", b"\x01")
+    old.settings.module_settings.position_precision = 15
+    requested = _channel("Open", b"\x01")
+    requested.settings.module_settings.position_precision = 32
+    readback = _channel("Open", b"\x01")
+    readback.settings.module_settings.position_precision = 15
+    interface = _interface(old, readback)
+    interface._connected_node_metadata = mesh_pb2.DeviceMetadata(firmware_version=firmware_version)
+
+    if is_saved:
+        stored = await interface.write_channel(requested)
+        assert stored.settings.module_settings.position_precision == 15
+    else:
+        with pytest.raises(MeshInterfaceRequestError, match="did not store"):
+            await interface.write_channel(requested)
+
+
+@pytest.mark.parametrize(
+    ("primary_psk", "is_saved"), [(b"\x01", True), (b"p" * 32, False)], ids=["public-primary", "private-primary"]
+)
+async def test_a_remote_secondary_without_a_key_is_judged_by_the_remote_primary(
+    primary_psk: bytes, *, is_saved: bool
+) -> None:
+    """A secondary channel without a key inherits the remote primary's, public or private."""
+    requested = _channel("Open", b"")
+    requested.settings.module_settings.position_precision = 32
+    readback = _channel("Open", b"")
+    readback.settings.module_settings.position_precision = 15
+    primary = channel_pb2.Channel(index=0, role=Role.PRIMARY)
+    primary.settings.name = "Primary"
+    primary.settings.psk = primary_psk
+    interface = _interface(_channel("Old"), readback)
+
+    def response(channel: channel_pb2.Channel) -> SimpleNamespace:
+        answer = SimpleNamespace(app_payload=admin_pb2.AdminMessage())
+        answer.app_payload.get_channel_response.CopyFrom(channel)
+        return answer
+
+    interface.send_admin_message_await_response = AsyncMock(
+        side_effect=[SimpleNamespace(), response(readback), response(primary)]
+    )
+
+    if is_saved:
+        stored = await interface.write_channel(requested, node=0x5678)
+        assert stored.settings.module_settings.position_precision == 15
+    else:
+        with pytest.raises(MeshInterfaceRequestError, match="did not store"):
+            await interface.write_channel(requested, node=0x5678)
+
+
 @pytest.mark.parametrize("field", ["id", "use_aead"])
 async def test_a_readback_with_another_id_or_aead_setting_is_not_saved(field: str) -> None:
     requested = _channel("New")
