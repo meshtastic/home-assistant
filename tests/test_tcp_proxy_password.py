@@ -257,13 +257,28 @@ def test_other_addresses_do_not_end_a_wait() -> None:
     assert gate.check("a", right).lockdown_status.state == State.UNLOCK_FAILED
 
 
-def test_a_new_address_is_counted_while_all_others_wait() -> None:
-    gate = auth.PasswordGate(PASSWORD, clock=lambda: 1000.0)
+def test_no_wait_is_cut_short_while_every_tracked_address_waits() -> None:
+    now = 1000.0
+    gate = auth.PasswordGate(PASSWORD, clock=lambda: now)
     wrong = admin_pb2.LockdownAuth(passphrase=b"wrong")
+    right = admin_pb2.LockdownAuth(passphrase=PASSWORD.encode())
     for n in range(auth._MAX_TRACKED_ADDRESSES):
         for _ in range(3):
             gate.check(str(n), wrong)
+    waiting = dict(gate._failures)
+
+    # the others share one wait, so changing the address does not help
+    assert gate.check("new", wrong).lockdown_status.backoff_seconds == 5
+    assert gate.check("newer", right).lockdown_status.state == State.UNLOCK_FAILED
+    assert gate._failures == waiting
+    now += 4
+    assert gate.check("0", right).lockdown_status.state == State.UNLOCK_FAILED
+
+    now += 2
+    assert gate.check("newer", right).lockdown_status.state == State.UNLOCKED
+    # tracked again as soon as a wait is over
     assert [gate.check("new", wrong).lockdown_status.backoff_seconds for _ in range(3)] == [0, 0, 5]
+    assert len(gate._failures) <= auth._MAX_TRACKED_ADDRESSES
 
 
 async def test_the_form_keeps_changes_and_clears_the_password(

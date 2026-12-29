@@ -31,8 +31,9 @@ PASSWORD_MIN_BYTES = 8
 _FREE_FAILURES = 3
 _BACKOFF_BASE_S = 5
 _BACKOFF_MAX_S = 300
-# a forgotten address starts over, so keep more than one attacker is likely to hold
 _MAX_TRACKED_ADDRESSES = 1024
+# while every tracked address is waiting, all others share one wait after each wrong password
+_OVERFLOW_BACKOFF_S = 5
 # connections that have not sent the password yet, in total and from one address
 _MAX_LOCKED = 32
 _MAX_LOCKED_PER_ADDRESS = 4
@@ -68,6 +69,7 @@ class PasswordGate:
         self._clock = clock
         # address -> wrong passwords so far and when the next one is looked at
         self._failures: dict[str, tuple[int, float]] = {}
+        self._overflow_retry_at = 0.0
         self._locked: list[str] = []
 
     @contextmanager
@@ -82,9 +84,20 @@ class PasswordGate:
         finally:
             self._locked.remove(address)
 
+    def _has_room_for(self, address: str) -> bool:
+        """Tell if the address can be tracked, forgetting one whose wait is over if that takes it."""
+        if address in self._failures or len(self._failures) < _MAX_TRACKED_ADDRESSES:
+            return True
+        first = min(self._failures, key=lambda tracked: self._failures[tracked][1])
+        if self._failures[first][1] > self._clock():
+            return False
+        del self._failures[first]
+        return True
+
     def check(self, address: str, auth: admin_pb2.LockdownAuth) -> mesh_pb2.FromRadio:
         """Answer a lockdown command; only UNLOCKED lets the client in."""
-        failures, retry_at = self._failures.get(address, (0, 0.0))
+        tracked = self._has_room_for(address)
+        failures, retry_at = self._failures.get(address, (0, 0.0 if tracked else self._overflow_retry_at))
         wait = retry_at - self._clock()
         if wait > 0:
             # not compared, so waiting out the delay is the only way to learn anything
@@ -99,12 +112,12 @@ class PasswordGate:
             return lockdown_status(_State.UNLOCKED)
 
         _LOGGER.warning("Proxy client %s sent a wrong password", address)
+        if not tracked:
+            self._overflow_retry_at = self._clock() + _OVERFLOW_BACKOFF_S
+            return lockdown_status(_State.UNLOCK_FAILED, backoff=_OVERFLOW_BACKOFF_S)
         failures += 1
         backoff = 0
         if failures >= _FREE_FAILURES:
             backoff = min(_BACKOFF_BASE_S * 2 ** min(failures - _FREE_FAILURES, 10), _BACKOFF_MAX_S)
-        if address not in self._failures and len(self._failures) >= _MAX_TRACKED_ADDRESSES:
-            # make room by forgetting the address whose wait is over, or closest to it
-            del self._failures[min(self._failures, key=lambda tracked: self._failures[tracked][1])]
         self._failures[address] = (failures, self._clock() + backoff)
         return lockdown_status(_State.UNLOCK_FAILED, backoff=backoff)
