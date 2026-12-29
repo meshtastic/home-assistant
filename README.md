@@ -727,6 +727,8 @@ channel list gets a **+** to create a channel in a free slot.
   public default key, none, or a key you paste in base64), MQTT uplink and downlink, and the position precision
   shared on the channel. If the reply to a new channel is lost, the form keeps its slot and what you entered. Once the
   gateway lists a channel in that slot, the form names it and offers to show it instead of creating a second one.
+  While a create or edit form is open, a gateway list that fails to load doesn't close it: the chat keeps the last
+  list and tries again every 10 seconds.
 - Edit: rename, change the key, the MQTT flags or the position precision; disable a secondary channel (the stored
   history stays). Every change is summarised in a confirmation dialog before it is sent, and the gateway applies it
   immediately without a reboot. If the slot holds a different channel by then, nothing is changed and you are asked
