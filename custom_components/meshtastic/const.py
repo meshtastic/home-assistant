@@ -67,6 +67,8 @@ CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT = False
 CONF_OPTION_TCP_PROXY_PORT = "port"
 CONF_OPTION_TCP_PROXY_PORT_DEFAULT = 4403
 
+CONF_OPTION_TCP_PROXY_PASSWORD = "password"  # noqa: S105 - the option's name
+
 # The service type Meshtastic firmware advertises for its TCP API and the
 # official apps browse for, so a proxy is discoverable exactly like a radio.
 ZEROCONF_SERVICE_TYPE = "_meshtastic._tcp.local."

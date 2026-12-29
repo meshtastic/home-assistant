@@ -38,7 +38,9 @@ SECTIONS = {
 def shown(result: Any) -> dict[str, Any]:
     """Return the values the form is filled with."""
     form = {str(key): (key, value) for key, value in result["data_schema"].schema.items()}
-    values = {name: {str(key): key.default() for key in form[name][1].schema.schema} for name in SECTIONS}
+    values = {
+        name: {str(key): key.default() for key in form[name][1].schema.schema if key != "password"} for name in SECTIONS
+    }
     return {"nodes": form["nodes"][0].default(), **values}
 
 
