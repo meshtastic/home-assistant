@@ -2681,15 +2681,19 @@ class MeshInterface:
     async def _read_acknowledged_channel(self, index: int, write: _ChannelWrite) -> channel_pb2.Channel:
         """Read an acknowledged change back; a read that fails is repeated like one after a lost confirmation."""
         try:
-            return await self.request_channel(index, timeout=_CHANNEL_READ_TIMEOUT_S)
+            async with asyncio.timeout(_CHANNEL_READ_TIMEOUT_S):
+                return await self.request_channel(index)
         except asyncio.CancelledError:
             self._start_channel_read_back(index, write)
             raise
-        except Exception:
+        except Exception as err:
             read_back = await self._wait_for_channel_read_back(index, write)
-            if read_back is None:
-                raise
-            return read_back
+            if read_back is not None:
+                return read_back
+            if isinstance(err, TimeoutError):
+                msg = f"Channel {index} could not be read back after the change"
+                raise MeshInterfaceRequestError(msg) from err
+            raise
 
     async def _wait_for_channel_read_back(self, index: int, write: _ChannelWrite) -> channel_pb2.Channel | None:
         """Read a channel back; without an answer in time, return None and go on reading in the background."""

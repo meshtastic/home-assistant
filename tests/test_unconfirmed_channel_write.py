@@ -840,6 +840,26 @@ async def test_a_confirmed_change_cancelled_during_its_read_back_is_still_read(
     assert radio.texts == []
 
 
+async def test_a_confirmed_change_does_not_wait_for_a_long_reconnect(
+    radio: SlotRadio, interface: MeshInterface
+) -> None:
+    radio.confirms_writes = False
+    write = await _start_write(radio, interface, OPEN)
+    interface._set_reconnect_active(active=True)
+    radio.confirm(radio.writes[0])
+
+    done, _ = await asyncio.wait([write], timeout=10 * ACK_TIMEOUT)
+    interface._set_reconnect_active(active=False)
+    await interface._pulse_identity_confirmation()
+    assert done
+    with pytest.raises(MeshInterfaceRequestError, match="Channel 1 could not be read back"):
+        await write
+
+    await _send_once_confirmed(interface, "hello")
+    assert _known(interface) == OPEN
+    assert radio.texts == [b"hello"]
+
+
 async def _block_and_restart(radio: SlotRadio, interface: MeshInterface) -> None:
     interface._response_timeout = ACK_TIMEOUT
     radio.answers_reads = False
