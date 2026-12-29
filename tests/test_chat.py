@@ -1315,7 +1315,7 @@ async def test_interface_write_and_request_channel() -> None:
     interface.send_admin_message_await_response = AsyncMock(return_value=response)
 
     await interface.write_channel(channel)
-    call = interface.send_admin_message_await_response.call_args
+    call = interface.send_admin_message_await_response.call_args_list[0]
     assert call.kwargs["node"] is None
     assert call.kwargs["expect_response"] is False
     assert call.kwargs["message"].set_channel.settings.name == "Hikers"
@@ -1342,8 +1342,7 @@ async def test_api_client_channel_url_and_write() -> None:
     client._interface = SimpleNamespace(
         connected_node_channels=lambda: [primary, second, channel_pb2.Channel(index=2)],
         connected_node_local_config=lambda: local_config,
-        write_channel=AsyncMock(),
-        request_channel=AsyncMock(side_effect=MeshtasticError("timeout")),
+        write_channel=AsyncMock(side_effect=MeshtasticError("timeout")),
     )
 
     def decode(url: str) -> apponly_pb2.ChannelSet:
@@ -1367,23 +1366,22 @@ async def test_api_client_channel_url_and_write() -> None:
     second.settings.psk = b"t" * 16
     assert client.channel_url([1], lora=False) != settings_url
 
-    stored = await client.async_write_channel(
-        3,
-        role="SECONDARY",
-        name="New",
-        psk=b"k" * 32,
-        uplink_enabled=True,
-        downlink_enabled=False,
-        position_precision=13,
-    )
+    # the write could not be confirmed by reading it back, so it is not reported as saved
+    with pytest.raises(MeshtasticApiClientError):
+        await client.async_write_channel(
+            3,
+            role="SECONDARY",
+            name="New",
+            psk=b"k" * 32,
+            uplink_enabled=True,
+            downlink_enabled=False,
+            position_precision=13,
+        )
     written = client._interface.write_channel.call_args.args[0]
     assert written.index == 3
     assert written.role == channel_pb2.Channel.Role.SECONDARY
     assert written.settings.uplink_enabled is True
     assert written.settings.module_settings.position_precision == 13
-    # the read-back failed, so the written channel is reported
-    assert stored["settings"]["name"] == "New"
-    assert stored["settings"]["psk"] == base64.b64encode(b"k" * 32).decode()
 
 
 async def test_gateway_details_and_map(hass: HomeAssistant, chat_setup: ChatSetup) -> None:

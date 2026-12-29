@@ -344,7 +344,7 @@ async def test_a_text_that_waits_for_space_in_the_radio_waits_for_a_change_too(
         await asyncio.wait_for(text, timeout=5)
         assert radio.texts == [b"hello"]
     else:
-        assert saved is None
+        assert saved == OPEN
         with pytest.raises(ValueError, match="Channel #1 changed"):
             await asyncio.wait_for(text, timeout=5)
         assert radio.texts == []
@@ -645,6 +645,86 @@ async def test_the_answer_to_an_earlier_change_does_not_settle_a_newer_one(
     await asyncio.gather(earlier, return_exceptions=True)
     assert radio.texts == []
     assert _known(interface) == OPEN
+
+
+async def test_a_superseded_change_is_not_reported_as_saved(radio: SlotRadio, interface: MeshInterface) -> None:
+    """A newer change replacing the slot leaves the earlier one unverified, not saved."""
+    interface._ack_timeout = 25 * ACK_TIMEOUT
+    radio.confirms_writes = False
+    earlier = await _start_write(radio, interface, FAMILY_WITH_UPLINK)
+    radio.wrote.clear()
+    newer = await _start_write(radio, interface, OPEN)
+
+    radio.confirm(radio.writes[0])
+    with pytest.raises(MeshInterfaceRequestError, match="superseded"):
+        await asyncio.wait_for(earlier, timeout=5)
+    assert not newer.done()
+
+    radio.confirm(radio.writes[1])
+    await asyncio.wait_for(newer, timeout=5)
+    assert _known(interface) == OPEN
+
+
+async def test_a_refused_newer_change_does_not_release_an_unconfirmed_earlier_one(
+    radio: SlotRadio, interface: MeshInterface
+) -> None:
+    """The earlier change may already be on the radio, so its slot stays blocked until a read confirms it."""
+    interface._response_timeout = ACK_TIMEOUT
+    radio.answers_reads = False
+    earlier = await _start_write(radio, interface, OPEN)
+    await asyncio.wait_for(radio.asked.wait(), timeout=5)
+
+    radio.refuses_writes = True
+    with pytest.raises(MeshRoutingError, match="NOT_AUTHORIZED"):
+        await interface.write_channel(_channel(1, "other", b"o" * 32))
+    with pytest.raises(MeshInterfaceRequestError):
+        await asyncio.wait_for(earlier, timeout=5)
+
+    with pytest.raises(ValueError, match="not confirmed"):
+        await asyncio.wait_for(interface.send_text_message("secret", channel_index=1), timeout=5)
+    assert radio.texts == []
+
+    radio.answers_reads = True
+    await interface.request_channel(1)
+    assert _known(interface) == OPEN
+    await asyncio.wait_for(interface.send_text_message("hello", channel_index=1), timeout=5)
+    assert radio.texts == [b"hello"]
+
+
+async def test_a_read_back_after_a_refused_newer_change_confirms_the_earlier_one(
+    radio: SlotRadio, interface: MeshInterface
+) -> None:
+    radio.answers_reads = False
+    earlier = await _start_write(radio, interface, OPEN)
+    await asyncio.wait_for(radio.asked.wait(), timeout=5)
+    read = await radio.unanswered.get()
+
+    radio.refuses_writes = True
+    with pytest.raises(MeshRoutingError, match="NOT_AUTHORIZED"):
+        await interface.write_channel(_channel(1, "other", b"o" * 32))
+    radio.answer_read(read, OPEN)
+
+    assert await asyncio.wait_for(earlier, timeout=5) == OPEN
+    assert _known(interface) == OPEN
+    await asyncio.wait_for(interface.send_text_message("hello", channel_index=1), timeout=5)
+    assert radio.texts == [b"hello"]
+
+
+async def test_a_failed_read_back_after_a_newer_change_confirmed_does_not_block_the_slot(
+    radio: SlotRadio, interface: MeshInterface
+) -> None:
+    interface._response_timeout = 5 * ACK_TIMEOUT
+    radio.answers_reads = False
+    earlier = await _start_write(radio, interface, OPEN)
+    await asyncio.wait_for(radio.asked.wait(), timeout=5)
+
+    radio.answers_reads = True
+    await interface.write_channel(_channel(1, "other", b"o" * 32))
+    with pytest.raises(MeshInterfaceRequestError):
+        await asyncio.wait_for(earlier, timeout=5)
+
+    await asyncio.wait_for(interface.send_text_message("hello", channel_index=1), timeout=5)
+    assert radio.texts == [b"hello"]
 
 
 async def test_an_earlier_change_that_times_out_does_not_settle_a_newer_one(

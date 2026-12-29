@@ -1109,14 +1109,9 @@ class MeshtasticApiClient:
         channel.settings.downlink_enabled = downlink_enabled
         channel.settings.module_settings.position_precision = position_precision
         try:
-            await self._interface.write_channel(channel)
+            stored = await self._interface.write_channel(channel)
         except MeshtasticError as e:
             raise self._request_failed(e) from e
-        try:
-            stored = await self._interface.request_channel(index)
-        except MeshtasticError:
-            self._logger.debug("Could not read channel %s back after writing it", index, exc_info=True)
-            stored = channel
         return self._message_to_dict(stored)
 
     def channel_url(self, indexes: Iterable[int] | None = None, *, add: bool = False, lora: bool = True) -> str | None:

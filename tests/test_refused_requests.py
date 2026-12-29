@@ -80,9 +80,13 @@ async def test_a_refused_request_names_the_reason(radio: AnsweringRadio, interfa
 
 
 async def test_an_accepted_write_succeeds(radio: AnsweringRadio, interface: MeshInterface) -> None:
-    radio.answers = [(portnums_pb2.PortNum.ROUTING_APP, ACCEPTED)]
+    # the write is only acknowledged; the readback after it confirms the stored channel
+    response = admin_pb2.AdminMessage(get_channel_response=channel_pb2.Channel(index=1))
+    radio.answers = [(portnums_pb2.PortNum.ROUTING_APP, ACCEPTED), (portnums_pb2.PortNum.ADMIN_APP, response)]
 
-    await interface.write_channel(channel_pb2.Channel(index=1))
+    stored = await interface.write_channel(channel_pb2.Channel(index=1))
+
+    assert stored.index == 1
 
 
 async def test_an_answer_with_its_acknowledgement_is_returned(radio: AnsweringRadio, interface: MeshInterface) -> None:

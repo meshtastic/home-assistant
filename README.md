@@ -733,9 +733,12 @@ channel list gets a **+** to create a channel in a free slot.
   history stays). Every change is summarised in a confirmation dialog before it is sent, and the gateway applies it
   immediately without a reboot. If the slot holds a different channel by then, nothing is changed and you are asked
   to open the channel again.
+  A change only counts as saved once the gateway reads the slot back with the new
+  settings; if the gateway rejects the write, the change is reported as failed.
 - If the gateway doesn't confirm a change, the channel is read again to see whether it was applied, which can take
   about 45 seconds. Until the outcome is known, messages for a channel that gets another name or key wait, and they
-  fail if that takes too long. They are not sent if the channel was replaced.
+  fail if that takes too long. They are not sent if the channel was replaced. If an acknowledged change cannot be
+  read back, messages on that slot are refused until a read confirms which channel it holds.
 - The primary channel can be renamed and its flags changed, but its key and role stay as they are: a wrong primary
   key cuts the gateway off the mesh, so that change is left to the Meshtastic app on the device.
 - Share: the QR code and link contain the channel settings including the key, in the same format the Meshtastic
