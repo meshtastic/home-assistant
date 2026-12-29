@@ -681,7 +681,7 @@ class MeshtasticChatPanel extends HTMLElement {
     window.clearTimeout(this._retryTimer);
   }
 
-  async _loadGateways() {
+  async _loadGateways({ keepOnError = false } = {}) {
     this._loadsStarted += 1;
     const load = this._loadsStarted;
     try {
@@ -705,14 +705,16 @@ class MeshtasticChatPanel extends HTMLElement {
       }
     } catch (err) {
       if (load < this._loadShown) return;
-      if (this._detailsEl.querySelector("form.channel-form")) {
-        this._showError(errorText(err));
-        window.clearTimeout(this._retryTimer);
-        if (this.isConnected) this._retryTimer = window.setTimeout(() => this._loadGateways(), TARGET_RETRY_MS);
-        return;
-      }
       this._loadShown = load;
       this._loadError = errorText(err);
+      if (keepOnError || this._detailsEl.querySelector("form.channel-form")) {
+        for (const gateway of this._gateways) gateway.targets_loaded = false;
+        window.clearTimeout(this._retryTimer);
+        if (this.isConnected) this._retryTimer = window.setTimeout(() => this._loadGateways(), TARGET_RETRY_MS);
+        this._render({ keepScroll: true });
+        this._showError(this._loadError);
+        return;
+      }
       this._gateways = [];
     }
 
@@ -1631,7 +1633,7 @@ class MeshtasticChatPanel extends HTMLElement {
       if (details.kind === "new-channel") {
         if (err?.code === "invalid_format") {
           details.isUnconfirmed = false;
-          await this._loadGateways();
+          await this._loadGateways({ keepOnError: true });
         } else if (!["not_found", "unauthorized"].includes(err?.code)) {
           details.isUnconfirmed = true;
         }
@@ -1648,6 +1650,7 @@ class MeshtasticChatPanel extends HTMLElement {
       this._closeDetails({ render: false });
       if (this._conversation === result.conversation) this._selectConversation(this._defaultConversation(this._gateway()), { showThread: false });
       this._render({ keepScroll: true });
+      if (this._loadError) this._showError(this._loadError);
       return;
     }
     // show the stored channel; a new channel also becomes the open conversation
@@ -1669,6 +1672,7 @@ class MeshtasticChatPanel extends HTMLElement {
     }
     this._applyLayout();
     this._render({ keepScroll: isOpen });
+    if (this._loadError) this._showError(this._loadError);
   }
 
   async _copyText(text) {
