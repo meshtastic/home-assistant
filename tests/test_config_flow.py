@@ -578,6 +578,16 @@ async def test_an_entry_that_cannot_be_unloaded_refuses_the_pin(
     validate_input.assert_not_awaited()
 
 
+async def test_a_failed_unload_refuses_the_pin(
+    hass: HomeAssistant, validate_input: AsyncMock, entry: MockConfigEntry
+) -> None:
+    with patch.object(hass.config_entries, "async_unload", return_value=False):
+        result = await _submit_bluetooth_reconfigure(hass, entry, **{CONF_CONNECTION_BLUETOOTH_PIN: "123456"})
+
+    assert result["errors"] == {"base": "reconfigure_not_possible"}
+    validate_input.assert_not_awaited()
+
+
 async def test_unexpected_error_is_reported_as_unknown(hass: HomeAssistant, validate_input: AsyncMock) -> None:
     validate_input.side_effect = RuntimeError
     flow_id = await _start_manual_tcp(hass)

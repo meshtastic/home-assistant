@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 import socket
+from contextlib import suppress
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -878,9 +879,9 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             # the entry's own client keeps reconnecting without this PIN, and BlueZ cannot pair in the middle of that
             async with entry.setup_lock:
                 pass  # a setup in progress cannot be unloaded; it gives up by itself when the radio wants a PIN
-            try:
+            with suppress(config_entries.OperationNotAllowed):
                 unloaded = await self.hass.config_entries.async_unload(entry.entry_id)
-            except config_entries.OperationNotAllowed:
+            if not unloaded:
                 errors["base"] = "reconfigure_not_possible"
         result: ConfigFlowResult | None = None
         try:
