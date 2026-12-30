@@ -2816,6 +2816,50 @@ class MeshInterface:
             self._get_or_create_node(node_id)
             await self._node_database_update(node_id, isFavorite=favorite)
 
+    async def set_ignored_node(self, node_id: int, *, ignored: bool = True, node: int | None = None) -> None:
+        """Let ``node`` (default: own node) drop everything it receives from ``node_id``, or stop doing so."""
+        admin_message = admin_pb2.AdminMessage()
+        if ignored:
+            admin_message.set_ignored_node = node_id
+        else:
+            admin_message.remove_ignored_node = node_id
+
+        if node is not None:
+            await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
+            return
+
+        notifications: list[str] = []
+        answer = await self.send_admin_message_await_response(
+            node=None,
+            message=admin_message,
+            expect_response=False,
+            notification_callback=lambda notification: notifications.append(notification.message),
+        )
+        if answer is None:
+            msg = "The connection ended before the gateway confirmed the change"
+            raise MeshInterfaceRequestError(msg)
+        # firmware 2.8 acknowledges a request it refuses, after a warning (``NodeDB::PROTECTED_CAP_WARN_FMT``)
+        refusal = f"Can't ignore 0x{node_id:08x}"
+        if refused := next((text for text in notifications if text.startswith(refusal)), None):
+            raise MeshInterfaceRequestError(refused)
+
+        # the device does not announce the change, mirror it in the local copy of the node database
+        if ignored:
+            self._forget_ignored_node_data(node_id)
+        await self._node_database_update(node_id, isIgnored=ignored)
+
+    def _forget_ignored_node_data(self, node_id: int) -> None:
+        """Drop what the firmware deletes about a node it starts to ignore (``AdminModule``, ``set_ignored_node``)."""
+        known = self._node_database.get(node_id)
+        if known is None:
+            return
+        for name in ("position", "deviceMetrics"):
+            known.pop(name, None)
+        if self._firmware_limits_precision():
+            known.pop("environmentMetrics", None)  # NodeDB::eraseNodeSatellites, which keeps the public key
+        elif "user" in known:
+            known["user"] = {name: value for name, value in known["user"].items() if name != "publicKey"}
+
     async def request_telemetry(
         self,
         node: int | MeshNode,
@@ -2870,6 +2914,7 @@ class MeshInterface:
         *,
         want_response: bool = False,
         timeout: float = UNDEFINED,  # noqa: ASYNC109
+        notification_callback: Callable[[mesh_pb2.ClientNotification], None] | None = None,
     ) -> Packet:
         await self._hold_outgoing_write()
         actual_timeout = (
@@ -2895,6 +2940,7 @@ class MeshInterface:
                 channel_index=channel_index,
                 from_node=from_node,
                 ack_callback=on_ack,
+                notification_callback=notification_callback,
             )
         )
 
@@ -2936,6 +2982,7 @@ class MeshInterface:
         *,
         timeout: float = UNDEFINED,  # noqa: ASYNC109
         expect_response: bool = True,
+        notification_callback: Callable[[mesh_pb2.ClientNotification], None] | None = None,
     ) -> Packet[admin_pb2.AdminMessage]:
         if node is None:
             if not await self.connected_node_ready():
@@ -2950,6 +2997,7 @@ class MeshInterface:
             channel_index=self._get_admin_channel_index(node=node),
             want_response=expect_response,
             timeout=timeout,
+            notification_callback=notification_callback,
         )
 
     def _get_admin_channel_index(self, node: int) -> int:
