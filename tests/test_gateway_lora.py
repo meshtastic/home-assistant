@@ -52,12 +52,60 @@ class Radio:
         return SimpleNamespace(app_payload=reply)
 
 
+WRONG_ANSWERS = [
+    admin_pb2.AdminMessage(get_device_metadata_response=mesh_pb2.DeviceMetadata(firmware_version="2.7.26")),
+    admin_pb2.AdminMessage(get_config_response=config_pb2.Config(device=config_pb2.Config.DeviceConfig(tzdef="UTC0"))),
+]
+
+
+def _misanswer(radio: Radio, read: int, answer: admin_pb2.AdminMessage) -> None:
+    """Let the radio answer its nth read with something else, under the id of that request."""
+    send = radio.send
+    reads = 0
+
+    async def misanswer(**kwargs: Any) -> Any:
+        nonlocal reads
+        reply = await send(**kwargs)
+        if (kwargs["message"].WhichOneof("payload_variant") or "").startswith("get_"):
+            reads += 1
+            if reads == read:
+                return SimpleNamespace(app_payload=answer)
+        return reply
+
+    radio.send = misanswer  # type: ignore[method-assign]
+
+
 def _interface(radio: Radio, firmware: str = "2.7.26.54e0d8d") -> MeshInterface:
     interface = MeshInterface(connection=MagicMock())
     interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY)
     interface._connected_node_metadata = mesh_pb2.DeviceMetadata(firmware_version=firmware)
     interface.send_admin_message_await_response = radio.send
     return interface
+
+
+@pytest.mark.parametrize("answer", WRONG_ANSWERS, ids=["metadata", "another-config"])
+async def test_an_unexpected_answer_prevents_the_change(answer: admin_pb2.AdminMessage) -> None:
+    radio = Radio(region=LoRa.US, tx_enabled=True)
+    before = str(radio.config)
+    _misanswer(radio, 1, answer)
+    interface = _interface(radio)
+    with pytest.raises(MeshInterfaceRequestError, match="something else"):
+        await interface.write_lora_settings(hop_limit=5)
+    assert str(radio.config) == before
+    assert not interface._connected_node_local_config.ListFields()
+
+
+@pytest.mark.parametrize("answer", WRONG_ANSWERS, ids=["metadata", "another-config"])
+async def test_an_unexpected_answer_does_not_verify_the_change(answer: admin_pb2.AdminMessage) -> None:
+    radio = Radio(region=LoRa.US, tx_enabled=True)
+    _misanswer(radio, 2, answer)
+    interface = _interface(radio)
+    with pytest.raises(MeshInterfaceRequestError, match="could not be verified"):
+        await interface.write_lora_settings(hop_limit=5)
+    lora = radio.config.lora
+    assert (lora.hop_limit, lora.region, lora.tx_enabled, lora.tx_power, lora.channel_num) == (5, LoRa.US, True, 20, 7)
+    assert interface._connected_node_local_config.lora.region == LoRa.US
+    assert not interface._connected_node_local_config.HasField("device")
 
 
 async def test_hop_limit_keeps_the_rest_of_the_config() -> None:
