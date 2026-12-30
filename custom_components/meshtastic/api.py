@@ -1074,6 +1074,32 @@ class MeshtasticApiClient:
         except MeshtasticError as e:
             raise self._request_failed(e) from e
 
+    async def async_set_position(  # noqa: PLR0913
+        self,
+        *,
+        broadcast_secs: int | None = None,
+        smart_broadcast: bool | None = None,
+        fixed_position: bool | None = None,
+        latitude: float = 0,
+        longitude: float = 0,
+        altitude: int | None = None,
+    ) -> None:
+        """Change position settings of the gateway's node; the coordinates only count for a fixed position."""
+        position = None
+        if fixed_position:
+            position = mesh_pb2.Position(
+                latitude_i=round(latitude * 10**7), longitude_i=round(longitude * 10**7), altitude=altitude
+            )
+        try:
+            await self._interface.write_position_settings(
+                broadcast_secs=broadcast_secs,
+                smart_broadcast=smart_broadcast,
+                fixed_position=position,
+                remove_fixed_position=fixed_position is False,
+            )
+        except MeshtasticError as e:
+            raise self._request_failed(e) from e
+
     async def async_read_channel(self, index: int) -> None:
         """Read a channel from the gateway again, as another client may have changed it since."""
         try:

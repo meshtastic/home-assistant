@@ -1,0 +1,144 @@
+# SPDX-FileCopyrightText: 2026 Meshtastic Home Assistant contributors
+#
+# SPDX-License-Identifier: MIT
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from custom_components.meshtastic.aiomeshtastic.errors import MeshInterfaceRequestError
+from custom_components.meshtastic.aiomeshtastic.interface import MeshInterface
+from custom_components.meshtastic.aiomeshtastic.protobuf import admin_pb2, config_pb2, mesh_pb2
+from custom_components.meshtastic.api import MeshtasticApiClient, MeshtasticApiClientError
+from custom_components.meshtastic.chat import async_setup_chat, async_unload_chat
+
+from .test_chat import GATEWAY, FakeClient, _make_entry
+
+if TYPE_CHECKING:
+    from homeassistant.core import HomeAssistant
+    from pytest_homeassistant.typing import WebSocketGenerator
+
+
+class Radio:
+    """Answers admin messages like ``AdminModule::handleReceivedProtobuf``."""
+
+    def __init__(self, *, stores: bool = True) -> None:
+        self.stores = stores
+        self.writes: list[str] = []
+        self.fixed: mesh_pb2.Position | None = None
+        self.config = config_pb2.Config()
+        self.config.position.position_broadcast_secs = 900
+        self.config.position.gps_update_interval = 120
+
+    async def send(self, *, node: int | None, message: admin_pb2.AdminMessage, expect_response: bool = True) -> Any:
+        assert node is None
+        reply = admin_pb2.AdminMessage()
+        variant = message.WhichOneof("payload_variant")
+        assert expect_response is (variant == "get_config_request")
+        if variant == "get_config_request":
+            assert message.get_config_request == admin_pb2.AdminMessage.ConfigType.POSITION_CONFIG
+            reply.get_config_response.CopyFrom(self.config)
+            return SimpleNamespace(app_payload=reply)
+        self.writes.append(variant)
+        if self.stores and variant == "set_config":
+            self.config.CopyFrom(message.set_config)
+        elif self.stores:
+            self.config.position.fixed_position = variant == "set_fixed_position"
+            self.fixed = message.set_fixed_position if variant == "set_fixed_position" else None
+        return SimpleNamespace(app_payload=reply)
+
+
+def _client(radio: Radio) -> tuple[MeshtasticApiClient, MeshInterface]:
+    interface = MeshInterface(connection=MagicMock())
+    interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY)
+    interface._node_database[GATEWAY] = {"num": GATEWAY, "position": {"latitudeI": 1, "longitudeI": 2}}
+    interface.send_admin_message_await_response = radio.send
+    client = MeshtasticApiClient.__new__(MeshtasticApiClient)
+    client._interface = interface
+    return client, interface
+
+
+async def test_interval_keeps_the_rest_of_the_config() -> None:
+    radio = Radio()
+    client, interface = _client(radio)
+    await client.async_set_position(broadcast_secs=3600, smart_broadcast=True)
+    position = radio.config.position
+    assert (position.position_broadcast_secs, position.position_broadcast_smart_enabled) == (3600, True)
+    assert position.gps_update_interval == 120
+    assert radio.writes == ["set_config"]
+    assert interface._connected_node_local_config.position == position
+    assert interface.nodes()[GATEWAY]["position"] == {"latitudeI": 1, "longitudeI": 2}
+
+
+async def test_fixed_position_needs_no_restart() -> None:
+    radio = Radio()
+    client, interface = _client(radio)
+    await client.async_set_position(fixed_position=True, latitude=47.1234567, longitude=-8.5, altitude=0)
+    assert radio.fixed is not None
+    assert (radio.fixed.latitude_i, radio.fixed.longitude_i) == (471234567, -85000000)
+    assert radio.fixed.HasField("altitude")
+    assert radio.writes == ["set_fixed_position"]
+    assert interface.nodes()[GATEWAY]["position"]["latitudeI"] == 471234567
+
+    await client.async_set_position(fixed_position=False, broadcast_secs=3600)
+    assert radio.writes[1:] == ["remove_fixed_position", "set_config"]
+    assert not radio.config.position.fixed_position
+    assert interface.nodes()[GATEWAY]["position"] == {}
+
+
+@pytest.mark.parametrize("change", [{"fixed_position": True}, {"broadcast_secs": 60}])
+async def test_settings_the_node_did_not_store_are_reported(change: dict[str, Any]) -> None:
+    client, _ = _client(Radio(stores=False))
+    with pytest.raises(MeshtasticApiClientError) as raised:
+        await client.async_set_position(**change)
+    assert isinstance(raised.value.__cause__, MeshInterfaceRequestError)
+
+
+async def test_websocket_position(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_read_only_access_token: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client = FakeClient()
+    client.async_set_position = AsyncMock()
+    entry = _make_entry(hass, client, require_admin=False)
+    await async_setup_chat(hass, entry)
+    ws = await hass_ws_client(hass)
+    command = {"type": "meshtastic/chat/gateway/position", "entry_id": entry.entry_id}
+
+    fixed = {"fixed_position": True, "latitude": 47.125, "longitude": 0.0, "altitude": 0}
+    await ws.send_json({"id": 1, **command, **fixed})
+    assert (await ws.receive_json())["success"]
+    client.async_set_position.assert_awaited_once_with(**fixed)
+    (logged,) = [r.getMessage() for r in caplog.records if r.name.endswith("meshtastic.chat") and "Position" in r.msg]
+    assert "fixed_position" in logged
+    assert "47.125" not in logged
+
+    refused: tuple[dict[str, Any], ...] = (
+        {},
+        {"fixed_position": True, "latitude": 47.1},
+        {"latitude": 47.1, "longitude": 8.1},
+        {"fixed_position": False, "altitude": 3},
+        {"fixed_position": True, "latitude": 91, "longitude": 8.1},
+        {"broadcast_secs": -1},
+    )
+    for number, change in enumerate(refused, start=2):
+        await ws.send_json({"id": number, **command, **change})
+        assert (await ws.receive_json())["error"]["code"] == "invalid_format", change
+    client.async_set_position.assert_awaited_once()
+
+    await ws.send_json({"id": 10, **command, "smart_broadcast": False})
+    assert (await ws.receive_json())["success"]
+    client.async_set_position.assert_awaited_with(smart_broadcast=False)
+
+    reader = await hass_ws_client(hass, hass_read_only_access_token)
+    await reader.send_json({"id": 1, **command, "smart_broadcast": True})
+    assert (await reader.receive_json())["error"]["code"] == "unauthorized"
+    await reader.send_json({"id": 2, "type": "meshtastic/chat/gateways"})
+    assert (await reader.receive_json())["result"][0]["can_edit_settings"] is False
+    await async_unload_chat(hass, entry)

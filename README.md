@@ -758,6 +758,11 @@ Assistant log with the user's name.
   section: Home Assistant entry, firmware, hardware, role, region, modem preset, hop limit, TX power, MQTT, and how
   many channels and nodes it has.
 
+- **Position settings of your gateway**: administrators can change how often the connected node broadcasts its position,
+  smart position, and a fixed position for a node without GPS in its details, under *Settings*. *Use the location of
+  Home Assistant* fills in the coordinates of your home. The node sends a new fixed position to the mesh right away, as
+  precisely as the position precision of the channel allows. It restarts to apply the interval and smart position.
+
 <p align="center"><img src="docs/mesh-chat/gateway.png" width="800" alt="The gateway's details with the gauges, and received messages with their signal under the text"></p>
 - **Map of the mesh**: the map button in the toolbar replaces the conversation with a full-size map of every node
   that reported a position, drawn with Home Assistant's map engine but the chat's own markers (short name on a
