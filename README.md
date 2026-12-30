@@ -697,7 +697,7 @@ node is probably out of range, offline or asleep), *No response received within 
 
 **Favourites** – the star next to a node (in the list and in the details pane) stores the favourite in the gateway's
 node database, exactly like the Meshtastic apps do, so the gateway's own screen and every client connected to it see it
-too. Favourites have their own section in the list. Setting favourites changes the device, so it is limited to Home Assistant
+too. Each gateway keeps its own favourites and has no star itself. Favourites have their own section in the list. Setting favourites changes the device, so it is limited to Home Assistant
 administrators; reading details and sending requests follow the gateway's "Only administrators" option like the chat.
 
 <p align="center"><img src="docs/mesh-chat/node-list.jpg" width="800" alt="The node list with a Favourites section and the Sort choices open"> </p>
@@ -790,6 +790,8 @@ own Map panel and automations know as well; the chat map does not need them.
 | Channel management from the chat | off | *Administrators only* or *All chat users* lets those users create, rename, re-key, enable or disable channels on the gateway from the channel details; off keeps channels read-only |
 
 History is kept in `.storage/meshtastic.chat.<entry id>` and removed when the gateway is deleted.
+`.storage/meshtastic.chat_fingerprint` holds a random value of this installation, with which the panel recognizes a
+changed channel without learning its key.
 
 ### Automations and other chats
 
