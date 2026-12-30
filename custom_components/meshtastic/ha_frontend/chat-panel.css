@@ -222,7 +222,7 @@ button { font: inherit; color: inherit; }
   flex-shrink: 0;
 }
 .item-title .count + .time { margin-left: 0; }
-.item-title .time:first-child, .item-title .name + .time, .item-title .badge + .time, .item-title .star + .time { margin-left: auto; }
+.item-title .time:first-child, .item-title .name + .time, .item-title .badge + .time, .item-title .star + .time, .item-title .ignore-mark + .time { margin-left: auto; }
 .item.unread .name, .item.unread .preview { font-weight: 700; color: var(--primary-text-color); }
 .preview { font-size: 13px; color: var(--secondary-text-color); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .badge {
@@ -250,6 +250,14 @@ button { font: inherit; color: inherit; }
 /* a touch screen has no hover to reveal the star, and needs more than the glyph to hit */
 @media (hover: none) { .star { opacity: 0.7; } .star.on { opacity: 1; } }
 @media (pointer: coarse) { .item .star[role=button] { font-size: 20px; padding: 8px 10px; margin: -8px -4px; } }
+
+.ignore-mark { --mdc-icon-size: 16px; display: inline-flex; align-self: center; flex-shrink: 0; color: var(--secondary-text-color); opacity: 0; }
+.ignore-mark.on { color: var(--error-color, #db4437); opacity: 1; }
+.ignore-mark[role=button] { cursor: pointer; border-radius: 50%; padding: 2px; }
+.ignore-mark[role=button]:hover, .ignore-mark[role=button]:focus-visible { opacity: 1; background: var(--secondary-background-color); outline: none; }
+.item:hover .ignore-mark, .item:focus-within .ignore-mark { opacity: 1; }
+/* a touch screen has no hover, and little room next to the name: ignore a node from its details there */
+@media (hover: none) { .item .ignore-mark:not(.on) { display: none; } }
 
 .avatar {
   width: 40px;
@@ -334,6 +342,7 @@ button { font: inherit; color: inherit; }
 .icon-button:hover { background: var(--secondary-background-color); }
 .icon-button.active { color: var(--primary-color); }
 .icon-button:disabled { opacity: 0.4; cursor: default; }
+.icon-button.ignore.on { color: var(--error-color, #db4437); }
 .back { display: none; }
 
 .messages { flex: 1; overflow-y: auto; padding: 8px 16px 16px; }

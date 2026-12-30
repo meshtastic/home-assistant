@@ -2767,6 +2767,20 @@ class MeshInterface:
             self._get_or_create_node(node_id)
             await self._node_database_update(node_id, isFavorite=favorite)
 
+    async def set_ignored_node(self, node_id: int, *, ignored: bool = True, node: int | None = None) -> None:
+        """Let ``node`` (default: own node) drop everything it receives from ``node_id``, or stop doing so."""
+        admin_message = admin_pb2.AdminMessage()
+        if ignored:
+            admin_message.set_ignored_node = node_id
+        else:
+            admin_message.remove_ignored_node = node_id
+
+        await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
+
+        if node is None:
+            # the device does not announce the change, mirror it in the local copy of the node database
+            await self._node_database_update(node_id, isIgnored=ignored)
+
     async def request_telemetry(
         self,
         node: int | MeshNode,
