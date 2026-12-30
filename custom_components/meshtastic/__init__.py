@@ -1250,20 +1250,21 @@ async def async_unload_entry(
     hass: HomeAssistant,
     entry: MeshtasticConfigEntry,
 ) -> bool:
-    # ensure that we disconnect first to prevent later issues with duplicate connection in case of errors
     try:
-        if entry.runtime_data and entry.runtime_data.client:
-            await entry.runtime_data.client.disconnect()
-    except Exception:  # noqa: BLE001
-        LOGGER.warning("Failed to disconnect client during unload of entry", exc_info=True)
+        # ensure that we disconnect first to prevent later issues with duplicate connection in case of errors
+        try:
+            if entry.runtime_data and entry.runtime_data.client:
+                await entry.runtime_data.client.disconnect()
+        except Exception:  # noqa: BLE001
+            LOGGER.warning("Failed to disconnect client during unload of entry", exc_info=True)
 
-    try:
         unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     finally:
-        # the radio is already disconnected above, so the proxy cannot serve
-        # its gateway whatever the platforms did: withdraw its advertisement
-        # and stop it even when platform unload fails or raises, or clients
-        # keep discovering a dead endpoint
+        # disconnect can take a while releasing a serial port, and unload
+        # can be cancelled during that wait: the client has already begun
+        # stopping, so withdraw the proxy advertisement and stop the proxy
+        # whatever happened above, or clients keep discovering a dead
+        # endpoint and the listener stays bound
         await async_unload_tcp_proxy(hass, entry)
     if unload_ok:
         await hass.data[DATA_COMPONENT].async_unload_entry(entry)
