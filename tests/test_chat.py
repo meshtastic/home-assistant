@@ -688,6 +688,29 @@ async def test_websocket_non_admin_allowed(
     await async_unload_chat(hass, entry)
 
 
+async def test_websocket_tells_how_many_messages_are_kept(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    """The panel trims what it shows to the same limit as the stored history."""
+    entry = _make_entry(hass, FakeClient(), history_size=10)
+    await async_setup_chat(hass, entry)
+    for number in range(1, 12):
+        _fire_text(hass, entry, channel=1, message_id=number, text=str(number))
+    await hass.async_block_till_done()
+    ws = await hass_ws_client(hass)
+
+    await ws.send_json({"id": 1, "type": "meshtastic/chat/gateways"})
+    gateway = (await ws.receive_json())["result"][0]
+    assert gateway["history_size"] == 10
+    assert gateway["conversations"]["channel:1"]["count"] == 10
+
+    await ws.send_json(
+        {"id": 2, "type": "meshtastic/chat/history", "entry_id": entry.entry_id, "conversation": "channel:1"}
+    )
+    assert [m["text"] for m in (await ws.receive_json())["result"]] == [str(number) for number in range(2, 12)]
+    await async_unload_chat(hass, entry)
+
+
 def test_position_helpers() -> None:
     assert precision_to_meters(None) is None
     assert precision_to_meters(0) is None
