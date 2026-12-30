@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import re
 import socket
+from contextlib import suppress
 from copy import deepcopy
 from typing import TYPE_CHECKING
 
@@ -20,15 +22,20 @@ from homeassistant.helpers.selector import (
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
+    TextSelector,
+    TextSelectorConfig,
+    TextSelectorType,
 )
 
 from . import CONF_OPTION_WEB_CLIENT, CURRENT_CONFIG_VERSION_MINOR
 from .aiomeshtastic import TcpConnection
+from .aiomeshtastic.connection.errors import ClientApiPairingError
 from .api import (
     MeshtasticApiClient,
 )
 from .const import (
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
+    CONF_CONNECTION_BLUETOOTH_PIN,
     CONF_CONNECTION_SERIAL_PORT,
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
@@ -64,6 +71,7 @@ from .const import (
     CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT,
     CONF_OPTION_TCP_PROXY_ENABLE,
     CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT,
+    CONF_OPTION_TCP_PROXY_PASSWORD,
     CONF_OPTION_TCP_PROXY_PORT,
     CONF_OPTION_TCP_PROXY_PORT_DEFAULT,
     CONF_OPTION_WEB_CLIENT_ENABLE,
@@ -75,6 +83,7 @@ from .const import (
     ConfigOptionNotifyPlatformNodes,
     ConnectionType,
 )
+from .meshtastic_tcp.auth import PASSWORD_MAX_BYTES, PASSWORD_MIN_BYTES
 from .renumber import (
     gateway_entity_nums,
     gateway_evidence_conflicted,
@@ -98,13 +107,18 @@ if TYPE_CHECKING:
 _LOGGER = LOGGER.getChild(__name__)
 
 _PORT_PROBE_TIMEOUT_SECONDS = 2
+# stands for the stored proxy password in forms
+_PASSWORD_UNCHANGED = "__**password_not_changed**__"  # noqa: S105
 
 CONNECTION_DATA_KEYS = (
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
     CONF_CONNECTION_SERIAL_PORT,
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
+    CONF_CONNECTION_BLUETOOTH_PIN,
 )
+
+_BLUETOOTH_PIN = re.compile(r"[0-9]{6}")
 
 
 def _step_user_data_connection_tcp_schema_factory(host: str | None = "", port: int | None = None) -> vol.Schema:
@@ -120,8 +134,23 @@ def _step_user_data_connection_bluetooth_schema_factory(address: str | None = ""
     return vol.Schema(
         {
             vol.Required(CONF_CONNECTION_BLUETOOTH_ADDRESS, default=address): cv.string,
+            # a stored PIN is never sent back to the form
+            vol.Optional(CONF_CONNECTION_BLUETOOTH_PIN): TextSelector(
+                TextSelectorConfig(type=TextSelectorType.PASSWORD, autocomplete="off")
+            ),
         }
     )
+
+
+def _read_bluetooth_input(errors: dict[str, str], user_input: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return the Bluetooth form's input without an empty PIN, and set an error for a malformed one."""
+    if user_input is None:
+        return None
+    if not (pin := user_input.get(CONF_CONNECTION_BLUETOOTH_PIN, "").strip()):
+        return {key: value for key, value in user_input.items() if key != CONF_CONNECTION_BLUETOOTH_PIN}
+    if not _BLUETOOTH_PIN.fullmatch(pin):
+        errors[CONF_CONNECTION_BLUETOOTH_PIN] = "invalid_pin"
+    return {**user_input, CONF_CONNECTION_BLUETOOTH_PIN: pin}
 
 
 def _step_user_data_connection_serial_schema_factory(device: str | None = "") -> vol.Schema:
@@ -215,6 +244,21 @@ def _build_meshtastic_web_schema(
     )
 
 
+def _resolve_proxy_password(proxy: dict[str, Any], kept: str | None) -> tuple[dict[str, Any], str | None]:
+    """Return the proxy options with the password an unchanged field stands for, and the error in the field, if any."""
+    password = proxy.get(CONF_OPTION_TCP_PROXY_PASSWORD)
+    proxy = {key: value for key, value in proxy.items() if key != CONF_OPTION_TCP_PROXY_PASSWORD}
+    if not password:
+        return proxy, None
+    if password == _PASSWORD_UNCHANGED:
+        if not kept:
+            # saving without one would leave the proxy open behind a field that looks filled in
+            return proxy, "password_missing"
+        password = kept
+    valid = PASSWORD_MIN_BYTES <= len(password.encode()) <= PASSWORD_MAX_BYTES
+    return {**proxy, CONF_OPTION_TCP_PROXY_PASSWORD: password}, None if valid else "password_length"
+
+
 def _build_meshtastic_tcp_schema(
     options: dict[str, Any],
 ) -> vol.Schema:
@@ -237,6 +281,13 @@ def _build_meshtastic_tcp_schema(
                 # port to the server; show that effective port, not 0
                 default=options.get(CONF_OPTION_TCP_PROXY_PORT) or CONF_OPTION_TCP_PROXY_PORT_DEFAULT,
             ): cv.port,
+            vol.Optional(
+                CONF_OPTION_TCP_PROXY_PASSWORD,
+                # a placeholder, so the stored password is not sent to the browser
+                description={
+                    "suggested_value": _PASSWORD_UNCHANGED if options.get(CONF_OPTION_TCP_PROXY_PASSWORD) else ""
+                },
+            ): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD, autocomplete="new-password")),
         }
     )
 
@@ -284,7 +335,7 @@ def _build_chat_schema(
 
 
 async def validate_input_for_connection(
-    hass: HomeAssistant, data: Mapping[str, Any], *, no_nodes: bool = False
+    hass: HomeAssistant, data: Mapping[str, Any], *, no_nodes: bool = False, replace_bluetooth_bond: bool = False
 ) -> tuple[Mapping[str, Any], Mapping[int, Mapping[str, Any]]]:
     try:
         async with MeshtasticApiClient(
@@ -292,12 +343,15 @@ async def validate_input_for_connection(
             hass=hass,
             config_entry_id=None,
             no_nodes=no_nodes,
+            replace_bluetooth_bond=replace_bluetooth_bond,
         ) as client:
             gateway_node = await client.async_get_own_node()
             nodes = await client.async_get_all_nodes()
             return gateway_node, nodes
     except IntegrationError as e:
         _LOGGER.warning("Failed to connect to meshtastic device", exc_info=True)
+        if isinstance(e.__cause__, ClientApiPairingError):
+            raise PairingFailedError from e
         raise CannotConnectError from e
 
 
@@ -367,10 +421,17 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult | None:
         try:
             assert user_input is not None  # noqa: S101 - data.update(None) below would raise
+            # an earlier attempt's PIN must not outlive the field being cleared
+            self.data.pop(CONF_CONNECTION_BLUETOOTH_PIN, None)
             self.data.update(user_input)
-            gateway_node, nodes = await validate_input_for_connection(self.hass, dict(self.data), no_nodes=no_full_load)
-        except CannotConnectError:
-            errors["base"] = "cannot_connect"
+            gateway_node, nodes = await validate_input_for_connection(
+                self.hass,
+                dict(self.data),
+                no_nodes=no_full_load,
+                replace_bluetooth_bond=CONF_CONNECTION_BLUETOOTH_PIN in user_input,
+            )
+        except CannotConnectError as e:
+            errors["base"] = e.form_error
         except Exception:
             _LOGGER.warning("Unexpected exception", exc_info=True)
             errors["base"] = "unknown"
@@ -455,7 +516,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_manual_bluetooth(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         self.data[CONF_CONNECTION_TYPE] = ConnectionType.BLUETOOTH.value
         errors: dict[str, str] = {}
-        if user_input is not None:
+        user_input = _read_bluetooth_input(errors, user_input)
+        if user_input is not None and not errors:
             res = await self._handle_connection_user_input(errors, user_input)
             if res is not None:
                 return res
@@ -463,7 +525,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="manual_bluetooth",
             data_schema=_step_user_data_connection_bluetooth_schema_factory(
-                self.data.get(CONF_CONNECTION_BLUETOOTH_ADDRESS)
+                (user_input or self.data).get(CONF_CONNECTION_BLUETOOTH_ADDRESS)
             ),
             errors=errors,
         )
@@ -522,7 +584,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             "name": title,
         }
 
-        if user_input is not None:
+        user_input = _read_bluetooth_input(errors, user_input)
+        if user_input is not None and not errors:
             res = await self._handle_connection_user_input(errors, user_input)
             if res is not None:
                 return res
@@ -530,7 +593,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return self.async_show_form(
             step_id="discovery_bluetooth_confirm",
             data_schema=_step_user_data_connection_bluetooth_schema_factory(
-                self.data.get(CONF_CONNECTION_BLUETOOTH_ADDRESS)
+                (user_input or self.data).get(CONF_CONNECTION_BLUETOOTH_ADDRESS)
             ),
             description_placeholders=self.context["title_placeholders"],
             errors=errors,
@@ -783,11 +846,16 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_tcp_proxy(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
+            kept = self.options.get(CONF_OPTION_TCP_PROXY, {}).get(CONF_OPTION_TCP_PROXY_PASSWORD)
+            user_input, password_error = _resolve_proxy_password(user_input, kept)
+            # kept for a form shown again, which only carries the placeholder
+            self.options[CONF_OPTION_TCP_PROXY] = user_input
+            if password_error:
+                errors[CONF_OPTION_TCP_PROXY_PASSWORD] = password_error
             if not await validate_tcp_proxy_port(self.hass, None, {CONF_OPTION_TCP_PROXY: user_input}):
                 errors[CONF_OPTION_TCP_PROXY_PORT] = "port_in_use"
 
             if not errors:
-                self.options[CONF_OPTION_TCP_PROXY] = user_input
                 return await self.async_step_chat()
 
         schema = _build_meshtastic_tcp_schema(user_input or {})
@@ -834,12 +902,33 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     async def async_step_reconfigure_bluetooth(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        return await self._async_reconfigure_connection(
-            ConnectionType.BLUETOOTH,
-            "reconfigure_bluetooth",
-            lambda d: _step_user_data_connection_bluetooth_schema_factory(d.get(CONF_CONNECTION_BLUETOOTH_ADDRESS, "")),
-            user_input,
-        )
+        errors: dict[str, str] = {}
+        user_input = _read_bluetooth_input(errors, user_input)
+        entry = self._get_reconfigure_entry()
+        unloaded = False
+        if not errors and user_input and CONF_CONNECTION_BLUETOOTH_PIN in user_input:
+            # the entry's own client keeps reconnecting without this PIN, and BlueZ cannot pair in the middle of that
+            async with entry.setup_lock:
+                pass  # a setup in progress cannot be unloaded; it gives up by itself when the radio wants a PIN
+            with suppress(config_entries.OperationNotAllowed):
+                unloaded = await self.hass.config_entries.async_unload(entry.entry_id)
+            if not unloaded:
+                errors["base"] = "reconfigure_not_possible"
+        result: ConfigFlowResult | None = None
+        try:
+            result = await self._async_reconfigure_connection(
+                ConnectionType.BLUETOOTH,
+                "reconfigure_bluetooth",
+                lambda d: _step_user_data_connection_bluetooth_schema_factory(
+                    d.get(CONF_CONNECTION_BLUETOOTH_ADDRESS, "")
+                ),
+                user_input,
+                errors,
+            )
+        finally:
+            if unloaded and (result is None or result.get("reason") != "reconfigure_successful"):
+                self.hass.config_entries.async_schedule_reload(entry.entry_id)
+        return result
 
     async def async_step_reconfigure_serial(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         return await self._async_reconfigure_connection(
@@ -855,21 +944,27 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         step_id: str,
         schema_factory: Callable[[Mapping[str, Any]], vol.Schema],
         user_input: dict[str, Any] | None,
+        errors: dict[str, str] | None = None,
     ) -> ConfigFlowResult:
         entry = self._get_reconfigure_entry()
-        errors: dict[str, str] = {}
-        if user_input is not None:
+        errors = {} if errors is None else errors
+        if user_input is not None and not errors:
             known_before = _known_gateway_identity(self.hass, entry)
             # stale keys of the previous connection type must not survive a switch
             validation_data = {k: v for k, v in entry.data.items() if k not in CONNECTION_DATA_KEYS}
             validation_data |= {CONF_CONNECTION_TYPE: connection_type.value, **user_input}
             try:
                 # the entry's own client may hold the only API connection, so this can fail until it is released
-                gateway_node, _ = await validate_input_for_connection(self.hass, validation_data, no_nodes=True)
+                gateway_node, _ = await validate_input_for_connection(
+                    self.hass,
+                    validation_data,
+                    no_nodes=True,
+                    replace_bluetooth_bond=CONF_CONNECTION_BLUETOOTH_PIN in user_input,
+                )
                 if not gateway_node.get("num"):
                     raise CannotConnectError  # noqa: TRY301
-            except CannotConnectError:
-                errors["base"] = "cannot_connect"
+            except CannotConnectError as e:
+                errors["base"] = e.form_error
             except Exception:
                 _LOGGER.warning("Unexpected exception", exc_info=True)
                 errors["base"] = "unknown"
@@ -980,7 +1075,13 @@ def _known_gateway_identity(hass: HomeAssistant, entry: ConfigEntry) -> tuple[in
 
 
 class CannotConnectError(HomeAssistantError):
-    pass
+    form_error = "cannot_connect"
+
+
+class PairingFailedError(CannotConnectError):
+    """The radio did not pair with the PIN that was entered."""
+
+    form_error = "pairing_failed"
 
 
 def _find_picked_node(picked: dict[str, Any], nodes: Mapping[int, Mapping[str, Any]]) -> dict[str, Any] | None:
@@ -1007,6 +1108,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         self.nodes: Mapping[int, Mapping[str, Any]] | None = None
         self.saved_nodes: dict[int, dict[str, Any]] = {}
         self.picked_nodes: dict[int, dict[str, Any]] = {}
+        self.typed_password: str | None = None
+        self.seen_password: str | None = None
 
     def _use_saved_nodes(self) -> None:
         """Start from the saved selection, which setup may change while the form is open."""
@@ -1040,6 +1143,29 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             for node_id, el in self.saved_nodes.items()
             if node_id not in self.picked_nodes and (node_id in kept or node_id in added_elsewhere)
         ] + list(self.picked_nodes.values())
+
+    def _saved_proxy_password(self) -> str | None:
+        return self.config_entry.options.get(CONF_OPTION_TCP_PROXY, {}).get(CONF_OPTION_TCP_PROXY_PASSWORD)
+
+    def _with_proxy_password(self, user_input: dict[str, Any], errors: dict[str, str]) -> dict[str, Any]:
+        """Fill in the password; another form may have saved a different one since this one was shown."""
+        if CONF_OPTION_TCP_PROXY not in user_input:
+            return user_input
+        proxy = user_input[CONF_OPTION_TCP_PROXY]
+        saved = self._saved_proxy_password()
+        password = proxy.get(CONF_OPTION_TCP_PROXY_PASSWORD)
+        if password != _PASSWORD_UNCHANGED:
+            # the form only shows the placeholder again, so remember what was typed
+            self.typed_password = password
+
+        proxy, error = _resolve_proxy_password(proxy, self.typed_password or saved)
+        if not password and saved and saved != self.seen_password:
+            # set after this form was shown, so nobody asked for it to be removed
+            proxy, error = {**proxy, CONF_OPTION_TCP_PROXY_PASSWORD: saved}, "password_changed"
+        if error:
+            errors["base"] = "option_invalid"
+            errors["tcp_proxy"] = error
+        return {**user_input, CONF_OPTION_TCP_PROXY: proxy}
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
         """Edit selected nodes and gateway options using available node metadata."""
@@ -1086,6 +1212,8 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             if not add_another_node and not await validate_tcp_proxy_port(self.hass, self.config_entry, user_input):
                 errors["base"] = "option_invalid"
                 errors["tcp_proxy"] = "port_in_use"
+            # after the last await, so a password saved meanwhile counts
+            user_input = self._with_proxy_password(user_input, errors)
             if len(picked) < len(picks):
                 errors["base"] = "invalid_node"
 
@@ -1125,6 +1253,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             if CONF_OPTION_TCP_PROXY in self.options
             else self.config_entry.options.get(CONF_OPTION_TCP_PROXY, {})
         )
+        self.seen_password = self._saved_proxy_password()
         chat_options = (
             self.options[CONF_OPTION_CHAT]
             if CONF_OPTION_CHAT in self.options
