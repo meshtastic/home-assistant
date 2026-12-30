@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from homeassistant.components.diagnostics import REDACTED
 
 from custom_components.meshtastic.const import (
+    CONF_CONNECTION_BLUETOOTH_PIN,
     CONF_CONNECTION_TCP_HOST,
     CONF_GATEWAY_PUBLIC_KEY,
     CONF_OPTION_FILTER_NODES,
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
 
 MAC = "q83vASNF"
 SECRETS = (HOST, GATEWAY_KEY, PEER_KEY, MAC, "mqtt.example", "home", "ntp.lan", "syslog.lan")
-SENSITIVE = ("secret", "c2VjcmV0", "wifi-password", "mqtt-password", "123456")
+SENSITIVE = ("secret", "c2VjcmV0", "wifi-password", "mqtt-password", "123456", "987654")
 
 
 async def test_diagnostics_redact_secrets_and_keep_the_radio_section(
@@ -43,6 +44,7 @@ async def test_diagnostics_redact_secrets_and_keep_the_radio_section(
         }
     )
     entry.add_to_hass(hass)
+    hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_CONNECTION_BLUETOOTH_PIN: "987654"})
     fake_client.nodes[GATEWAY_NUM]["user"]["macaddr"] = MAC
     fake_client.nodes[PEER_NUM]["position"] = {"latitudeI": 473769000, "longitudeI": 85417000, "altitude": 408}
     assert await hass.config_entries.async_setup(entry.entry_id)
