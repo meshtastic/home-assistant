@@ -560,6 +560,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._conversation = null;
     this._messages = new Map(); // `${entryId}|${conversation}` -> message[]
     this._outdated = new Set(); // `${entryId}|${conversation}`, loaded again when opened
+    this._partial = new Set(); // the same for those whose newest messages are up to date, but not all older ones
     this._reloads = new Map(); // `${entryId}|${conversation}` -> updates received during its latest reload
     this._filter = "";
     this._menu = null; // the open choices, as "section:kind"
@@ -767,6 +768,7 @@ class MeshtasticChatPanel extends HTMLElement {
       // the history is known to be empty now; an empty list keeps the thread rendered instead of "Loading…"
       this._messages.set(key, []);
       this._outdated.delete(key);
+      this._partial.delete(key);
       if (gateway) delete gateway.conversations[update.conversation];
       this._render({ keepScroll: true });
       return;
@@ -818,9 +820,11 @@ class MeshtasticChatPanel extends HTMLElement {
     // came before it was read, so a message missing from it was already trimmed or deleted
     const loaded = new Set(messages.map((m) => m.id));
     const last = updates.findLastIndex((u) => u.kind === "message" && loaded.has(u.message.id));
+    const cleared = updates.findLastIndex((u) => u.kind === "cleared");
     updates.forEach((update, index) => {
-      if (update.kind === "sent") this._addSent(messages, update.message);
-      else if (update.kind === "update" || index > last) {
+      if (update.kind === "sent") {
+        if (index > cleared) this._addSent(messages, update.message);
+      } else if (update.kind === "update" || index > last) {
         if (update.kind === "cleared") messages.length = 0;
         else this._applyUpdate(messages, update);
       }
@@ -845,8 +849,12 @@ class MeshtasticChatPanel extends HTMLElement {
     if (before) request.before = before;
     else this._reloads.set(key, updates);
     const requestedFor = this._messages.get(key);
-    // a reload replaces the list, live updates change it in place
-    const isSuperseded = () => (before ? this._messages.get(key) !== requestedFor : this._reloads.get(key) !== updates);
+    // a reload replaces the list, live updates change it in place and can drop the message the page was requested for
+    const isSuperseded = () => {
+      if (!before) return this._reloads.get(key) !== updates;
+      const shown = this._messages.get(key);
+      return shown !== requestedFor || shown?.[0]?.ts !== before;
+    };
     try {
       let messages;
       let error = null;
@@ -861,6 +869,8 @@ class MeshtasticChatPanel extends HTMLElement {
         this._reloads.delete(key);
         this._applyUpdates(messages, updates);
         this._outdated.delete(key);
+        if (error) this._partial.add(key);
+        else this._partial.delete(key);
       }
       this._trimHistory(entryId, conversation, messages);
       this._messages.set(key, messages);
@@ -876,6 +886,10 @@ class MeshtasticChatPanel extends HTMLElement {
       this._showError(errorText(err));
       return false;
     }
+  }
+
+  _needsLoad(key) {
+    return !this._messages.has(key) || this._outdated.has(key) || this._partial.has(key);
   }
 
   // The newest page, and the older ones back to the first message shown now. When an older page fails, the messages
@@ -1085,7 +1099,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!this._entryId || !conversation) return;
 
     const key = `${this._entryId}|${conversation}`;
-    if (!this._messages.has(key) || this._outdated.has(key)) {
+    if (this._needsLoad(key)) {
       await this._loadHistory(this._entryId, conversation);
     }
     if (this._conversation === conversation) {
@@ -1717,7 +1731,7 @@ class MeshtasticChatPanel extends HTMLElement {
       this._persisted.conversation[this._entryId] = result.conversation;
       saveState(this._persisted);
       const key = `${this._entryId}|${result.conversation}`;
-      if (!this._messages.has(key) || this._outdated.has(key)) {
+      if (this._needsLoad(key)) {
         this._loadHistory(this._entryId, result.conversation).then(() => {
           if (key === `${this._entryId}|${this._conversation}`) this._renderMessages({ stickToBottom: true });
         });
