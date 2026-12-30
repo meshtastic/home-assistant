@@ -838,6 +838,9 @@ class MeshtasticChatPanel extends HTMLElement {
       const atEnd = this._isAtEnd(8);
       this._linkChanges.set(update.entry_id, this._loadsStarted);
       if (gateway) Object.assign(gateway, { available: update.available, targets_loaded: false });
+      if (update.available && this._details?.unsure && this._details.entryId === update.entry_id) {
+        Object.assign(this._details, { unsure: false, outdated: true });
+      }
       this._renderList();
       this._updateComposer();
       if (atEnd) this._messagesEl.scrollTop = this._messagesEl.scrollHeight;
@@ -3075,6 +3078,8 @@ class MeshtasticChatPanel extends HTMLElement {
       details.editing = null;
     } catch (err) {
       failure = errorText(err);
+      // the node may have stored the change all the same, which only a new connection to it shows
+      details.unsure = true;
     }
     // read the node after a failure as well: it can have stored a part of the change
     try {
