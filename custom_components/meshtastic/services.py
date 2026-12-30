@@ -67,8 +67,6 @@ from .renumber import gateway_entity_nums, known_gateway_node_num
 # a mesh packet id is never 0; 0 in the protobuf means "not a reply", so it would send a plain message or a reaction to
 # no message
 _REPLY_ID_SCHEMA = vol.All(vol.Coerce(int), vol.Range(min=1))
-# the firmware hop limit is three bits, so 7 is the most a message can ask for
-_HOP_LIMIT_SCHEMA = vol.All(vol.Coerce(int), vol.Range(min=0, max=7))
 
 
 def _validate_hop_limit(value: Any) -> int:
@@ -339,74 +337,6 @@ def _resolve_sender_by_num(
         raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_gateway_for_request")
     return loaded_entries.pop() if loaded_entries else None
 
-def _devices_for_sender(
-    registry: dr.DeviceRegistry, device_id: str, *, include_composite_group: bool = False
-) -> list[dr.DeviceEntry | dr.ChildDeviceEntry] | None:
-    device = registry.async_get(device_id)
-    if device is None:
-        return None
-    if isinstance(device, dr.ChildDeviceEntry):
-        devices: list[dr.DeviceEntry | dr.ChildDeviceEntry] = [device]
-        parent_devices = _devices_for_sender(
-            registry, device.parent_device_id, include_composite_group=include_composite_group
-        )
-        if parent_devices is not None:
-            devices.extend(parent_devices)
-        return devices
-    if device.is_composite_device:
-        return list(registry.async_get_devices_for_composite_device_id(device_id))
-    if include_composite_group and device.composite_device_id:
-        return list(registry.async_get_devices_for_composite_device_id(device.composite_device_id)) or [device]
-    return [device]
-
-
-def _device_node_nums(device: dr.DeviceEntry | dr.ChildDeviceEntry) -> set[int]:
-    return {int(identifier[1]) for identifier in device.identifiers if identifier[0] == DOMAIN}
-
-
-def _proven_gateway_nums(hass: HomeAssistant) -> dict[str, int]:
-    proven: dict[str, int] = {}
-    for entry in hass.config_entries.async_entries(DOMAIN, include_ignore=True):
-        data = getattr(entry, "runtime_data", None)
-        if entry.entry_id in _gateway_nums and data is not None and data.proven_gateway_num is not None:
-            proven[entry.entry_id] = data.proven_gateway_num
-    return proven
-
-
-def _resolve_sender_by_num(
-    devices: list[dr.DeviceEntry | dr.ChildDeviceEntry], gateway_num: int, proven: Mapping[str, int]
-) -> str | None:
-    # only a record owned by an entry proven to be this radio can name the
-    # sender: a peer record under another gateway, a record of another
-    # integration, and a record left standing by a gateway that loaded on
-    # this number without proving continuity name the radio without being
-    # able to send from it
-    owners = {
-        device.config_entry_id
-        for device in devices
-        if gateway_num in _device_node_nums(device) and proven.get(device.config_entry_id) == gateway_num
-    }
-    if len(owners) > 1:
-        # one id standing for the gateway devices of two entries at the same number names neither
-        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_gateway_for_request")
-    if owners:
-        return owners.pop()
-    # those records leave the number itself to name the gateway, which it
-    # can only do when one loaded gateway is proven to be that radio; with
-    # none proven, a single loaded gateway at the number is still itself
-    proven_entries = {
-        entry_id
-        for entry_id, proven_num in proven.items()
-        if proven_num == gateway_num and _gateway_nums.get(entry_id) == gateway_num
-    }
-    if len(proven_entries) > 1:
-        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_gateway_for_request")
-    if proven_entries:
-        return proven_entries.pop()
-    loaded_entries = {entry_id for entry_id, num in _gateway_nums.items() if num == gateway_num}
-    if len(loaded_entries) > 1:
-        raise ServiceValidationError(translation_domain=DOMAIN, translation_key="no_gateway_for_request")
-    return loaded_entries.pop() if loaded_entries else None
 
 def _reject_unloaded_gateway_selector(
     hass: HomeAssistant,
