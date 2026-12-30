@@ -328,6 +328,10 @@ class MeshtasticChat:
         return chat_options(self.entry).get(CONF_OPTION_CHAT_PREFIX_SENDER, CONF_OPTION_CHAT_PREFIX_SENDER_DEFAULT)
 
     @property
+    def history_size(self) -> int:
+        return self._history_size
+
+    @property
     def gateway_node(self) -> Mapping[str, Any]:
         return self.entry.runtime_data.gateway_node or {}
 
@@ -1270,6 +1274,7 @@ async def websocket_chat_gateways(
                 "can_favorite": connection.user.is_admin,
                 "can_manage_channels": chat.can_manage_channels(connection.user),
                 "conversations": chat.summaries(),
+                "history_size": chat.history_size,
                 **targets,
             }
         )
