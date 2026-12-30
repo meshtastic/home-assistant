@@ -15,7 +15,7 @@ import itertools
 import random
 import time
 import zoneinfo
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from importlib import resources
@@ -337,6 +337,7 @@ class MeshInterface:
         self._connected_node_metadata: mesh_pb2.DeviceMetadata | None = None
         self._connected_node_channels: list[channel_pb2.Channel] | None = None
         self._channel_writes: dict[int, _ChannelWrite] = {}
+        self._channel_revisions: Counter[int] = Counter()
         # every write whose outcome is not known yet, by slot: a newer write replacing
         # the slot, or being refused, does not settle an earlier one still outstanding
         self._unresolved_channel_writes: dict[int, set[_ChannelWrite]] = {}
@@ -2621,6 +2622,7 @@ class MeshInterface:
             replaces |= earlier.replaces
             earlier.is_superseded = True
             self._settle_channel_write(channel.index, earlier)
+        self._channel_revisions[channel.index] += 1
         write = self._channel_writes[channel.index] = _ChannelWrite(replaces)
         self._unresolved_channel_writes.setdefault(channel.index, set()).add(write)
         return write
@@ -2766,9 +2768,11 @@ class MeshInterface:
         """
         Read a channel back from ``node`` (default: own node) and refresh the local copy.
 
-        The copy stays as it is when a change of the channel started meanwhile, as the answer can be from before it.
+        The copy stays as it is when a change of the channel started meanwhile, even one that is finished by now, as the
+        answer can be from before it.
         """
         write = self._channel_writes.get(index)
+        revision = self._channel_revisions[index]
         admin_message = admin_pb2.AdminMessage()
         admin_message.get_channel_request = index + 1
         response = await self.send_admin_message_await_response(node=node, message=admin_message, timeout=timeout)
@@ -2776,7 +2780,8 @@ class MeshInterface:
         if not response.app_payload.HasField("get_channel_response") or channel.index != index:
             msg = "Response did not identify the requested channel"
             raise MeshInterfaceRequestError(msg)
-        if node is None and self._channel_writes.get(index) is write:
+        is_current = self._channel_writes.get(index) is write and self._channel_revisions[index] == revision
+        if node is None and is_current:
             self._store_connected_node_channel(channel)
             self._resolve_channel_slot(index)
         return channel

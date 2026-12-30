@@ -909,6 +909,24 @@ async def test_reading_an_unconfirmed_channel_does_not_settle_a_newer_change(
     assert _known(interface) == newest
 
 
+async def test_an_older_read_answered_after_a_newer_change_was_saved_is_not_kept(
+    radio: SlotRadio, interface: MeshInterface
+) -> None:
+    radio.streams_old_channels = True
+    await _block_and_restart(radio, interface)
+    read = await asyncio.wait_for(radio.unanswered.get(), timeout=5)
+    radio.answers_reads = True
+    newest = _channel(1, "other", b"\x01")
+    assert await asyncio.wait_for(interface.write_channel(newest), timeout=5) == newest
+
+    radio.answer_read(read, FAMILY)
+    await asyncio.wait_for(interface._channel_confirmations[1], timeout=5)
+
+    assert _known(interface) == newest
+    await asyncio.wait_for(interface.send_text_message("hello", channel_index=1), timeout=5)
+    assert radio.texts == [b"hello"]
+
+
 async def test_an_earlier_change_is_read_after_a_newer_one_was_refused(
     radio: SlotRadio, interface: MeshInterface
 ) -> None:
