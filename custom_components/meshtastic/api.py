@@ -1082,6 +1082,13 @@ class MeshtasticApiClient:
         except MeshtasticError as e:
             raise self._request_failed(e) from e
 
+    async def async_set_ignored(self, node: int, *, ignored: bool) -> None:
+        """Let the gateway ignore a node, or stop ignoring it."""
+        try:
+            await self._interface.set_ignored_node(node, ignored=ignored)
+        except MeshtasticError as e:
+            raise self._request_failed(e) from e
+
     def lora_choices(self) -> dict[str, list[dict[str, Any]]]:
         """
         Return the regions and modem presets that can be chosen on the gateway's node, with their labels.
