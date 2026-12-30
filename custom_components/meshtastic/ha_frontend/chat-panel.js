@@ -3060,6 +3060,7 @@ class MeshtasticChatPanel extends HTMLElement {
     // eslint-disable-next-line no-alert
     if (!window.confirm(warning ? `${prompt}\n\n${warning}` : prompt)) return;
     details.busy = "settings";
+    details.reads = (details.reads || 0) + 1; // a read still under way may show the node as it was before this change
     this._renderDetails();
     let failure = null;
     try {
@@ -3073,6 +3074,7 @@ class MeshtasticChatPanel extends HTMLElement {
     // read the node after a failure as well: it can have stored a part of the change
     try {
       details.data = await this._hass.callWS({ type: "meshtastic/chat/node", entry_id: gateway.entry_id, node_id: details.id });
+      details.outdated = false;
     } catch {
       // the node may be restarting; the pane keeps what it showed until the node is back
       details.outdated = true;
@@ -3090,11 +3092,16 @@ class MeshtasticChatPanel extends HTMLElement {
     const details = this._details;
     const gateway = this._gateway();
     if (!details || !details.outdated || details.busy || !gateway || this._gatewayNotice(gateway)) return;
+    details.reads = (details.reads || 0) + 1;
+    const read = details.reads;
+    let data;
     try {
-      details.data = await this._hass.callWS({ type: "meshtastic/chat/node", entry_id: details.entryId, node_id: details.id });
+      data = await this._hass.callWS({ type: "meshtastic/chat/node", entry_id: details.entryId, node_id: details.id });
     } catch {
       return;
     }
+    if (details.reads !== read) return; // a newer read or a change started meanwhile
+    details.data = data;
     details.outdated = false;
     if (this._details !== details) return;
     const error = this._detailsErrorEl && !this._detailsErrorEl.hidden ? this._detailsErrorEl.textContent : null;
