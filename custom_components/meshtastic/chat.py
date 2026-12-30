@@ -229,6 +229,7 @@ def _position_summary(position: Mapping[str, Any], origin: Mapping[str, Any]) ->
 
 NODE_REQUEST_TELEMETRY = "telemetry"
 NODE_REQUEST_POSITION = "position"
+CHAT_SHORT_NAME_MAX_BYTES = 4  # User.short_name, max_size:5 with its terminator
 NODE_REQUEST_TRACEROUTE = "traceroute"
 NODE_REQUESTS = (NODE_REQUEST_TELEMETRY, NODE_REQUEST_POSITION, NODE_REQUEST_TRACEROUTE)
 
@@ -302,10 +303,12 @@ class MeshtasticChat:
         )
         self._unsubscribe: CALLBACK_TYPE | None = None
         self._unsubscribe_coordinator: CALLBACK_TYPE | None = None
+        self._gateway_user: Mapping[str, Any] = {}
         self._gateway_available = True
         self._pending: set[asyncio.Task] = set()
         # held while a channel is checked and written, so a change cannot pass the check of one still being written
         self.channel_lock = asyncio.Lock()
+        self.settings_lock = asyncio.Lock()
 
     @property
     def requires_admin(self) -> bool:
@@ -334,6 +337,12 @@ class MeshtasticChat:
     @property
     def gateway_node(self) -> Mapping[str, Any]:
         return self.entry.runtime_data.gateway_node or {}
+
+    def gateway_user(self) -> Mapping[str, Any]:
+        """Return the names of the connected node, while it restarts the last known ones instead of those from setup."""
+        if user := self.entry.runtime_data.client.get_own_node().get("user"):
+            self._gateway_user = user
+        return self._gateway_user or self.gateway_node.get("user", {})
 
     @property
     def gateway_id(self) -> int | None:
@@ -673,6 +682,8 @@ class MeshtasticChat:
         channels = [c for c in await client.async_get_channels() if c.get("role") != CHAT_CHANNEL_ROLE_DISABLED]
         return {
             "firmware_version": metadata.get("firmwareVersion"),
+            "long_name_max_bytes": client.max_long_name_bytes,
+            "short_name_max_bytes": CHAT_SHORT_NAME_MAX_BYTES,
             "hw_model": metadata.get("hwModel"),
             "role": metadata.get("role") or local_config.get("device", {}).get("role"),
             "region": lora.get("region"),
@@ -745,6 +756,29 @@ class MeshtasticChat:
 
     async def async_set_favorite(self, node_id: int, *, favorite: bool) -> None:
         await self.entry.runtime_data.client.async_set_favorite(node_id, favorite=favorite)
+
+    async def async_set_names(
+        self, *, long_name: str | None = None, short_name: str | None = None, user: User | None = None
+    ) -> None:
+        """Rename the connected node, within the limits its firmware keeps."""
+        client = self.entry.runtime_data.client
+        names: dict[str, str] = {}
+        for field, name, limit in (
+            ("long_name", long_name, client.max_long_name_bytes),
+            ("short_name", short_name, CHAT_SHORT_NAME_MAX_BYTES),
+        ):
+            if name is None:
+                continue
+            names[field] = name.strip()
+            if not 0 < len(names[field].encode("utf-8")) <= limit:
+                msg = f"The {field.replace('_', ' ')} must have 1 to {limit} bytes"
+                raise vol.Invalid(msg)
+        if not names:
+            msg = "No name to change"
+            raise vol.Invalid(msg)
+        await client.async_set_names(**names)
+        self.gateway_user()  # the node restarts now, remember the new names for that time
+        _LOGGER.info("Node names changed by %s: %s", user.name if user else "unknown", names)
 
     def node_activity(self, node_id: int) -> dict[str, Any]:
         """Count the stored messages from a node, in its direct messages and on the channels."""
@@ -1239,6 +1273,7 @@ def _async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_chat_channel)
     websocket_api.async_register_command(hass, websocket_chat_channel_set)
     websocket_api.async_register_command(hass, websocket_chat_map)
+    websocket_api.async_register_command(hass, websocket_chat_gateway_names)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "meshtastic/chat/gateways"})
@@ -1258,7 +1293,7 @@ async def websocket_chat_gateways(
             targets_loaded = False
         if entry_id not in hass.data[DATA_CHAT]:
             continue
-        user = chat.gateway_node.get("user", {})
+        user = chat.gateway_user()
         result.append(
             {
                 "entry_id": entry_id,
@@ -1275,6 +1310,7 @@ async def websocket_chat_gateways(
                 "prefix": chat.prefix_for(connection.user),
                 "can_clear": connection.user.is_admin,
                 "can_favorite": connection.user.is_admin,
+                "can_edit_settings": connection.user.is_admin,
                 "can_manage_channels": chat.can_manage_channels(connection.user),
                 "conversations": chat.summaries(),
                 "history_size": chat.history_size,
@@ -1550,3 +1586,34 @@ async def websocket_chat_map(
         connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
         return
     connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "meshtastic/chat/gateway/names",
+        vol.Required("entry_id"): str,
+        vol.Optional("long_name"): vol.All(str, vol.Length(max=100)),
+        vol.Optional("short_name"): vol.All(str, vol.Length(max=100)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_chat_gateway_names(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    if (chat := _get_chat(hass, connection, msg)) is None:
+        return
+    try:
+        async with chat.settings_lock:
+            await chat.async_set_names(
+                long_name=msg.get("long_name"),
+                short_name=msg.get("short_name"),
+                user=connection.user,
+            )
+    except vol.Invalid as e:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
+        return
+    except _REQUEST_ERRORS as e:
+        connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
+        return
+    connection.send_result(msg["id"])

@@ -237,6 +237,11 @@ class FakeClient:
     async def async_get_node_local_config(self) -> dict[str, Any]:
         return {"lora": {"region": "EU_868", "modemPreset": "LONG_FAST", "hopLimit": self.hop_limit}}
 
+    max_long_name_bytes = 39
+
+    def get_own_node(self) -> dict[str, Any]:
+        return {}
+
     async def async_get_node_module_config(self) -> dict[str, Any]:
         return {"mqtt": {"enabled": True, "address": "mqtt.example.org"}, "storeForward": {"enabled": False}}
 
@@ -1435,6 +1440,8 @@ async def test_gateway_details_and_map(hass: HomeAssistant, chat_setup: ChatSetu
     assert details["is_gateway"] is True
     assert details["gateway_info"] == {
         "firmware_version": "2.7.26.abcdef",
+        "long_name_max_bytes": 39,
+        "short_name_max_bytes": 4,
         "hw_model": "HELTEC_V3",
         "role": "CLIENT",
         "region": "EU_868",
