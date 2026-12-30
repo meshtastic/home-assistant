@@ -624,6 +624,7 @@ class MeshtasticChat:
                     "battery_level": node.get("deviceMetrics", {}).get("batteryLevel"),
                     "has_position": "latitude" in node.get("position", {}),
                     "favorite": bool(node.get("isFavorite", False)),
+                    "ignored": bool(node.get("isIgnored", False)),
                     "has_public_key": bool(user.get("publicKey")),
                     "conversation": node_conversation(node_id),
                 }
@@ -809,6 +810,17 @@ class MeshtasticChat:
 
     async def async_set_favorite(self, node_id: int, *, favorite: bool) -> None:
         await self.entry.runtime_data.client.async_set_favorite(node_id, favorite=favorite)
+
+    async def async_set_ignored(self, node_id: int, *, ignored: bool) -> None:
+        if node_id == self.gateway_id:
+            msg = "The gateway cannot ignore itself"
+            raise vol.Invalid(msg)
+        client = self.entry.runtime_data.client
+        # firmware acknowledges the request for a node it does not know, but released versions then do nothing
+        if node_id not in await client.async_get_all_nodes():
+            msg = f"Unknown node {node_id}"
+            raise vol.Invalid(msg)
+        await client.async_set_ignored(node_id, ignored=ignored)
 
     async def async_set_role(self, role: str, *, user: User | None = None) -> None:
         """Change the role of the connected node, which restarts it."""
@@ -1308,6 +1320,7 @@ def _async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_chat_node)
     websocket_api.async_register_command(hass, websocket_chat_node_request)
     websocket_api.async_register_command(hass, websocket_chat_favorite)
+    websocket_api.async_register_command(hass, websocket_chat_ignore)
     websocket_api.async_register_command(hass, websocket_chat_channel)
     websocket_api.async_register_command(hass, websocket_chat_channel_set)
     websocket_api.async_register_command(hass, websocket_chat_map)
@@ -1349,6 +1362,7 @@ async def websocket_chat_gateways(
                 "can_clear": connection.user.is_admin,
                 "can_favorite": connection.user.is_admin,
                 "can_edit_settings": connection.user.is_admin,
+                "can_ignore": connection.user.is_admin,
                 "can_manage_channels": chat.can_manage_channels(connection.user),
                 "conversations": chat.summaries(),
                 "history_size": chat.history_size,
@@ -1534,6 +1548,32 @@ async def websocket_chat_favorite(
         connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
         return
     connection.send_result(msg["id"], {"node_id": msg["node_id"], "favorite": msg["favorite"]})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "meshtastic/chat/ignore",
+        vol.Required("entry_id"): str,
+        vol.Required("node_id"): vol.Coerce(int),
+        vol.Required("ignored"): bool,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_chat_ignore(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    if (chat := _get_chat(hass, connection, msg)) is None:
+        return
+    try:
+        await chat.async_set_ignored(msg["node_id"], ignored=msg["ignored"])
+    except vol.Invalid as e:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
+        return
+    except _REQUEST_ERRORS as e:
+        connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
+        return
+    connection.send_result(msg["id"], {"node_id": msg["node_id"], "ignored": msg["ignored"]})
 
 
 @websocket_api.websocket_command(
