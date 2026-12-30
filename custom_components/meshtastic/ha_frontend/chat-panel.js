@@ -560,6 +560,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._conversation = null;
     this._messages = new Map(); // `${entryId}|${conversation}` -> message[]
     this._outdated = new Set(); // `${entryId}|${conversation}`, loaded again when opened
+    this._partial = new Set(); // the same for those whose newest messages are up to date, but not all older ones
     this._reloads = new Map(); // `${entryId}|${conversation}` -> updates received during its latest reload
     this._filter = "";
     this._menu = null; // the open choices, as "section:kind"
@@ -767,15 +768,13 @@ class MeshtasticChatPanel extends HTMLElement {
       // the history is known to be empty now; an empty list keeps the thread rendered instead of "Loading…"
       this._messages.set(key, []);
       this._outdated.delete(key);
+      this._partial.delete(key);
       if (gateway) delete gateway.conversations[update.conversation];
       this._render({ keepScroll: true });
       return;
     }
 
     const message = update.message;
-    const cached = this._messages.get(key);
-    if (cached) this._applyUpdate(cached, update);
-
     if (gateway && update.kind === "message") {
       const summary = gateway.conversations[update.conversation] || { count: 0 };
       gateway.conversations[update.conversation] = {
@@ -783,12 +782,18 @@ class MeshtasticChatPanel extends HTMLElement {
         text: message.text,
         direction: message.direction,
         from_short: message.from_short,
-        count: summary.count + 1,
+        count: Math.min(summary.count + 1, gateway.history_size ?? Infinity),
+        last_in_ts: message.direction === "in" ? message.ts : summary.last_in_ts || null,
       };
       if (!this._conversationInfo(gateway, update.conversation)) {
         // message from a node the gateway did not know when the list was loaded
         this._loadGateways();
       }
+    }
+    const cached = this._messages.get(key);
+    if (cached) {
+      this._applyUpdate(cached, update);
+      this._trimHistory(update.entry_id, update.conversation, cached);
     }
 
     const isOpen = update.entry_id === this._entryId && update.conversation === this._conversation;
@@ -802,6 +807,40 @@ class MeshtasticChatPanel extends HTMLElement {
     else if (kind === "message") messages.push(message);
   }
 
+  // a message known from the answer to sending it: its live update normally came first, and others can have come since
+  _addSent(messages, message) {
+    if (messages.some((m) => m.id === message.id)) return;
+    const index = messages.findLastIndex((m) => m.ts <= message.ts);
+    if (index < 0 && messages.length) return; // older than what is loaded
+    messages.splice(index + 1, 0, message);
+  }
+
+  // bring loaded messages up to date with the updates received since they were requested
+  _applyUpdates(messages, updates) {
+    // Home Assistant sends updates and answers in order: everything up to the last message that the loaded history holds
+    // came before it was read, so a message missing from it was already trimmed or deleted
+    const loaded = new Set(messages.map((m) => m.id));
+    const last = updates.findLastIndex((u) => u.kind === "message" && loaded.has(u.message.id));
+    const cleared = updates.findLastIndex((u) => u.kind === "cleared");
+    updates.forEach((update, index) => {
+      if (update.kind === "sent") {
+        if (index > cleared) this._addSent(messages, update.message);
+      } else if (update.kind === "update" || index > last) {
+        if (update.kind === "cleared") messages.length = 0;
+        else this._applyUpdate(messages, update);
+      }
+    });
+  }
+
+  // Home Assistant drops the oldest messages of a full history. After the limit was lowered it keeps more until the next
+  // message, which the summary tells.
+  _trimHistory(entryId, conversation, messages) {
+    const gateway = this._gateways.find((g) => g.entry_id === entryId);
+    if (!gateway || !gateway.history_size) return;
+    const kept = Math.max(gateway.history_size, gateway.conversations[conversation]?.count || 0);
+    if (messages.length > kept) messages.splice(0, messages.length - kept);
+  }
+
   // older messages are only added in front of the message they were requested for, and only the latest reload counts;
   // returns whether the messages were loaded
   async _loadHistory(entryId, conversation, before) {
@@ -810,25 +849,37 @@ class MeshtasticChatPanel extends HTMLElement {
     const updates = [];
     if (before) request.before = before;
     else this._reloads.set(key, updates);
+    const requestedFor = this._messages.get(key);
+    // a reload replaces the list, live updates change it in place and can drop the message the page was requested for
+    const isSuperseded = () => {
+      if (!before) return this._reloads.get(key) !== updates;
+      const shown = this._messages.get(key);
+      return shown !== requestedFor || shown?.[0]?.ts !== before;
+    };
     try {
-      let messages = before ? await this._hass.callWS(request) : await this._loadShownPages(key, request);
+      let messages;
+      let error = null;
       if (before) {
+        const older = await this._hass.callWS(request);
         const shown = this._messages.get(key) || [];
         if (!shown.length || shown[0].ts !== before) return false;
-        messages = [...messages, ...shown];
+        messages = [...older, ...shown];
       } else {
-        if (this._reloads.get(key) !== updates) return false;
+        ({ messages, error } = await this._loadShownPages(key, request));
+        if (isSuperseded()) return false;
         this._reloads.delete(key);
-        for (const update of updates) {
-          if (update.kind === "cleared") messages = [];
-          else this._applyUpdate(messages, update);
-        }
+        this._applyUpdates(messages, updates);
         this._outdated.delete(key);
+        if (error) this._partial.add(key);
+        else this._partial.delete(key);
       }
+      this._trimHistory(entryId, conversation, messages);
       this._messages.set(key, messages);
+      if (error) this._showError(errorText(error));
       return true;
     } catch (err) {
-      if (!before && this._reloads.get(key) === updates) {
+      if (isSuperseded()) return false;
+      if (!before) {
         this._reloads.delete(key);
         this._outdated.add(key);
         if (!this._messages.has(key)) this._messages.set(key, []);
@@ -838,7 +889,12 @@ class MeshtasticChatPanel extends HTMLElement {
     }
   }
 
-  // the newest page, and the older ones back to the first message shown now
+  _needsLoad(key) {
+    return !this._messages.has(key) || this._outdated.has(key) || this._partial.has(key);
+  }
+
+  // The newest page, and the older ones back to the first message shown now. When an older page fails, the messages
+  // shown now stand in for it if they reach up to the loaded ones; otherwise the older ones can be loaded again later.
   async _loadShownPages(key, request) {
     let page = await this._hass.callWS(request);
     let messages = page;
@@ -847,10 +903,16 @@ class MeshtasticChatPanel extends HTMLElement {
       return !!shown && !!first && shown.ts < first.ts;
     };
     while (isShownEarlier(page[0])) {
-      page = await this._hass.callWS({ ...request, before: page[0].ts });
+      try {
+        page = await this._hass.callWS({ ...request, before: page[0].ts });
+      } catch (error) {
+        const shown = this._messages.get(key) || [];
+        const older = shown.slice(0, Math.max(0, shown.findIndex((m) => m.id === messages[0].id)));
+        return { messages: [...older, ...messages], error };
+      }
       messages = [...page, ...messages];
     }
-    return messages;
+    return { messages, error: null };
   }
 
   // reload the gateways and the open conversation; the others are loaded again when they are opened
@@ -913,7 +975,10 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!summary) return false;
     const lastRead = (this._persisted.lastRead[gateway.entry_id] || {})[conversation] || 0;
     const loaded = this._messages.get(`${gateway.entry_id}|${conversation}`) || [];
-    return [summary, ...loaded].some((m) => m.direction === "in" && m.ts > lastRead);
+    // the latest incoming message counts even when a reply is the newest summary
+    // and this browser never loaded the history holding it
+    if (summary.last_in_ts && summary.last_in_ts > lastRead) return true;
+    return loaded.some((m) => m.direction === "in" && m.ts > lastRead);
   }
 
   _markReadAtEnd() {
@@ -1038,7 +1103,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!this._entryId || !conversation) return;
 
     const key = `${this._entryId}|${conversation}`;
-    if (!this._messages.has(key) || this._outdated.has(key)) {
+    if (this._needsLoad(key)) {
       await this._loadHistory(this._entryId, conversation);
     }
     if (this._conversation === conversation) {
@@ -1071,9 +1136,14 @@ class MeshtasticChatPanel extends HTMLElement {
       });
       // the user may have moved on while the request was pending: the result belongs to the conversation it
       // was sent in. Normally the subscription delivers the message first; this covers a missing subscription.
-      const cached = this._messages.get(`${gateway.entry_id}|${conversation}`);
+      const key = `${gateway.entry_id}|${conversation}`;
+      const cached = this._messages.get(key);
+      this._reloads.get(key)?.push({ kind: "sent", message });
       const stillOpen = this._entryId === gateway.entry_id && this._conversation === conversation;
-      if (cached && !cached.some((m) => m.id === message.id)) cached.push(message);
+      if (cached) {
+        this._addSent(cached, message);
+        this._trimHistory(gateway.entry_id, conversation, cached);
+      }
       if (cached && stillOpen) this._renderMessages({ stickToBottom: true });
       const draftKey = `${gateway.entry_id}|${conversation}`;
       if (draftKey === this._draftKey) {
@@ -1665,7 +1735,7 @@ class MeshtasticChatPanel extends HTMLElement {
       this._persisted.conversation[this._entryId] = result.conversation;
       saveState(this._persisted);
       const key = `${this._entryId}|${result.conversation}`;
-      if (!this._messages.has(key) || this._outdated.has(key)) {
+      if (this._needsLoad(key)) {
         this._loadHistory(this._entryId, result.conversation).then(() => {
           if (key === `${this._entryId}|${this._conversation}`) this._renderMessages({ stickToBottom: true });
         });
