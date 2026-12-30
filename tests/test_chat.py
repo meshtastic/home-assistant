@@ -6,14 +6,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import probatio as vol
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.storage import Store
 from pytest_homeassistant.common import MockConfigEntry, async_capture_events
 
 from custom_components.meshtastic.aiomeshtastic.connection import ClientApiConnection
@@ -34,6 +37,7 @@ from custom_components.meshtastic.api import (
 )
 from custom_components.meshtastic.chat import (
     DATA_CHAT,
+    DATA_CHAT_FINGERPRINT_SECRET,
     SIGNAL_CHAT_UPDATE,
     MeshtasticChat,
     MessageStatus,
@@ -44,7 +48,12 @@ from custom_components.meshtastic.chat import (
     precision_to_meters,
     short_user_name,
 )
-from custom_components.meshtastic.const import CHAT_CHANNEL_NAME_MAX_BYTES, CHAT_MAX_TEXT_BYTES, DOMAIN
+from custom_components.meshtastic.const import (
+    CHAT_CHANNEL_NAME_MAX_BYTES,
+    CHAT_FINGERPRINT_STORAGE_KEY,
+    CHAT_MAX_TEXT_BYTES,
+    DOMAIN,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -208,6 +217,7 @@ class FakeClient:
                 "num": GATEWAY,
                 "user": {"id": "!00004904", "longName": "Home Gateway", "shortName": "4904", "hwModel": "HELTEC_V3"},
                 "position": {"latitudeI": 470000000, "longitudeI": 80000000, "latitude": 47.0, "longitude": 8.0},
+                "isFavorite": True,  # the firmware says so of its own node
             },
             ANNA: {
                 "num": ANNA,
@@ -417,6 +427,7 @@ async def test_live_update_clears_latest_incoming_when_history_trims_it(hass: Ho
         assert [m["direction"] for m in chat.history("channel:1")] == ["out"] * 10
         assert updates[-1]["last_in_ts"] is None
         assert chat.summaries()["channel:1"]["last_in_ts"] is None
+        assert chat.summaries()["channel:1"]["count"] == 10
 
         _fire_text(hass, entry, channel=1, message_id=31, text="again")
         await hass.async_block_till_done()
@@ -728,6 +739,29 @@ async def test_websocket_non_admin_allowed(
     await async_unload_chat(hass, entry)
 
 
+async def test_websocket_tells_how_many_messages_are_kept(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    """The panel trims what it shows to the same limit as the stored history."""
+    entry = _make_entry(hass, FakeClient(), history_size=10)
+    await async_setup_chat(hass, entry)
+    for number in range(1, 12):
+        _fire_text(hass, entry, channel=1, message_id=number, text=str(number))
+    await hass.async_block_till_done()
+    ws = await hass_ws_client(hass)
+
+    await ws.send_json({"id": 1, "type": "meshtastic/chat/gateways"})
+    gateway = (await ws.receive_json())["result"][0]
+    assert gateway["history_size"] == 10
+    assert gateway["conversations"]["channel:1"]["count"] == 10
+
+    await ws.send_json(
+        {"id": 2, "type": "meshtastic/chat/history", "entry_id": entry.entry_id, "conversation": "channel:1"}
+    )
+    assert [m["text"] for m in (await ws.receive_json())["result"]] == [str(number) for number in range(2, 12)]
+    await async_unload_chat(hass, entry)
+
+
 def test_position_helpers() -> None:
     assert precision_to_meters(None) is None
     assert precision_to_meters(0) is None
@@ -773,6 +807,7 @@ async def test_node_details(hass: HomeAssistant, chat_setup: ChatSetup) -> None:
 
     gateway = await chat.async_node_details(GATEWAY)
     assert gateway["is_gateway"] is True
+    assert gateway["favorite"] is False
     assert gateway["position"]["distance"] == 0
 
     with pytest.raises(vol.Invalid, match="Unknown node"):
@@ -1185,6 +1220,59 @@ async def test_channels_with_the_same_name_and_key_get_different_fingerprints(ha
         fingerprints |= {c["fingerprint"] for c in channels if c["index"] in (3, 4)}
 
     assert len(fingerprints) == 4
+
+
+async def test_fingerprints_use_a_private_value_of_the_installation(
+    hass: HomeAssistant, hass_storage: dict[str, Any], hass_ws_client: WebSocketGenerator
+) -> None:
+    """The same channels get the same fingerprints after a restart, and others on another installation."""
+    entry = _make_entry(hass, FakeClient(), require_admin=False)
+
+    async def fingerprints() -> list[str]:
+        chat = await async_setup_chat(hass, entry)
+        return [channel["fingerprint"] for channel in (await chat.async_targets())["channels"]]
+
+    first = await fingerprints()
+    secret = hass_storage[CHAT_FINGERPRINT_STORAGE_KEY]["data"]["secret"]
+    assert len(bytes.fromhex(secret)) == 32
+
+    del hass.data[DATA_CHAT_FINGERPRINT_SECRET]  # as after a restart
+    assert await fingerprints() == first
+
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": "meshtastic/chat/gateways"})
+    assert secret not in json.dumps(await ws.receive_json())
+
+    del hass.data[DATA_CHAT_FINGERPRINT_SECRET]
+    del hass_storage[CHAT_FINGERPRINT_STORAGE_KEY]
+    assert not set(await fingerprints()) & set(first)
+    await async_unload_chat(hass, entry)
+
+
+async def test_gateways_set_up_together_share_the_private_value(
+    hass: HomeAssistant, hass_storage: dict[str, Any]
+) -> None:
+    entries = [_make_entry(hass, FakeClient()) for _ in range(3)]
+    chats = await asyncio.gather(*(async_setup_chat(hass, entry) for entry in entries))
+
+    stored = bytes.fromhex(hass_storage[CHAT_FINGERPRINT_STORAGE_KEY]["data"]["secret"])
+    assert {chat._fingerprint_secret for chat in chats} == {stored}
+    for entry in entries:
+        await async_unload_chat(hass, entry)
+
+
+async def test_the_private_value_is_loaded_again_after_an_error(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry = _make_entry(hass, FakeClient())
+    with monkeypatch.context() as patched:
+        patched.setattr(Store, "async_load", AsyncMock(side_effect=HomeAssistantError("disk")))
+        with pytest.raises(HomeAssistantError):
+            await async_setup_chat(hass, entry)
+
+    chat = await async_setup_chat(hass, entry)
+    assert chat._fingerprint_secret
+    await async_unload_chat(hass, entry)
 
 
 @pytest.mark.parametrize(
