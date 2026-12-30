@@ -783,6 +783,7 @@ class MeshtasticChatPanel extends HTMLElement {
         direction: message.direction,
         from_short: message.from_short,
         count: Math.min(summary.count + 1, gateway.history_size ?? Infinity),
+        last_in_ts: message.direction === "in" ? message.ts : summary.last_in_ts || null,
       };
       if (!this._conversationInfo(gateway, update.conversation)) {
         // message from a node the gateway did not know when the list was loaded
@@ -974,7 +975,10 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!summary) return false;
     const lastRead = (this._persisted.lastRead[gateway.entry_id] || {})[conversation] || 0;
     const loaded = this._messages.get(`${gateway.entry_id}|${conversation}`) || [];
-    return [summary, ...loaded].some((m) => m.direction === "in" && m.ts > lastRead);
+    // the latest incoming message counts even when a reply is the newest summary
+    // and this browser never loaded the history holding it
+    if (summary.last_in_ts && summary.last_in_ts > lastRead) return true;
+    return loaded.some((m) => m.direction === "in" && m.ts > lastRead);
   }
 
   _markReadAtEnd() {

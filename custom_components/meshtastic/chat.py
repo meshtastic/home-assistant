@@ -520,6 +520,9 @@ class MeshtasticChat:
                 "direction": last["direction"],
                 "from_short": last.get("from_short"),
                 "count": len(messages),
+                # the panel judges unread from this when it has no loaded history,
+                # so a reply must not hide an incoming message still waiting
+                "last_in_ts": max((m["ts"] for m in messages if m["direction"] == "in"), default=None),
             }
         return result
 

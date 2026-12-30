@@ -365,6 +365,27 @@ async def test_receive_channel_and_direct_messages(hass: HomeAssistant, chat_set
     assert chat.node_activity(0x12345678) == {"direct": 0, "channels": 0, "total": 0, "last_ts": None}
 
 
+async def test_summary_keeps_latest_incoming_after_a_reply(hass: HomeAssistant, chat_setup: ChatSetup) -> None:
+    # a browser that never loaded the history judges unread from the summary alone,
+    # so an outgoing reply must not replace the incoming message waiting to be read
+    entry, chat, _ = chat_setup
+
+    await chat.async_send("channel:1", "outgoing only")
+    await hass.async_block_till_done()
+    assert chat.summaries()["channel:1"]["last_in_ts"] is None
+
+    _fire_text(hass, entry, channel=1, message_id=20, text="waiting")
+    await hass.async_block_till_done()
+    incoming = chat.history("channel:1")[-1]
+    assert chat.summaries()["channel:1"]["last_in_ts"] == incoming["ts"]
+
+    await chat.async_send("channel:1", "reply from another client")
+    await hass.async_block_till_done()
+    summary = chat.summaries()["channel:1"]
+    assert summary["direction"] == "out"
+    assert summary["last_in_ts"] == incoming["ts"]
+
+
 @pytest.mark.parametrize(
     ("conversation", "ack", "expected_status", "expected_to", "expected_channel"),
     [
