@@ -578,7 +578,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._onReady = null;
     this._details = null; // { kind: "node" | "channel", id, data, error, loading, busy, results }
     this._creating = new Map(); // entry_id -> the details of the new channel that the gateway is still creating
-    this._failedChannels = new Map(); // entry_id -> the details of a new channel that failed while its form was closed
+    this._failedChannels = new Map(); // entry_id -> the details of a new channel that failed, kept until it is created
     this._telemetryType = TELEMETRY_TYPES[0][0];
     this._mapCard = null;
     this._mapStates = null;
@@ -1240,7 +1240,6 @@ class MeshtasticChatPanel extends HTMLElement {
     const tried = isOpen && isSet(open.triedSlot) ? open : null;
     // the form of another channel must not pass its values on to this one
     if (!isOpen) this._detailsEl.querySelector("form.channel-form")?.remove();
-    this._failedChannels.delete(gateway.entry_id);
     this._details = pending || tried || failed || {
       kind: "new-channel",
       id: isOpen && free.includes(open.id) ? open.id : free[0],
@@ -1551,7 +1550,6 @@ class MeshtasticChatPanel extends HTMLElement {
     if (creating) {
       details.draft = this._channelFormDraft(form);
       this._creating.set(gateway.entry_id, details);
-      this._failedChannels.delete(gateway.entry_id);
     }
     try {
       await this._applyChannel(message, details, creating ? "Creating…" : "Saving…");
@@ -1649,12 +1647,15 @@ class MeshtasticChatPanel extends HTMLElement {
         }
       }
       const isShown = this._details === details;
+      if (details.kind === "new-channel") this._failedChannels.set(details.entryId, details);
       if (isShown) this._renderDetails();
-      else if (details.kind === "new-channel") this._failedChannels.set(details.entryId, details);
       if (!isShown || !this._triedSlotChannel(this._gateway(), details)) this._showError(errorText(err));
       return;
     }
-    delete details.draft;
+    if (details.kind === "new-channel") {
+      delete details.draft;
+      this._failedChannels.delete(details.entryId);
+    }
     await this._loadGateways();
     details.busy = null;
     if (this._details !== details) return;
@@ -2227,7 +2228,11 @@ class MeshtasticChatPanel extends HTMLElement {
       else if (dataset.action === "more-info") this._moreInfo(dataset.entity);
       else if (dataset.action === "open-conversation") this._selectConversation(dataset.conversation);
       else if (dataset.action === "open-node") this._openDetails("node", Number(dataset.node));
-      else if (dataset.action === "open-channel") this._openDetails("channel", Number(dataset.index));
+      else if (dataset.action === "open-channel") {
+        // the channel turned out to be created, or the user moved on to it
+        if (this._details?.kind === "new-channel") this._failedChannels.delete(this._details.entryId);
+        this._openDetails("channel", Number(dataset.index));
+      }
       else if (dataset.action === "open-map") this._openFullMap(Number(dataset.node));
       else if (dataset.action === "copy") this._copyText(dataset.text);
       else if (dataset.action === "disable-channel") this._disableChannel();
