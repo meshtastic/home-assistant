@@ -514,7 +514,7 @@ const NODE_SORTS = {
   name: { label: "Name", short: "Name", compare: (a, b) => String(a.long_name).localeCompare(String(b.long_name)) },
 };
 
-// which nodes a section shows
+// which nodes a section shows; ignored nodes only appear under their own choice, favourites among them included
 const heardWithin = (seconds) => (n) => lastHeard(n) >= Date.now() / 1000 - seconds;
 const NODE_FILTERS = {
   all: { label: "All nodes", short: "All", test: () => true },
@@ -522,6 +522,7 @@ const NODE_FILTERS = {
   day: { label: "Heard in the last 24 hours", short: "Last 24 h", test: heardWithin(86400) },
   direct: { label: "Direct, no hops", short: "Direct", test: (n) => n.hops_away === 0 },
   messages: { label: "With messages", short: "Messages", test: (n, lastTs) => lastTs(n) > 0 },
+  ignored: { label: "Ignored nodes", short: "Ignored", test: (n) => !!n.ignored, only: "others" },
 };
 // the two choices of a section: what it lists and in which order
 const NODE_CHOICES = {
@@ -1258,7 +1259,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const name = subject.long_name;
     const gatewayName = gateway.gateway.long_name || gateway.title;
     const prompt = ignored
-      ? `Ignore "${name}" on ${gatewayName}?\n\nThe gateway drops everything it receives from this node, so its messages no longer arrive here or in any app connected to the gateway, and the gateway does not relay them. It also deletes what it knows about the node, such as its position and, depending on the firmware, its public key.\n\nMessages already stored in Home Assistant stay. You can stop ignoring the node here.`
+      ? `Ignore "${name}" on ${gatewayName}?\n\nThe gateway drops everything it receives from this node, so its messages no longer arrive here or in any app connected to the gateway, and the gateway does not relay them. It also deletes what it knows about the node, such as its position and, depending on the firmware, its public key.\n\nMessages already stored in Home Assistant stay. The node disappears from the list; to see it again or stop ignoring it, choose “Ignored nodes” under Show.`
       : `Stop ignoring "${name}" on ${gatewayName}?\n\nMessages sent in the meantime are not recovered. Direct messages can fail until the gateway has heard the public key of the node again.`;
     // eslint-disable-next-line no-alert
     if (!window.confirm(prompt)) return;
@@ -2447,6 +2448,7 @@ class MeshtasticChatPanel extends HTMLElement {
         const current = this._nodeChoice(section, kind);
         const open = this._menu === menu;
         const choices = Object.entries(options)
+          .filter(([, { only }]) => !only || only === section)
           .map(
             ([value, option]) =>
               `<button role="menuitemradio" aria-checked="${value === current}" data-action="node-choice" data-section="${section}" data-kind="${kind}" data-value="${value}">${option.label}${value === current ? `<ha-icon icon="mdi:check"></ha-icon>` : ""}</button>`
@@ -2513,20 +2515,23 @@ class MeshtasticChatPanel extends HTMLElement {
       const { compare } = NODE_SORTS[this._nodeChoice(section, "sort")];
       return list.filter((n) => test(n, lastTs)).sort((a, b) => compare(a, b, lastTs));
     };
-    const allFavourites = nodes.filter((n) => n.favorite);
-    const allOthers = [...nodes.filter((n) => !n.favorite), ...orphaned];
+    const ignored = nodes.filter((n) => n.ignored);
+    const allFavourites = nodes.filter((n) => n.favorite && !n.ignored);
+    const notIgnored = [...nodes.filter((n) => !n.favorite && !n.ignored), ...orphaned];
+    const allOthers = this._nodeChoice("others", "filter") === "ignored" ? ignored : notIgnored;
     const favourites = arranged("favourites", [...allFavourites]);
     const others = arranged("others", [...allOthers]);
     const nothing = (all) => `<p class="empty">${all.length ? "No nodes match this filter" : "No matching nodes"}</p>`;
+    const noOthers = allOthers === ignored && !filter ? '<p class="empty">No ignored nodes</p>' : nothing(allOthers);
     // a section that the filter empties keeps its heading, so that the filter can be taken off again
     const favouriteSection = allFavourites.length
       ? this._nodeHeading("favourites", "Favourites", favourites.length, allFavourites.length) +
         (favourites.map(nodeItem).join("") || nothing(allFavourites))
       : "";
     const otherSection =
-      allOthers.length || !allFavourites.length
+      allOthers.length || !allFavourites.length || ignored.length || allOthers === ignored
         ? this._nodeHeading("others", "Direct messages", others.length, allOthers.length) +
-          (others.map(nodeItem).join("") || nothing(allOthers))
+          (others.map(nodeItem).join("") || noOthers)
         : "";
 
     const notice = this._gatewayNotice(gateway);
