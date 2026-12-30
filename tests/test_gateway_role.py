@@ -49,11 +49,68 @@ class Radio:
         return SimpleNamespace(app_payload=reply)
 
 
+WRONG_ANSWERS = [
+    admin_pb2.AdminMessage(get_device_metadata_response=mesh_pb2.DeviceMetadata(firmware_version="2.7.26")),
+    admin_pb2.AdminMessage(get_config_response=config_pb2.Config(lora=config_pb2.Config.LoRaConfig(hop_limit=3))),
+]
+
+
+def _misanswer(radio: Radio, read: int, answer: admin_pb2.AdminMessage) -> None:
+    """Let the radio answer its nth read with something else, under the id of that request."""
+    send = radio.send
+    reads = 0
+
+    async def misanswer(**kwargs: Any) -> Any:
+        nonlocal reads
+        reply = await send(**kwargs)
+        if (kwargs["message"].WhichOneof("payload_variant") or "").startswith("get_"):
+            reads += 1
+            if reads == read:
+                return SimpleNamespace(app_payload=answer)
+        return reply
+
+    radio.send = misanswer  # type: ignore[method-assign]
+
+
 def _interface(radio: Radio) -> MeshInterface:
     interface = MeshInterface(connection=MagicMock())
     interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY)
     interface.send_admin_message_await_response = radio.send
     return interface
+
+
+@pytest.mark.parametrize("answer", WRONG_ANSWERS, ids=["metadata", "another-config"])
+async def test_an_unexpected_answer_prevents_the_change(answer: admin_pb2.AdminMessage) -> None:
+    radio = Radio()
+    before = str(radio.config)
+    _misanswer(radio, 1, answer)
+    interface = _interface(radio)
+    with pytest.raises(MeshInterfaceRequestError, match="something else"):
+        await interface.write_role(Role.CLIENT_MUTE)
+    assert str(radio.config) == before
+    assert not interface._connected_node_local_config.ListFields()
+
+
+@pytest.mark.parametrize("answer", WRONG_ANSWERS, ids=["metadata", "another-config"])
+async def test_an_unexpected_answer_does_not_verify_the_change(answer: admin_pb2.AdminMessage) -> None:
+    radio = Radio(stores=Role.CLIENT_MUTE)
+    radio.config.device.role = Role.CLIENT_MUTE
+    _misanswer(radio, 2, answer)
+    interface = _interface(radio)
+    with pytest.raises(MeshInterfaceRequestError, match="could not be verified"):
+        await interface.write_role(Role.CLIENT)
+    assert radio.config.device.tzdef == "CET-1CEST"
+    assert interface._connected_node_local_config.device == radio.config.device
+    assert not interface._connected_node_local_config.HasField("lora")
+
+
+@pytest.mark.parametrize(("role", "shown"), [(Role.ROUTER, {"role": "ROUTER"}), (Role.CLIENT, {})])
+async def test_the_node_database_follows_the_role(role: Role.ValueType, shown: dict[str, str]) -> None:
+    interface = _interface(Radio())
+    user = {"longName": "Home", "role": "CLIENT_MUTE"}
+    interface._node_database[GATEWAY] = {"num": GATEWAY, "user": user}
+    await interface.write_role(role)
+    assert interface.nodes()[GATEWAY]["user"] == {"longName": "Home", **shown}
 
 
 async def test_write_role_keeps_the_rest_of_the_config() -> None:
@@ -109,6 +166,7 @@ async def test_details_show_a_changed_role(hass: HomeAssistant) -> None:
     client.async_get_node_local_config = AsyncMock(return_value={"device": {"role": "TRACKER"}})
     details = await MeshtasticChat(hass, _make_entry(hass, client)).async_node_details(GATEWAY)
     assert details["gateway_info"]["role"] == "TRACKER"
+    assert details["role"] == "TRACKER"  # its database entry has no role yet
 
 
 async def test_a_gateway_that_stays_away_does_not_block_later_changes(

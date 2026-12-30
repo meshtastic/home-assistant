@@ -338,6 +338,7 @@ class MeshtasticChat:
         self._unsubscribe: CALLBACK_TYPE | None = None
         self._unsubscribe_coordinator: CALLBACK_TYPE | None = None
         self._gateway_available = True
+        self._link_generation = 0
         self._pending: set[asyncio.Task] = set()
         # held while a channel is checked and written, so a change cannot pass the check of one still being written
         self.channel_lock = asyncio.Lock()
@@ -403,6 +404,7 @@ class MeshtasticChat:
                         message["status"] = MessageStatus.NO_ACK
         self._unsubscribe = self.hass.bus.async_listen(EVENT_MESHTASTIC_API_TEXT_MESSAGE, self._on_text_message)
         self._gateway_available = self.gateway_available
+        self._link_generation = self.entry.runtime_data.coordinator.link_generation
         self._unsubscribe_coordinator = self.entry.runtime_data.coordinator.async_add_listener(
             self._on_coordinator_update
         )
@@ -451,10 +453,16 @@ class MeshtasticChat:
 
     @callback
     def _on_coordinator_update(self) -> None:
-        """Tell open panels when the gateway goes or returns; most coordinator updates are node data."""
-        if self.gateway_available == self._gateway_available:
+        """
+        Tell open panels when the gateway goes or returns; most coordinator updates are node data.
+
+        It also returns from a restart that was too short to count as unavailable, possibly with other settings.
+        """
+        link_generation = self.entry.runtime_data.coordinator.link_generation
+        if (self.gateway_available, link_generation) == (self._gateway_available, self._link_generation):
             return
         self._gateway_available = self.gateway_available
+        self._link_generation = link_generation
         self.publish_gateway()
 
     @callback
@@ -689,7 +697,8 @@ class MeshtasticChat:
             "num": node_id,
             **_user_fields(node_id, user),
             "hw_model": user.get("hwModel"),
-            "role": node_role(user),
+            # one role for both sections: the config is what the node confirmed, its database entry can be older
+            "role": (gateway_info or {}).get("role") or node_role(user),
             "is_licensed": bool(user.get("isLicensed", False)),
             "has_public_key": bool(user.get("publicKey")),
             # the firmware reports its own node as a favorite to every client (PhoneAPI.cpp), nobody chose it

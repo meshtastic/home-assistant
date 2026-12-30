@@ -16,7 +16,16 @@ import random
 import time
 import zoneinfo
 from collections import Counter, defaultdict, deque
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Mapping, MutableMapping
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+    MutableMapping,
+)
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -178,6 +187,7 @@ _REBOOT_CONFIG_TIMEOUT_S = 60.0
 _CONFIG_EXCHANGE_TIMEOUT_S = 60.0
 _CHANNEL_READ_TIMEOUT_S = 15.0
 _CHANNEL_READ_RETRY_S = 5.0
+_UNEXPECTED_ANSWER = "The node answered with something else than the settings asked for"
 _MAX_PUBLIC_POSITION_PRECISION = 15
 _DEFAULT_PSK = bytes.fromhex("d4f1bb3a20290759f0bcffabcf4e6901")
 # a processing loop that died restarts after this long
@@ -2478,13 +2488,27 @@ class MeshInterface:
 
         await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
 
-    async def _request_own(self, message: admin_pb2.AdminMessage) -> admin_pb2.AdminMessage:
-        """Ask the own node for a setting; a connection that ended without an answer has not given one."""
+    async def _request_own(self, message: admin_pb2.AdminMessage, response: str) -> admin_pb2.AdminMessage:
+        """Ask the own node for a setting. A connection that ended, or another response than this one, is an error."""
         answer = await self.send_admin_message_await_response(node=None, message=message)
         if answer is None:
             msg = "The connection ended before the node answered"
             raise MeshInterfaceRequestError(msg)
-        return answer.app_payload
+        reply = answer.app_payload
+        # an absent response reads as an empty one, and written back it would reset every setting it holds
+        if not isinstance(reply, admin_pb2.AdminMessage) or not reply.HasField(response):  # type: ignore[arg-type]
+            raise MeshInterfaceRequestError(_UNEXPECTED_ANSWER)
+        return reply
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _verifying() -> Iterator[None]:
+        """Say about a failed read of what the node stored that the change itself was sent."""
+        try:
+            yield
+        except MeshInterfaceRequestError as e:
+            msg = f"The node acknowledged the change, but it could not be verified: {e}"
+            raise MeshInterfaceRequestError(msg) from e
 
     async def _write_own(self, message: admin_pb2.AdminMessage) -> None:
         """Send a change to the own node; an acknowledgement alone does not prove that it was stored."""
@@ -2493,10 +2517,15 @@ class MeshInterface:
             msg = "The connection ended before the change was acknowledged"
             raise MeshInterfaceRequestError(msg)
 
-    async def _request_own_config(self, config_type: admin_pb2.AdminMessage.ConfigType.ValueType) -> config_pb2.Config:
+    async def _request_own_config(
+        self, config_type: admin_pb2.AdminMessage.ConfigType.ValueType, part: str
+    ) -> config_pb2.Config:
         """Read a part of the own node's settings and refresh the local copy with it."""
         # get_config_request holds an enum whose default, DEVICE_CONFIG, still has to be sent
-        config = (await self._request_own(admin_pb2.AdminMessage(get_config_request=config_type))).get_config_response
+        request = admin_pb2.AdminMessage(get_config_request=config_type)
+        config = (await self._request_own(request, "get_config_response")).get_config_response
+        if not config.HasField(part):  # type: ignore[arg-type]
+            raise MeshInterfaceRequestError(_UNEXPECTED_ANSWER)
         self._process_connected_node_config(config)
         return config
 
@@ -2509,10 +2538,19 @@ class MeshInterface:
         """
         config_type = admin_pb2.AdminMessage.ConfigType.DEVICE_CONFIG
         config = config_pb2.Config()
-        config.device.CopyFrom((await self._request_own_config(config_type)).device)
+        config.device.CopyFrom((await self._request_own_config(config_type, "device")).device)
         config.device.role = role
         await self._write_own(admin_pb2.AdminMessage(set_config=config))
-        stored = (await self._request_own_config(config_type)).device
+        with self._verifying():
+            stored = (await self._request_own_config(config_type, "device")).device
+        assert self._connected_node_info is not None  # noqa: S101  # the node just answered
+        node_id = self._connected_node_info.my_node_num
+        # the node does not announce the change to its own client, so mirror it in the local node database
+        user = self._node_database.get(node_id, {}).get("user")
+        if user:
+            others = {name: value for name, value in user.items() if name != "role"}
+            role_now = json_format.MessageToDict(mesh_pb2.User(role=stored.role))  # without the default role, CLIENT
+            await self._node_database_update(node_id, user={**others, **role_now})
         if stored.role != role:
             name = config_pb2.Config.DeviceConfig.Role.Name(stored.role)
             msg = f"The node did not store the role as requested, it is now {name}"
