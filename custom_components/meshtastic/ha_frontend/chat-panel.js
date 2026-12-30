@@ -2938,7 +2938,7 @@ class MeshtasticChatPanel extends HTMLElement {
           <div class="name">${escapeHtml(subject.long_name || info.user_id || "")}</div>
           <div class="subtitle">${escapeHtml(subject.short_name || "")} · ${escapeHtml(subject.user_id || "")}</div>
         </div>
-        ${data ? this._star(data, { canFavorite: gateway.can_favorite, large: true }) : ""}`;
+        ${data && !data.is_gateway ? this._star(data, { canFavorite: gateway.can_favorite, large: true }) : ""}`;
     }
 
     let body;
@@ -3155,7 +3155,7 @@ class MeshtasticChatPanel extends HTMLElement {
     ]);
 
     const security = this._section("Security", [
-      ["Favourite", yesNo(node.favorite)],
+      ["Favourite", node.is_gateway ? null : yesNo(node.favorite)],
       ["Public key", node.has_public_key ? "known – direct messages are end-to-end encrypted" : "not received yet"],
       ["Ignored", node.ignored ? "yes" : null],
     ]);
