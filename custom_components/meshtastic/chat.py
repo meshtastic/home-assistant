@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import hashlib
 import math
 import secrets
@@ -61,6 +62,7 @@ from .const import (
     CHAT_MAX_TEXT_BYTES,
     CHAT_POSITION_PRECISION_FULL,
     CHAT_REPLY_PREVIEW_CHARS,
+    CHAT_SETTINGS_TIMEOUT,
     CHAT_STORAGE_SAVE_DELAY,
     CHAT_STORAGE_VERSION,
     CHAT_TARGETS_TIMEOUT,
@@ -87,7 +89,7 @@ from .entity import GatewayChannelEntity, GatewayDirectMessageEntity
 from .field_metadata import node_role
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import AsyncIterator, Mapping
 
     from homeassistant.auth.models import User
     from homeassistant.config_entries import ConfigEntry
@@ -339,7 +341,19 @@ class MeshtasticChat:
         self._pending: set[asyncio.Task] = set()
         # held while a channel is checked and written, so a change cannot pass the check of one still being written
         self.channel_lock = asyncio.Lock()
-        self.settings_lock = asyncio.Lock()
+        self._settings_lock = asyncio.Lock()
+
+    @contextlib.asynccontextmanager
+    async def settings_change(self) -> AsyncIterator[None]:
+        """Change the gateway's settings one request at a time, giving up on a gateway that does not come back."""
+        try:
+            async with asyncio.timeout(CHAT_SETTINGS_TIMEOUT) as limit, self._settings_lock:
+                yield
+        except TimeoutError as e:
+            if not limit.expired():
+                raise
+            msg = "The gateway did not answer in time. The change may still have been made."
+            raise TimeoutError(msg) from e
 
     @property
     def requires_admin(self) -> bool:
@@ -1645,7 +1659,7 @@ async def websocket_chat_gateway_lora(
     if (chat := _get_chat(hass, connection, msg)) is None:
         return
     try:
-        async with chat.settings_lock:
+        async with chat.settings_change():
             await chat.async_set_lora(
                 region=msg.get("region"),
                 modem_preset=msg.get("modem_preset"),
