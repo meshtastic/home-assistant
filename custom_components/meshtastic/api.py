@@ -1074,6 +1074,13 @@ class MeshtasticApiClient:
         except MeshtasticError as e:
             raise self._request_failed(e) from e
 
+    async def async_set_ignored(self, node: int, *, ignored: bool) -> None:
+        """Let the gateway ignore a node, or stop ignoring it."""
+        try:
+            await self._interface.set_ignored_node(node, ignored=ignored)
+        except MeshtasticError as e:
+            raise self._request_failed(e) from e
+
     async def async_read_channel(self, index: int) -> None:
         """Read a channel from the gateway again, as another client may have changed it since."""
         try:
