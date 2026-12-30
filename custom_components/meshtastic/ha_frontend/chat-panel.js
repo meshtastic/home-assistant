@@ -1002,7 +1002,7 @@ class MeshtasticChatPanel extends HTMLElement {
       : 'title="Favourite on the gateway"';
     return `<span class="star ${node.favorite ? "on" : ""} ${large ? "large" : ""}" ${interactive} aria-label="${escapeHtml(
       node.favorite ? "Favourite" : label
-    )}">${node.favorite ? "★" : "☆"}</span>`;
+    )}"><ha-icon icon="${node.favorite ? "mdi:star" : "mdi:star-outline"}"></ha-icon></span>`;
   }
 
   // like the star: shown while pointing at the node, and always when it is on

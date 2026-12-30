@@ -235,29 +235,26 @@ button { font: inherit; color: inherit; }
 }
 .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--primary-color); flex-shrink: 0; }
 
-.star {
+/* the marks of a node: same size and box, so that they line up with each other and with the name */
+.star, .ignore-mark {
+  --mdc-icon-size: 18px;
+  display: inline-flex;
+  align-self: center;
   flex-shrink: 0;
-  font-size: 16px;
-  line-height: 1;
   color: var(--secondary-text-color);
   opacity: 0;
 }
 .star.on { color: var(--warning-color, #ffa600); opacity: 1; }
-.star[role=button] { cursor: pointer; border-radius: 50%; padding: 2px 4px; }
-.star[role=button]:hover, .star[role=button]:focus-visible { opacity: 1; background: var(--secondary-background-color); outline: none; }
-.item:hover .star, .item:focus-within .star, .star.large { opacity: 1; }
-.star.large { font-size: 24px; padding: 6px 8px; }
-/* a touch screen has no hover to reveal the star, and needs more than the glyph to hit */
-@media (hover: none) { .star { opacity: 0.7; } .star.on { opacity: 1; } }
-@media (pointer: coarse) { .item .star[role=button] { font-size: 20px; padding: 8px 10px; margin: -8px -4px; } }
-
-.ignore-mark { --mdc-icon-size: 16px; display: inline-flex; align-self: center; flex-shrink: 0; color: var(--secondary-text-color); opacity: 0; }
 .ignore-mark.on { color: var(--error-color, #db4437); opacity: 1; }
-.ignore-mark[role=button] { cursor: pointer; border-radius: 50%; padding: 2px; }
+.star[role=button], .ignore-mark[role=button] { cursor: pointer; border-radius: 50%; padding: 2px; margin: -2px 0; }
+.star[role=button]:hover, .star[role=button]:focus-visible,
 .ignore-mark[role=button]:hover, .ignore-mark[role=button]:focus-visible { opacity: 1; background: var(--secondary-background-color); outline: none; }
-.item:hover .ignore-mark, .item:focus-within .ignore-mark { opacity: 1; }
-/* a touch screen has no hover, and little room next to the name: ignore a node from its details there */
-@media (hover: none) { .item .ignore-mark:not(.on) { display: none; } }
+.item:hover .star, .item:focus-within .star, .item:hover .ignore-mark, .item:focus-within .ignore-mark, .star.large { opacity: 1; }
+.star.large, .star.large[role=button] { --mdc-icon-size: 24px; padding: 8px; margin: 0; }
+/* a touch screen has no hover to reveal the star, and needs more than the icon to hit; there is little room next to the
+   name, so a node is ignored from its details there */
+@media (hover: none) { .star { opacity: 0.7; } .star.on { opacity: 1; } .item .ignore-mark:not(.on) { display: none; } }
+@media (pointer: coarse) { .item .star[role=button], .item .ignore-mark[role=button] { --mdc-icon-size: 20px; padding: 8px; margin: -8px -4px; } }
 
 .avatar {
   width: 40px;
