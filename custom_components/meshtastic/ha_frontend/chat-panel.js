@@ -1670,6 +1670,13 @@ class MeshtasticChatPanel extends HTMLElement {
     return `<div class="hint" role="status">It is not known yet whether channel ${details.id} was created. You can try again in this slot: nothing is overwritten if it was.</div>`;
   }
 
+  // whether a creation without an answer worked: the slot now holds a channel with the name that was sent
+  _isCreatedAfterAll(details) {
+    if (!details || details.kind !== "new-channel" || !details.isUnconfirmed || !details.draft) return false;
+    const channel = this._triedSlotChannel(this._gateway(), details);
+    return !!channel && channel.name === details.draft.fields.name.trim();
+  }
+
   async _disableChannel() {
     const details = this._details;
     const gateway = this._gateway();
@@ -2299,8 +2306,8 @@ class MeshtasticChatPanel extends HTMLElement {
       else if (dataset.action === "open-conversation") this._selectConversation(dataset.conversation);
       else if (dataset.action === "open-node") this._openDetails("node", Number(dataset.node));
       else if (dataset.action === "open-channel") {
-        // the channel turned out to be created, or the user moved on to it
-        if (this._details?.kind === "new-channel") this._failedChannels.delete(this._details.entryId);
+        // the settings are kept unless the channel in the slot is the one they were sent for
+        if (this._isCreatedAfterAll(this._details)) this._failedChannels.delete(this._details.entryId);
         this._openDetails("channel", Number(dataset.index));
       }
       else if (dataset.action === "open-map") this._openFullMap(Number(dataset.node));
