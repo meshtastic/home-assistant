@@ -677,7 +677,8 @@ class MeshtasticChat:
             "role": node_role(user),
             "is_licensed": bool(user.get("isLicensed", False)),
             "has_public_key": bool(user.get("publicKey")),
-            "favorite": bool(node.get("isFavorite", False)),
+            # the firmware reports its own node as a favorite to every client (PhoneAPI.cpp), nobody chose it
+            "favorite": node_id != self.gateway_id and bool(node.get("isFavorite", False)),
             "ignored": bool(node.get("isIgnored", False)),
             "last_heard": node.get("lastHeard"),
             "hops_away": node.get("hopsAway"),

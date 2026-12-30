@@ -215,6 +215,7 @@ class FakeClient:
                 "num": GATEWAY,
                 "user": {"id": "!00004904", "longName": "Home Gateway", "shortName": "4904", "hwModel": "HELTEC_V3"},
                 "position": {"latitudeI": 470000000, "longitudeI": 80000000, "latitude": 47.0, "longitude": 8.0},
+                "isFavorite": True,  # the firmware says so of its own node
             },
             ANNA: {
                 "num": ANNA,
@@ -765,6 +766,7 @@ async def test_node_details(hass: HomeAssistant, chat_setup: ChatSetup) -> None:
 
     gateway = await chat.async_node_details(GATEWAY)
     assert gateway["is_gateway"] is True
+    assert gateway["favorite"] is False
     assert gateway["position"]["distance"] == 0
 
     with pytest.raises(vol.Invalid, match="Unknown node"):
