@@ -103,6 +103,7 @@ CHAT_TARGETS_TIMEOUT = 5
 CHAT_MAX_TEXT_BYTES = 200  # a Meshtastic text message, sender prefix included
 SEND_TEXT_TIMEOUT = 30  # seconds for the radio to take a text
 CHAT_ACK_TIMEOUT = 60  # seconds to wait for the mesh to acknowledge a message
+CHAT_SETTINGS_TIMEOUT = 120  # seconds for a change of the gateway's settings, with the wait for a gateway that is away
 CHAT_DEDUPLICATE_WINDOW = 25  # the gateway can report the same packet more than once
 CHAT_HISTORY_PAGE_SIZE = 100
 CHAT_SENT_BY_MAX_LENGTH = 64  # label of who sent a message on behalf of someone else

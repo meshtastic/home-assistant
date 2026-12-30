@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
@@ -151,3 +152,36 @@ async def test_gateways_keep_the_new_name_while_the_node_restarts(
     await ws.send_json({"id": 2, "type": "meshtastic/chat/gateways"})
     assert (await ws.receive_json())["result"][0]["gateway"]["long_name"] == "Roof"
     await async_unload_chat(hass, entry)
+
+
+async def test_a_gateway_that_stays_away_does_not_block_later_changes(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("custom_components.meshtastic.chat.CHAT_SETTINGS_TIMEOUT", 0.05)
+    client = FakeClient()
+
+    async def wait_for_the_gateway(*_args: Any, **_kwargs: Any) -> None:
+        await asyncio.Event().wait()
+
+    client.async_set_names = wait_for_the_gateway
+    entry = _make_entry(hass, client)
+    await async_setup_chat(hass, entry)
+    ws = await hass_ws_client(hass)
+    command = {"type": "meshtastic/chat/gateway/names", "entry_id": entry.entry_id, "long_name": "Roof"}
+    await ws.send_json({"id": 1, **command})
+    error = (await asyncio.wait_for(ws.receive_json(), 5))["error"]
+    assert error["message"] == "The gateway did not answer in time. The change may still have been made."
+
+    client.async_set_names = AsyncMock()
+    await ws.send_json({"id": 2, **command})
+    assert (await asyncio.wait_for(ws.receive_json(), 5))["success"]
+    await async_unload_chat(hass, entry)
+
+
+async def test_write_names_clears_flags_the_node_no_longer_has() -> None:
+    radio = Radio()
+    radio.owner.is_licensed = False
+    interface = _interface(radio)
+    interface._node_database[GATEWAY]["user"]["isLicensed"] = True
+    await interface.write_names(long_name="Roof")
+    assert "isLicensed" not in interface.nodes()[GATEWAY]["user"]

@@ -2517,7 +2517,10 @@ class MeshInterface:
         assert self._connected_node_info is not None  # noqa: S101  # the node just answered
         node_id = self._connected_node_info.my_node_num
         # the node does not announce the change to its own client, so mirror it in the local node database
-        known = self._node_database.get(node_id, {}).get("user", {})
+        # the flags the message also sets are absent from the stored user while they are off
+        flags = ("isLicensed", "isUnmessagable")
+        user_now = self._node_database.get(node_id, {}).get("user", {})
+        known = {name: value for name, value in user_now.items() if name not in flags}
         await self._node_database_update(node_id, user={**known, **json_format.MessageToDict(stored)})
         if (stored.long_name, stored.short_name) != (user.long_name, user.short_name):
             msg = f'The node did not store the names as requested, it is now "{stored.long_name}" ({stored.short_name})'
