@@ -79,6 +79,8 @@ class FakeClient:
         self.send_error: Exception | None = None
         self.favorites: set[int] = {ANNA}
         self.favorite_calls: list[tuple[int, bool]] = []
+        self.ignored: set[int] = set()
+        self.ignored_calls: list[tuple[int, bool]] = []
         self.requests: list[tuple[str, int, str | None]] = []
         self.request_error: Exception | None = None
         self.channels: dict[int, dict[str, Any]] = {
@@ -233,6 +235,7 @@ class FakeClient:
                 "hopsAway": 1,
                 "snr": 6.5,
                 "isFavorite": ANNA in self.favorites,
+                "isIgnored": ANNA in self.ignored,
                 "deviceMetrics": {"batteryLevel": 81, "voltage": 3.9, "channelUtilization": 4.2, "uptimeSeconds": 3600},
                 "position": {
                     "latitudeI": 470100000,
@@ -265,6 +268,15 @@ class FakeClient:
             self.favorites.add(node)
         else:
             self.favorites.discard(node)
+
+    async def async_set_ignored(self, node: int, *, ignored: bool) -> None:
+        self.ignored_calls.append((node, ignored))
+        if isinstance(self.request_error, Exception):
+            raise self.request_error
+        if ignored:
+            self.ignored.add(node)
+        else:
+            self.ignored.discard(node)
 
     async def request_telemetry(self, node: int, telemetry_type: Any) -> dict[str, Any]:
         self.requests.append(("telemetry", node, str(telemetry_type)))
@@ -957,6 +969,75 @@ async def test_websocket_favorite_requires_admin(
     assert response["error"]["code"] == "unauthorized"
     assert client.favorite_calls == []
     await async_unload_chat(hass, entry)
+
+
+async def test_websocket_ignore(hass: HomeAssistant, hass_ws_client: WebSocketGenerator, chat_setup: ChatSetup) -> None:
+    entry, _, client = chat_setup
+    ws = await hass_ws_client(hass)
+
+    async def ignore(node_id: int, *, ignored: bool) -> dict[str, Any]:
+        await ws.send_json_auto_id(
+            {"type": "meshtastic/chat/ignore", "entry_id": entry.entry_id, "node_id": node_id, "ignored": ignored}
+        )
+        return await ws.receive_json()
+
+    async def shown() -> tuple[bool, bool]:
+        await ws.send_json_auto_id({"type": "meshtastic/chat/gateways"})
+        gateway = (await ws.receive_json())["result"][0]
+        assert gateway["can_ignore"] is True
+        await ws.send_json_auto_id({"type": "meshtastic/chat/node", "entry_id": entry.entry_id, "node_id": ANNA})
+        return gateway["nodes"][0]["ignored"], (await ws.receive_json())["result"]["ignored"]
+
+    assert await shown() == (False, False)
+    assert (await ignore(ANNA, ignored=True))["result"] == {"node_id": ANNA, "ignored": True}
+    assert await shown() == (True, True)
+    assert (await ignore(ANNA, ignored=False))["success"]
+    assert await shown() == (False, False)
+    assert client.ignored_calls == [(ANNA, True), (ANNA, False)]
+
+    client.request_error = MeshtasticApiClientError("No acknowledgement received")
+    assert (await ignore(ANNA, ignored=True))["error"]["message"] == "No acknowledgement received"
+    assert await shown() == (False, False)
+
+    # the gateway itself, and a node it does not know: firmware would acknowledge that and do nothing
+    client.ignored_calls.clear()
+    for node_id in (GATEWAY, 12345):
+        assert (await ignore(node_id, ignored=True))["error"]["code"] == "invalid_format"
+    assert client.ignored_calls == []
+
+
+async def test_websocket_ignore_requires_admin(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, hass_read_only_access_token: str
+) -> None:
+    client = FakeClient()
+    entry = _make_entry(hass, client, require_admin=False)
+    await async_setup_chat(hass, entry)
+    ws = await hass_ws_client(hass, hass_read_only_access_token)
+
+    await ws.send_json({"id": 1, "type": "meshtastic/chat/gateways"})
+    assert (await ws.receive_json())["result"][0]["can_ignore"] is False
+
+    await ws.send_json(
+        {"id": 2, "type": "meshtastic/chat/ignore", "entry_id": entry.entry_id, "node_id": ANNA, "ignored": True}
+    )
+    assert (await ws.receive_json())["error"]["code"] == "unauthorized"
+    assert client.ignored_calls == []
+    await async_unload_chat(hass, entry)
+
+
+async def test_interface_set_ignored_node() -> None:
+    interface = MeshInterface(connection=MagicMock())
+    interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY)
+    interface._node_database[ANNA] = {"num": ANNA, "user": {"id": "!a1b2c3d4"}}
+    interface.send_admin_message_await_response = AsyncMock()
+
+    for ignored, field in ((True, "set_ignored_node"), (False, "remove_ignored_node")):
+        await interface.set_ignored_node(ANNA, ignored=ignored)
+        call = interface.send_admin_message_await_response.call_args
+        assert (call.kwargs["node"], call.kwargs["expect_response"]) == (None, False)
+        assert call.kwargs["message"].WhichOneof("payload_variant") == field
+        assert getattr(call.kwargs["message"], field) == ANNA
+        assert interface.nodes()[ANNA]["isIgnored"] is ignored
 
 
 async def test_interface_set_favorite_node() -> None:

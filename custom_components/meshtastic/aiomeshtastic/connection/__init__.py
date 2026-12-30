@@ -343,6 +343,7 @@ class ClientApiConnection:
         ack_callback: Callable[[Packet[mesh_pb2.Routing]], Awaitable[None]] | None = None,
         ack_from: int | None = None,
         response_callback: Callable[[Packet], Awaitable[None]] | None = None,
+        notification_callback: Callable[[mesh_pb2.ClientNotification], None] | None = None,
     ) -> Packet | None:
         """
         Send a packet, and with ``ack`` or ``want_response`` wait for the answer to it.
@@ -350,6 +351,8 @@ class ClientApiConnection:
         With ``ack_from`` only that node can acknowledge it. The radio also acknowledges a packet itself, once it
         hears another node repeat it. An answer is an acknowledgement too: the radio reports no other one after it.
         An error ends the wait whoever reports it.
+
+        ``notification_callback`` gets the notifications the radio sends to its user until the answer arrives.
         """
         mesh_packet = mesh_pb2.MeshPacket()
         if channel_index is not None:
@@ -391,7 +394,15 @@ class ClientApiConnection:
             ack_callback=ack_callback,
             ack_from=ack_from,
             response_callback=response_callback,
+            notification_callback=notification_callback,
         )
+
+    @staticmethod
+    def _pass_notification(
+        from_radio: mesh_pb2.FromRadio, callback: Callable[[mesh_pb2.ClientNotification], None] | None
+    ) -> None:
+        if callback is not None and from_radio.HasField("clientNotification"):
+            callback(from_radio.clientNotification)
 
     async def _send_await_response(  # noqa: PLR0913
         self,
@@ -402,6 +413,7 @@ class ClientApiConnection:
         ack_callback: Callable[[Packet[mesh_pb2.Routing]], Awaitable[None]] | None = None,
         ack_from: int | None = None,
         response_callback: Callable[[Packet], Awaitable[None]] | None = None,
+        notification_callback: Callable[[mesh_pb2.ClientNotification], None] | None = None,
     ) -> Packet | None:
         ack_packet = None
         response_packet = None
@@ -415,6 +427,8 @@ class ClientApiConnection:
                     self._logger.debug("Out callback failed", exc_info=True)
 
         async for from_radio in self.listen(on_start=on_start(), queue_size=0):
+            # in the order the radio sent them, so a notification is known before the answer that follows it
+            self._pass_notification(from_radio, notification_callback)
             packet: Packet[Any] = Packet(from_radio)
             if packet.data is None or packet.data.request_id != to_radio.packet.id:
                 continue
