@@ -2478,6 +2478,46 @@ class MeshInterface:
 
         await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
 
+    async def _request_own(self, message: admin_pb2.AdminMessage) -> admin_pb2.AdminMessage:
+        """Ask the own node for a setting; a connection that ended without an answer has not given one."""
+        answer = await self.send_admin_message_await_response(node=None, message=message)
+        if answer is None:
+            msg = "The connection ended before the node answered"
+            raise MeshInterfaceRequestError(msg)
+        return answer.app_payload
+
+    async def _write_own(self, message: admin_pb2.AdminMessage) -> None:
+        """Send a change to the own node; an acknowledgement alone does not prove that it was stored."""
+        answer = await self.send_admin_message_await_response(node=None, message=message, expect_response=False)
+        if answer is None:
+            msg = "The connection ended before the change was acknowledged"
+            raise MeshInterfaceRequestError(msg)
+
+    async def _request_own_config(self, config_type: admin_pb2.AdminMessage.ConfigType.ValueType) -> config_pb2.Config:
+        """Read a part of the own node's settings and refresh the local copy with it."""
+        # get_config_request holds an enum whose default, DEVICE_CONFIG, still has to be sent
+        config = (await self._request_own(admin_pb2.AdminMessage(get_config_request=config_type))).get_config_response
+        self._process_connected_node_config(config)
+        return config
+
+    async def write_role(self, role: config_pb2.Config.DeviceConfig.Role.ValueType) -> None:
+        """
+        Change the role of the own node, which restarts it.
+
+        ``AdminModule::handleSetConfig`` replaces the whole device config, so the change starts from the one the node
+        has now. It is read back, as the firmware can store another role than the requested one.
+        """
+        config_type = admin_pb2.AdminMessage.ConfigType.DEVICE_CONFIG
+        config = config_pb2.Config()
+        config.device.CopyFrom((await self._request_own_config(config_type)).device)
+        config.device.role = role
+        await self._write_own(admin_pb2.AdminMessage(set_config=config))
+        stored = (await self._request_own_config(config_type)).device
+        if stored.role != role:
+            name = config_pb2.Config.DeviceConfig.Role.Name(stored.role)
+            msg = f"The node did not store the role as requested, it is now {name}"
+            raise MeshInterfaceRequestError(msg)
+
     async def _write_remote_channel(
         self, channel: channel_pb2.Channel, node: int, admin_message: admin_pb2.AdminMessage
     ) -> channel_pb2.Channel:

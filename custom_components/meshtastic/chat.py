@@ -82,7 +82,7 @@ from .const import (
     MeshtasticDomainMessageLogEventData,
 )
 from .entity import GatewayChannelEntity, GatewayDirectMessageEntity
-from .field_metadata import node_role
+from .field_metadata import device_role_attributes, device_roles, node_role
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -306,6 +306,7 @@ class MeshtasticChat:
         self._pending: set[asyncio.Task] = set()
         # held while a channel is checked and written, so a change cannot pass the check of one still being written
         self.channel_lock = asyncio.Lock()
+        self.settings_lock = asyncio.Lock()
 
     @property
     def requires_admin(self) -> bool:
@@ -674,7 +675,9 @@ class MeshtasticChat:
         return {
             "firmware_version": metadata.get("firmwareVersion"),
             "hw_model": metadata.get("hwModel"),
-            "role": metadata.get("role") or local_config.get("device", {}).get("role"),
+            # the metadata is from the connect, the config also has a change made since
+            "role": local_config.get("device", {}).get("role") or metadata.get("role"),
+            "roles": [{"value": role, **device_role_attributes(role)} for role in device_roles()],
             "region": lora.get("region"),
             "modem_preset": lora.get("modemPreset"),
             "hop_limit": lora.get("hopLimit"),
@@ -745,6 +748,14 @@ class MeshtasticChat:
 
     async def async_set_favorite(self, node_id: int, *, favorite: bool) -> None:
         await self.entry.runtime_data.client.async_set_favorite(node_id, favorite=favorite)
+
+    async def async_set_role(self, role: str, *, user: User | None = None) -> None:
+        """Change the role of the connected node, which restarts it."""
+        if role not in device_roles():
+            msg = f"The role {role} can't be chosen"
+            raise vol.Invalid(msg)
+        await self.entry.runtime_data.client.async_set_role(role)
+        _LOGGER.info("Role of the node changed to %s by %s", role, user.name if user else "unknown")
 
     def node_activity(self, node_id: int) -> dict[str, Any]:
         """Count the stored messages from a node, in its direct messages and on the channels."""
@@ -1239,6 +1250,7 @@ def _async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_chat_channel)
     websocket_api.async_register_command(hass, websocket_chat_channel_set)
     websocket_api.async_register_command(hass, websocket_chat_map)
+    websocket_api.async_register_command(hass, websocket_chat_gateway_role)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "meshtastic/chat/gateways"})
@@ -1275,6 +1287,7 @@ async def websocket_chat_gateways(
                 "prefix": chat.prefix_for(connection.user),
                 "can_clear": connection.user.is_admin,
                 "can_favorite": connection.user.is_admin,
+                "can_edit_settings": connection.user.is_admin,
                 "can_manage_channels": chat.can_manage_channels(connection.user),
                 "conversations": chat.summaries(),
                 "history_size": chat.history_size,
@@ -1550,3 +1563,32 @@ async def websocket_chat_map(
         connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
         return
     connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "meshtastic/chat/gateway/role",
+        vol.Required("entry_id"): str,
+        vol.Required("role"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_chat_gateway_role(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    if (chat := _get_chat(hass, connection, msg)) is None:
+        return
+    try:
+        async with chat.settings_lock:
+            await chat.async_set_role(
+                msg["role"],
+                user=connection.user,
+            )
+    except vol.Invalid as e:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
+        return
+    except _REQUEST_ERRORS as e:
+        connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
+        return
+    connection.send_result(msg["id"])

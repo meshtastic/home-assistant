@@ -758,6 +758,9 @@ Assistant log with the user's name.
   section: Home Assistant entry, firmware, hardware, role, region, modem preset, hop limit, TX power, MQTT, and how
   many channels and nodes it has.
 
+- **Role of your gateway**: administrators can change the role of the connected node in its details, under *Settings*,
+  with the roles and descriptions of the Meshtastic apps. The node restarts to apply it.
+
 <p align="center"><img src="docs/mesh-chat/gateway.png" width="800" alt="The gateway's details with the gauges, and received messages with their signal under the text"></p>
 - **Map of the mesh**: the map button in the toolbar replaces the conversation with a full-size map of every node
   that reported a position, drawn with Home Assistant's map engine but the chat's own markers (short name on a

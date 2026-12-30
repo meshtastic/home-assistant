@@ -421,6 +421,38 @@ const prettyEnum = (value) => {
   return text.charAt(0).toUpperCase() + text.slice(1);
 };
 
+// the settings of the connected node that administrators can change, by the name of their command; `fields` is the form,
+// `read` returns the changed values and a line about each for the confirmation, or an error
+const GATEWAY_SETTINGS = {
+  role: {
+    label: "Role",
+    icon: "mdi:account-cog-outline",
+    hint: "The node restarts to apply its role.",
+    fields: ({ gateway_info: { role, roles } }) => `
+      <label>Role
+        <select name="role">${isSet(role) && !roles.some(({ value }) => value === role) ? `<option value="${escapeHtml(role)}" selected>${escapeHtml(prettyEnum(role))}</option>` : ""}${roles
+          .map(({ value, role_label: label }) => `<option value="${value}" ${value === role ? "selected" : ""}>${escapeHtml(label || prettyEnum(value))}</option>`)
+          .join("")}</select>
+      </label>
+      ${roles
+        .filter((choice) => choice.role_description)
+        .map(({ value, role_description: text }) => `<p class="hint" data-role="${value}" ${value === role ? "" : "hidden"}>${escapeHtml(text)}</p>`)
+        .join("")}`,
+    read: (field, { gateway_info: { role, roles } }) => {
+      const { value } = field("role");
+      if (value === role) return { lines: [] };
+      const label = (name) => roles.find((choice) => choice.value === name)?.role_label || prettyEnum(name);
+      return {
+        values: { role: value },
+        lines: [`role: ${isSet(role) ? `${label(role)} → ` : ""}${label(value)}`],
+        warning: ["ROUTER", "ROUTER_LATE"].includes(value)
+          ? "This role is for nodes in an exceptionally good position. Elsewhere it makes the mesh worse for everyone, see meshtastic.org/blog/choosing-the-right-device-role."
+          : "",
+      };
+    },
+  },
+};
+
 // "HELTEC_V3" -> "Heltec V3", "T_ECHO" -> "T Echo", "RAK4631" stays
 const prettyModel = (value) =>
   /^\d+$/.test(String(value ?? ""))
@@ -708,7 +740,7 @@ class MeshtasticChatPanel extends HTMLElement {
       if (load < this._loadShown) return;
       this._loadShown = load;
       this._loadError = errorText(err);
-      if (keepOnError || this._detailsEl.querySelector("form.channel-form")) {
+      if (keepOnError || this._detailsEl.querySelector("form.edit-form")) {
         for (const gateway of this._gateways) gateway.targets_loaded = false;
         window.clearTimeout(this._retryTimer);
         if (this.isConnected) this._retryTimer = window.setTimeout(() => this._loadGateways(), TARGET_RETRY_MS);
@@ -736,6 +768,7 @@ class MeshtasticChatPanel extends HTMLElement {
     }
     this._render({ keepScroll: shown === `${this._entryId}|${this._conversation}` });
     if (this._mapView) this._refreshFullMap();
+    this._refreshOutdatedDetails();
   }
 
   _subscribe() {
@@ -2290,6 +2323,7 @@ class MeshtasticChatPanel extends HTMLElement {
       else if (dataset.action === "open-map") this._openFullMap(Number(dataset.node));
       else if (dataset.action === "copy") this._copyText(dataset.text);
       else if (dataset.action === "disable-channel") this._disableChannel();
+      else if (dataset.action === "edit-settings") this._editSettings(dataset.settings);
     });
     this._detailsEl.addEventListener("editable-location-clicked", (ev) => this._onMapLocationClicked(ev));
     this._detailsEl.addEventListener("hass-more-info", (ev) => {
@@ -2300,10 +2334,11 @@ class MeshtasticChatPanel extends HTMLElement {
       this._openDetails("node", Number(entityId.slice(MAP_ENTITY_PREFIX.length)));
     });
     this._detailsEl.addEventListener("submit", (ev) => {
-      const form = ev.target.closest("form.channel-form");
+      const form = ev.target.closest("form.edit-form");
       if (!form) return;
       ev.preventDefault();
-      this._saveChannel(form);
+      if (form.matches(".settings-form")) this._saveSettings(form);
+      else this._saveChannel(form);
     });
     this._detailsEl.addEventListener("keydown", (ev) => {
       if ((ev.key === "Enter" || ev.key === " ") && ev.target.closest("[data-action=favorite]")) {
@@ -2313,6 +2348,7 @@ class MeshtasticChatPanel extends HTMLElement {
     });
     this._detailsEl.addEventListener("change", (ev) => {
       if (ev.target.matches("select.telemetry-type")) this._telemetryType = ev.target.value;
+      if (ev.target.matches("select[name=role]")) this._showRoleHint(ev.target.form);
       if (ev.target.matches("select[name=key]")) {
         const custom = this._formField(ev.target.form, "custom_key");
         custom.hidden = ev.target.value !== "custom";
@@ -2882,6 +2918,8 @@ class MeshtasticChatPanel extends HTMLElement {
     // the periodic gateway refresh re-renders the pane; keep what the user typed into a channel form
     const previousForm = el.querySelector("form.channel-form");
     const draft = previousForm ? this._channelFormDraft(previousForm) : null;
+    const previousSettings = el.querySelector("form.settings-form");
+    const settingsDraft = previousSettings ? this._channelFormDraft(previousSettings) : null;
 
     el.hidden = false;
     el.innerHTML = `
@@ -2897,6 +2935,11 @@ class MeshtasticChatPanel extends HTMLElement {
     this._detailsErrorEl = el.querySelector(".error");
     const form = el.querySelector("form.channel-form");
     if (form && draft && draft.index === form.dataset.index) this._restoreChannelFormDraft(form, draft);
+    const settingsForm = el.querySelector("form.settings-form");
+    if (settingsForm && settingsDraft && previousSettings.dataset.settings === settingsForm.dataset.settings) {
+      this._restoreChannelFormDraft(settingsForm, settingsDraft);
+      this._showRoleHint(settingsForm);
+    }
     const slot = form && details.kind === "new-channel" ? this._formField(form, "index") : null;
     if (slot && slot.value) {
       details.id = Number(slot.value);
@@ -2919,6 +2962,97 @@ class MeshtasticChatPanel extends HTMLElement {
       <dl class="kv">${items
         .map(([key, value, raw]) => `<dt>${escapeHtml(key)}</dt><dd>${raw ? value : escapeHtml(value)}</dd>`)
         .join("")}</dl>`;
+  }
+
+  _gatewaySettings(node, details) {
+    if (!node.gateway_info || !this._gateway()?.can_edit_settings) return "";
+    const setting = GATEWAY_SETTINGS[details.editing];
+    if (!setting) {
+      const buttons = Object.entries(GATEWAY_SETTINGS).map(
+        ([name, { icon, label }]) =>
+          `<button type="button" class="chip-button" data-action="edit-settings" data-settings="${name}"><ha-icon icon="${icon}"></ha-icon>${label}</button>`
+      );
+      return `<h3>Settings</h3><div class="actions">${buttons.join("")}</div>`;
+    }
+    return `
+      <h3>${setting.label}</h3>
+      <form class="settings-form edit-form" data-settings="${details.editing}">
+        <fieldset ${details.busy ? "disabled" : ""}>
+          ${setting.fields(node)}
+          <div class="actions">
+            <button type="submit" class="chip-button primary"><ha-icon icon="mdi:content-save-outline"></ha-icon>${details.busy ? "Saving…" : "Save changes"}</button>
+            <button type="button" class="chip-button" data-action="edit-settings"><ha-icon icon="mdi:close"></ha-icon>Cancel</button>
+          </div>
+        </fieldset>
+        <p class="hint">${setting.hint}</p>
+      </form>`;
+  }
+
+  _showRoleHint(form) {
+    const role = this._formField(form, "role")?.value;
+    form.querySelectorAll("[data-role]").forEach((hint) => (hint.hidden = hint.dataset.role !== role));
+  }
+
+  _editSettings(name) {
+    if (!this._details || this._details.busy) return;
+    this._details.editing = name || null;
+    this._renderDetails();
+    this._detailsEl.querySelector("form.settings-form :is(input, select)")?.focus();
+  }
+
+  async _saveSettings(form) {
+    const details = this._details;
+    const gateway = this._gateway();
+    if (!details || !details.data || !gateway || details.busy) return;
+    const name = form.dataset.settings;
+    const { values, lines, error, warning } = GATEWAY_SETTINGS[name].read((field) => this._formField(form, field), details.data);
+    const problem = this._gatewayNotice(gateway) || error || (lines.length ? "" : "Nothing changed");
+    if (problem) {
+      this._showError(problem);
+      return;
+    }
+    const prompt = `Save these changes to ${gateway.gateway.long_name || gateway.title}?\n\n${lines.map((line) => `• ${line}`).join("\n")}`;
+    // eslint-disable-next-line no-alert
+    if (!window.confirm(warning ? `${prompt}\n\n${warning}` : prompt)) return;
+    details.busy = "settings";
+    this._renderDetails();
+    let failure = null;
+    try {
+      await this._hass.callWS({ type: `meshtastic/chat/gateway/${name}`, entry_id: gateway.entry_id, ...values });
+      details.editing = null;
+    } catch (err) {
+      failure = errorText(err);
+    }
+    // read the node after a failure as well: it can have stored a part of the change
+    try {
+      details.data = await this._hass.callWS({ type: "meshtastic/chat/node", entry_id: gateway.entry_id, node_id: details.id });
+    } catch {
+      // the node may be restarting; the pane keeps what it showed until the node is back
+      details.outdated = true;
+    }
+    await this._loadGateways({ keepOnError: true });
+    details.busy = null;
+    if (this._details !== details) return;
+    this._renderDetails();
+    if (failure) this._showError(failure);
+    this._refreshOutdatedDetails();
+  }
+
+  // reads the node again after a change whose result could not be read; a failure waits for the next load
+  async _refreshOutdatedDetails() {
+    const details = this._details;
+    const gateway = this._gateway();
+    if (!details || !details.outdated || details.busy || !gateway || this._gatewayNotice(gateway)) return;
+    try {
+      details.data = await this._hass.callWS({ type: "meshtastic/chat/node", entry_id: details.entryId, node_id: details.id });
+    } catch {
+      return;
+    }
+    details.outdated = false;
+    if (this._details !== details) return;
+    const error = this._detailsErrorEl && !this._detailsErrorEl.hidden ? this._detailsErrorEl.textContent : null;
+    this._renderDetails();
+    if (error) this._showError(error);
   }
 
   _nodeDetailsBody(node, details) {
@@ -3043,7 +3177,7 @@ class MeshtasticChatPanel extends HTMLElement {
       <p class="hint">Requests go over the mesh and can take up to a minute; the reply updates the values above.</p>
       ${["telemetry", "position", "traceroute"].map((key) => this._requestResult(key, details.results[key], node)).join("")}`;
 
-    return gauges + identity + gatewaySection + radio + messages + metrics + position + security + homeAssistant + actions;
+    return gauges + identity + gatewaySection + this._gatewaySettings(node, details) + radio + messages + metrics + position + security + homeAssistant + actions;
   }
 
   // the markers of the details map: the node itself and, for other nodes, the gateway to show the distance
@@ -3198,7 +3332,7 @@ class MeshtasticChatPanel extends HTMLElement {
          <input name="custom_key" placeholder="Key in base64 (16 or 32 bytes)" aria-label="Key in base64" hidden ${busy ? "disabled" : ""}>`;
     return `
       <h3>${creating ? "Settings" : "Edit channel"}</h3>
-      <form class="channel-form" data-index="${creating ? details.id : channel.index}">
+      <form class="channel-form edit-form" data-index="${creating ? details.id : channel.index}">
         ${indexField}
         <label>Name
           <input name="name" maxlength="${gateway.channel_name_max_bytes}" value="${escapeHtml(creating ? "" : channel.settings_name || "")}" placeholder="${
