@@ -1076,7 +1076,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!canIgnore && !node.ignored) return "";
     const label = node.ignored ? "Ignored – click to stop ignoring this node" : "Ignore this node";
     const interactive = canIgnore
-      ? `data-action="ignore" data-node="${node.num}" role="button" tabindex="0" title="${label}" aria-label="${label}"`
+      ? `data-action="ignore" data-node="${node.num}" data-ignored="${!node.ignored}" role="button" tabindex="0" title="${label}" aria-label="${label}"`
       : 'role="img" title="Ignored by the gateway" aria-label="Ignored"';
     return `<span class="ignore-mark ${node.ignored ? "on" : ""}" ${interactive}><ha-icon icon="mdi:cancel"></ha-icon></span>`;
   }
@@ -1084,7 +1084,7 @@ class MeshtasticChatPanel extends HTMLElement {
   _ignoreButton(node, { canIgnore, busy }) {
     if (!canIgnore || node.is_gateway) return "";
     const label = node.ignored ? "Stop ignoring this node" : "Ignore this node";
-    return `<button class="icon-button ignore ${node.ignored ? "on" : ""}" data-action="ignore" data-node="${node.num}" aria-pressed="${!!node.ignored}" aria-label="${label}" title="${label}" ${busy ? "disabled" : ""}>
+    return `<button class="icon-button ignore ${node.ignored ? "on" : ""}" data-action="ignore" data-node="${node.num}" data-ignored="${!node.ignored}" aria-pressed="${!!node.ignored}" aria-label="${label}" title="${label}" ${busy ? "disabled" : ""}>
       <ha-icon icon="mdi:cancel"></ha-icon>
     </button>`;
   }
@@ -1312,7 +1312,7 @@ class MeshtasticChatPanel extends HTMLElement {
   }
 
   // not shown before the gateway has confirmed it: the node must not look ignored while its messages still come in
-  async _toggleIgnored(num) {
+  async _setIgnored(num, ignored) {
     const gateway = this._gateway();
     const key = gateway && `${gateway.entry_id}|${num}`;
     if (!gateway || !gateway.can_ignore || this._ignoring.has(key)) return;
@@ -1325,7 +1325,6 @@ class MeshtasticChatPanel extends HTMLElement {
     };
     const [subject] = shown();
     if (!subject) return;
-    const ignored = !subject.ignored;
     const name = subject.long_name;
     const gatewayName = gateway.gateway.long_name || gateway.title;
     const prompt = ignored
@@ -1344,7 +1343,20 @@ class MeshtasticChatPanel extends HTMLElement {
     }
     this._ignoring.delete(key);
     this._render({ keepScroll: true });
-    if (error) this._showError(error);
+    if (error) {
+      this._showError(error);
+      return;
+    }
+    // the gateway also deleted what it knew about the node, such as its position and maybe its key
+    const details = this._details;
+    const isOpen = details && details.kind === "node" && details.id === num && details.entryId === gateway.entry_id;
+    const [node] = await Promise.all([
+      isOpen ? this._hass.callWS({ type: "meshtastic/chat/node", entry_id: gateway.entry_id, node_id: num }).catch(() => null) : null,
+      this._loadGateways({ keepOnError: true }),
+    ]);
+    if (!node || this._details !== details) return;
+    details.data = node;
+    this._renderDetails();
   }
 
   _openDetailsFor(conversation) {
@@ -2300,7 +2312,7 @@ class MeshtasticChatPanel extends HTMLElement {
       if (ignore) {
         ev.preventDefault();
         ev.stopPropagation();
-        this._toggleIgnored(Number(ignore.dataset.node));
+        this._setIgnored(Number(ignore.dataset.node), ignore.dataset.ignored === "true");
         return;
       }
       const item = ev.target.closest("[data-conversation]");
@@ -2345,7 +2357,7 @@ class MeshtasticChatPanel extends HTMLElement {
       const { dataset } = action;
       if (dataset.action === "close-details") this._closeDetails();
       else if (dataset.action === "favorite") this._toggleFavorite(Number(dataset.node));
-      else if (dataset.action === "ignore") this._toggleIgnored(Number(dataset.node));
+      else if (dataset.action === "ignore") this._setIgnored(Number(dataset.node), dataset.ignored === "true");
       else if (dataset.action === "request") this._nodeRequest(dataset.request);
       else if (dataset.action === "navigate") this._navigate(dataset.href);
       else if (dataset.action === "more-info") this._moreInfo(dataset.entity);
@@ -2939,7 +2951,7 @@ class MeshtasticChatPanel extends HTMLElement {
           <div class="name">${escapeHtml(subject.long_name || info.user_id || "")}</div>
           <div class="subtitle">${escapeHtml(subject.short_name || "")} · ${escapeHtml(subject.user_id || "")}</div>
         </div>
-        ${data ? this._star(data, { canFavorite: gateway.can_favorite, large: true }) : ""}
+        ${data && !data.is_gateway ? this._star(data, { canFavorite: gateway.can_favorite, large: true }) : ""}
         ${data ? this._ignoreButton(data, { canIgnore: gateway.can_ignore, busy: this._ignoring.has(`${gateway.entry_id}|${details.id}`) }) : ""}`;
     }
 
@@ -3056,7 +3068,7 @@ class MeshtasticChatPanel extends HTMLElement {
     ]);
 
     const security = this._section("Security", [
-      ["Favourite", yesNo(node.favorite)],
+      ["Favourite", node.is_gateway ? null : yesNo(node.favorite)],
       ["Public key", node.has_public_key ? "known – direct messages are end-to-end encrypted" : "not received yet"],
       ["Ignored", node.ignored ? "yes" : null],
     ]);

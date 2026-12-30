@@ -451,6 +451,8 @@ class MeshInterface:
         self._restart_probe: asyncio.Task | None = None
         # when to check the connection, and the firmware timer that restart is on, if any
         self._restart_checks: list[tuple[float, str | None]] = []
+        self._notifications: list[str] | None = None  # the gateway's messages to the user while a write waits for them
+        self._ignore_lock = asyncio.Lock()
         self._restart_checks_changed = asyncio.Event()
 
         # MQTT client for persistent connection
@@ -1333,6 +1335,9 @@ class MeshInterface:
             self._connected_node_info = packet.my_info
         elif packet.HasField("metadata"):
             self._connected_node_metadata = packet.metadata
+        elif packet.HasField("clientNotification"):
+            if self._notifications is not None:
+                self._notifications.append(packet.clientNotification.message)
         elif packet.HasField("channel"):
             # replace by index: a bootstrap requested by another party (e.g. a TCP proxy client) resends all channels
             channels = self._connected_node_channels
@@ -2824,11 +2829,43 @@ class MeshInterface:
         else:
             admin_message.remove_ignored_node = node_id
 
-        await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
+        if node is not None:
+            await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
+            return
 
-        if node is None:
-            # the device does not announce the change, mirror it in the local copy of the node database
-            await self._node_database_update(node_id, isIgnored=ignored)
+        async with self._ignore_lock:
+            notifications: list[str] = []
+            self._notifications = notifications
+            try:
+                answer = await self.send_admin_message_await_response(
+                    node=None, message=admin_message, expect_response=False
+                )
+            finally:
+                self._notifications = None
+        if answer is None:
+            msg = "The connection ended before the gateway confirmed the change"
+            raise MeshInterfaceRequestError(msg)
+        # firmware 2.8 acknowledges a request it refuses, after a warning (``NodeDB::PROTECTED_CAP_WARN_FMT``)
+        refusal = f"Can't ignore 0x{node_id:08x}"
+        if refused := next((text for text in notifications if text.startswith(refusal)), None):
+            raise MeshInterfaceRequestError(refused)
+
+        # the device does not announce the change, mirror it in the local copy of the node database
+        if ignored:
+            self._forget_ignored_node_data(node_id)
+        await self._node_database_update(node_id, isIgnored=ignored)
+
+    def _forget_ignored_node_data(self, node_id: int) -> None:
+        """Drop what the firmware deletes about a node it starts to ignore (``AdminModule``, ``set_ignored_node``)."""
+        known = self._node_database.get(node_id)
+        if known is None:
+            return
+        for name in ("position", "deviceMetrics"):
+            known.pop(name, None)
+        if self._firmware_limits_precision():
+            known.pop("environmentMetrics", None)  # NodeDB::eraseNodeSatellites, which keeps the public key
+        elif "user" in known:
+            known["user"] = {name: value for name, value in known["user"].items() if name != "publicKey"}
 
     async def request_telemetry(
         self,
