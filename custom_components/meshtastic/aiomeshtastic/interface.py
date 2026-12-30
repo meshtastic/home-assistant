@@ -15,7 +15,7 @@ import itertools
 import random
 import time
 import zoneinfo
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from importlib import resources
@@ -337,13 +337,15 @@ class MeshInterface:
         self._connected_node_metadata: mesh_pb2.DeviceMetadata | None = None
         self._connected_node_channels: list[channel_pb2.Channel] | None = None
         self._channel_writes: dict[int, _ChannelWrite] = {}
+        self._channel_revisions: Counter[int] = Counter()
         # every write whose outcome is not known yet, by slot: a newer write replacing
         # the slot, or being refused, does not settle an earlier one still outstanding
         self._unresolved_channel_writes: dict[int, set[_ChannelWrite]] = {}
         # slots an acknowledged write left unconfirmed when its readback failed; texts on
-        # them are refused until an explicit read of the slot confirms what it holds. A
+        # them are refused until a read of the slot confirms what it holds. A
         # reconnect snapshot does not clear this: it can predate the queued write
         self._unconfirmed_channel_slots: set[int] = set()
+        self._channel_confirmations: dict[int, asyncio.Task[None]] = {}
         self._connected_node_queue_status: mesh_pb2.QueueStatus | None = None
         self._connected_node_local_config = localonly_pb2.LocalConfig()
         self._connected_node_module_config = localonly_pb2.LocalModuleConfig()
@@ -907,6 +909,8 @@ class MeshInterface:
                     await asyncio.sleep(_STARTUP_CONFIG_RETRY_S)
 
         self._add_background_task(get_config(), name="get-config")
+        for index in self._unconfirmed_channel_slots | set(self._unresolved_channel_writes):
+            self._start_channel_confirmation(index)
 
         if self._mqtt_proxy_enabled:
             self._add_background_task(self._init_mqtt_client(), name="init-mqtt-client")
@@ -2499,9 +2503,9 @@ class MeshInterface:
         not prove the change was accepted: a rejected write can still be acknowledged. An
         acknowledged change is read back and compared before it counts as saved, and only the
         readback enters the local copy. When the own node does not confirm the change, the channel
-        is read back too, and the change only fails if the node does not have it. Until the outcome
-        is known, texts wait that would go out on a channel the change replaces; if an acknowledged
-        write's readback fails, texts on the slot are refused until an explicit read confirms it.
+        is read back too, and the change only fails if the node does not have it. A readback without
+        an answer is repeated, in the background once the change has failed. Until the outcome is
+        known, texts wait that would go out on a channel the change replaces.
         """
         admin_message = admin_pb2.AdminMessage()
         admin_message.set_channel.CopyFrom(channel)
@@ -2514,14 +2518,13 @@ class MeshInterface:
         except (MeshRoutingError, MeshGatewayIdentityError):
             self._settle_channel_write(channel.index, write)
             self._resolve_channel_write(channel.index, write)
+            self._start_channel_confirmation(channel.index)
             raise
         except asyncio.CancelledError:
             self._start_channel_read_back(channel.index, write)
             raise
         except Exception:
-            read_back = self._start_channel_read_back(channel.index, write)
-            done, _ = await asyncio.wait([read_back], timeout=_CHANNEL_READ_TIMEOUT_S)
-            confirmed = read_back.result() if done and not read_back.cancelled() else None
+            confirmed = await self._wait_for_channel_read_back(channel.index, write)
             if confirmed is None:
                 raise
             is_stored = self._has_stored(channel, confirmed, before)
@@ -2550,17 +2553,7 @@ class MeshInterface:
             return settled
         # acknowledged: read the slot back before counting it saved, as the
         # acknowledgement can arrive even when the radio rejected the write
-        try:
-            stored = await self.request_channel(channel.index)
-        except BaseException:
-            # the slot may already hold the new channel while the local copy
-            # still names the old one, so refuse texts on it until an
-            # explicit read confirms what it holds; a newer change that has
-            # already confirmed the slot leaves nothing to refuse
-            if self._is_channel_write_unresolved(channel.index, write):
-                self._unconfirmed_channel_slots.add(channel.index)
-            self._settle_channel_write(channel.index, write)
-            raise
+        stored = await self._read_acknowledged_channel(channel.index, write)
         is_stored = self._has_stored(channel, stored, before, is_acknowledged=True)
         self._confirm_channel_write(channel.index, write, stored)
         if not is_stored:
@@ -2629,6 +2622,7 @@ class MeshInterface:
             replaces |= earlier.replaces
             earlier.is_superseded = True
             self._settle_channel_write(channel.index, earlier)
+        self._channel_revisions[channel.index] += 1
         write = self._channel_writes[channel.index] = _ChannelWrite(replaces)
         self._unresolved_channel_writes.setdefault(channel.index, set()).add(write)
         return write
@@ -2686,6 +2680,29 @@ class MeshInterface:
         """Read what a channel became, in a task of its own that also finishes when the change is cancelled."""
         return self._add_background_task(self._read_channel_back(index, write), name="channel-read-back")
 
+    async def _read_acknowledged_channel(self, index: int, write: _ChannelWrite) -> channel_pb2.Channel:
+        """Read an acknowledged change back; a read that fails is repeated like one after a lost confirmation."""
+        try:
+            async with asyncio.timeout(_CHANNEL_READ_TIMEOUT_S):
+                return await self.request_channel(index)
+        except asyncio.CancelledError:
+            self._start_channel_read_back(index, write)
+            raise
+        except Exception as err:
+            read_back = await self._wait_for_channel_read_back(index, write)
+            if read_back is not None:
+                return read_back
+            if isinstance(err, TimeoutError):
+                msg = f"Channel {index} could not be read back after the change"
+                raise MeshInterfaceRequestError(msg) from err
+            raise
+
+    async def _wait_for_channel_read_back(self, index: int, write: _ChannelWrite) -> channel_pb2.Channel | None:
+        """Read a channel back; without an answer in time, return None and go on reading in the background."""
+        read_back = self._start_channel_read_back(index, write)
+        done, _ = await asyncio.wait([read_back], timeout=_CHANNEL_READ_TIMEOUT_S)
+        return read_back.result() if done and not read_back.cancelled() else None
+
     async def _read_channel_back(self, index: int, write: _ChannelWrite) -> channel_pb2.Channel | None:
         """
         Read what a channel became after an unconfirmed change, until the radio answers.
@@ -2703,14 +2720,43 @@ class MeshInterface:
                 self._logger.debug("Could not read channel %s back, trying again", index, exc_info=True)
             if self._channel_writes.get(index) is not write:
                 return None
-            if self._connection.is_connected:
-                await asyncio.sleep(_CHANNEL_READ_RETRY_S)
-            else:
-                await self._reconnect_while_running()
+            await self._wait_before_channel_read()
             if self._channel_writes.get(index) is not write:
                 return None
         self._drop_channel_write(index)
         return None
+
+    async def _wait_before_channel_read(self) -> None:
+        if self._connection.is_connected:
+            await asyncio.sleep(_CHANNEL_READ_RETRY_S)
+        else:
+            await self._reconnect_while_running()
+
+    def _start_channel_confirmation(self, index: int) -> None:
+        """Read a slot that is still not confirmed after its changes ended, so that texts on it are sent again."""
+        if (running := self._channel_confirmations.get(index)) is None or running.done():
+            self._channel_confirmations[index] = self._add_background_task(
+                self._confirm_channel_slot(index), name="channel-confirmation"
+            )
+
+    async def _confirm_channel_slot(self, index: int) -> None:
+        """
+        Read a slot until the radio answers.
+
+        A change of the slot that is open reads it itself, and its outcome must not come from a read sent before it.
+        """
+        await self._connected_node_ready.wait()
+        while self.is_running and not self.identity_refused:
+            if (write := self._channel_writes.get(index)) is not None:
+                await write.settled.wait()
+            elif index in self._unconfirmed_channel_slots or index in self._unresolved_channel_writes:
+                try:
+                    await self.request_channel(index, timeout=_CHANNEL_READ_TIMEOUT_S)
+                except Exception:
+                    self._logger.debug("Could not read channel %s, trying again", index, exc_info=True)
+                    await self._wait_before_channel_read()
+            else:
+                return
 
     async def request_channel(
         self,
@@ -2722,9 +2768,11 @@ class MeshInterface:
         """
         Read a channel back from ``node`` (default: own node) and refresh the local copy.
 
-        The copy stays as it is when a change of the channel started meanwhile, as the answer can be from before it.
+        The copy stays as it is when a change of the channel started meanwhile, even one that is finished by now, as the
+        answer can be from before it.
         """
         write = self._channel_writes.get(index)
+        revision = self._channel_revisions[index]
         admin_message = admin_pb2.AdminMessage()
         admin_message.get_channel_request = index + 1
         response = await self.send_admin_message_await_response(node=node, message=admin_message, timeout=timeout)
@@ -2732,7 +2780,8 @@ class MeshInterface:
         if not response.app_payload.HasField("get_channel_response") or channel.index != index:
             msg = "Response did not identify the requested channel"
             raise MeshInterfaceRequestError(msg)
-        if node is None and self._channel_writes.get(index) is write:
+        is_current = self._channel_writes.get(index) is write and self._channel_revisions[index] == revision
+        if node is None and is_current:
             self._store_connected_node_channel(channel)
             self._resolve_channel_slot(index)
         return channel

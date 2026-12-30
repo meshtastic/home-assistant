@@ -156,7 +156,7 @@ Polling is only a fallback should the push mechanism stop working.
 Using notification platform and the generated `notify.mesh_*` entities is the recommended way to send messages to the mesh when you don't need control over all the details 
 (which gateway to use, acknowledgements, etc.)
 
-Messages travel as many hops as the gateway radio's own hop limit allows (in its LoRa settings, 3 by default). The `send_text`, `send_direct_message` and `broadcast_channel_message` actions take an optional `hop_limit` from 0 to 7 for that one message, for example one more than the hops a message took to arrive; leaving it out uses the radio's limit, and the radio's settings are not changed. A `hop_limit` of 0 reaches direct neighbours only and cannot be combined with requesting an acknowledgement, because the radio fills in its own limit for acknowledged messages.
+Messages travel as many hops as the gateway radio's own hop limit allows (in its LoRa settings, 3 by default). The `send_text`, `send_direct_message` and `broadcast_channel_message` actions take an optional `hop_limit`, a whole number from 0 to 7, for that one message, for example one more than the hops a message took to arrive; a fractional or boolean value is rejected rather than rounded. Leaving it out uses the radio's limit, and the radio's settings are not changed. A `hop_limit` of 0 reaches direct neighbours only and cannot be combined with requesting an acknowledgement, because the radio fills in its own limit for acknowledged messages.
 
 Depending on your needs, all nodes from the gateway's node database as well as the channels can be made available as notification targets.
 
@@ -746,8 +746,9 @@ channel list gets a **+** to create a channel in a free slot.
   settings; if the gateway rejects the write, the change is reported as failed.
 - If the gateway doesn't confirm a change, the channel is read again to see whether it was applied, which can take
   about 45 seconds. Until the outcome is known, messages for a channel that gets another name or key wait, and they
-  fail if that takes too long. They are not sent if the channel was replaced. If an acknowledged change cannot be
-  read back, messages on that slot are refused until a read confirms which channel it holds.
+  fail if that takes too long. They are not sent if the channel was replaced. The same happens when the gateway
+  confirms a change but doesn't answer the read after it. The channel is read until the gateway answers. After a
+  restart of the gateway, messages on that channel are refused until then.
 - The primary channel can be renamed and its flags changed, but its key and role stay as they are: a wrong primary
   key cuts the gateway off the mesh, so that change is left to the Meshtastic app on the device.
 - Share: the QR code and link contain the channel settings including the key, in the same format the Meshtastic

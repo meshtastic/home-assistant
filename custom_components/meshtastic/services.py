@@ -67,8 +67,30 @@ from .renumber import gateway_entity_nums, known_gateway_node_num
 # a mesh packet id is never 0; 0 in the protobuf means "not a reply", so it would send a plain message or a reaction to
 # no message
 _REPLY_ID_SCHEMA = vol.All(vol.Coerce(int), vol.Range(min=1))
+
+
+def _validate_hop_limit(value: Any) -> int:
+    # converting first would silently turn -0.5 into 0, 7.9 into 7 and true into 1, sending with a
+    # different limit than the automation asked for; a boolean is an int subclass, so it goes first
+    msg = "hop_limit must be a whole number from 0 to 7"
+    if isinstance(value, bool):
+        raise vol.Invalid(msg)
+    if isinstance(value, float):
+        if not value.is_integer():
+            raise vol.Invalid(msg)
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            raise vol.Invalid(msg) from None
+    if isinstance(value, int):
+        return value
+    raise vol.Invalid(msg)
+
+
 # the firmware hop limit is three bits, so 7 is the most a message can ask for
-_HOP_LIMIT_SCHEMA = vol.All(vol.Coerce(int), vol.Range(min=0, max=7))
+_HOP_LIMIT_SCHEMA = vol.All(_validate_hop_limit, vol.Range(min=0, max=7))
 
 
 def _validate_hop_limit_ack(data: dict[str, Any]) -> dict[str, Any]:

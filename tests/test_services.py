@@ -126,3 +126,36 @@ def test_the_send_actions_refuse_a_hop_limit_outside_the_firmware_range(
 ) -> None:
     with pytest.raises(vol.Invalid):
         schema({**data, "hop_limit": hop_limit})
+
+
+@pytest.mark.parametrize(
+    ("schema", "data"),
+    [
+        (services.SERVICE_SEND_TEXT_SCHEMA, {"text": "hi"}),
+        (services.SERVICE_SEND_DIRECT_MESSAGE_SCHEMA, {"to": "device", "message": "hi"}),
+        (services.SERVICE_BROADCAST_CHANNEL_MESSAGE_SCHEMA, {"channel": "entity", "message": "hi"}),
+    ],
+)
+@pytest.mark.parametrize("hop_limit", [-0.5, 7.9, 0.9, True, False])
+def test_the_send_actions_refuse_a_fractional_or_boolean_hop_limit(
+    schema: vol.Schema, data: dict[str, Any], hop_limit: Any
+) -> None:
+    """A fraction or boolean must not silently become a different whole hop limit."""
+    with pytest.raises(vol.Invalid, match="hop_limit must be a whole number"):
+        schema({**data, "hop_limit": hop_limit, "ack": False})
+
+
+@pytest.mark.parametrize(
+    ("schema", "data"),
+    [
+        (services.SERVICE_SEND_TEXT_SCHEMA, {"text": "hi"}),
+        (services.SERVICE_SEND_DIRECT_MESSAGE_SCHEMA, {"to": "device", "message": "hi"}),
+        (services.SERVICE_BROADCAST_CHANNEL_MESSAGE_SCHEMA, {"channel": "entity", "message": "hi"}),
+    ],
+)
+@pytest.mark.parametrize(("hop_limit", "accepted"), [("3", 3), (0, 0), (7, 7), (3.0, 3)])
+def test_the_send_actions_accept_a_whole_hop_limit(
+    schema: vol.Schema, data: dict[str, Any], hop_limit: str | float, accepted: int
+) -> None:
+    """Whole numbers, including integer strings from templates, keep working."""
+    assert schema({**data, "hop_limit": hop_limit, "ack": False})["hop_limit"] == accepted
