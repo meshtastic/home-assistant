@@ -597,7 +597,7 @@ const NODE_SORTS = {
   name: { label: "Name", short: "Name", compare: (a, b) => String(a.long_name).localeCompare(String(b.long_name)) },
 };
 
-// which nodes a section shows
+// which nodes a section shows; ignored nodes only appear under their own choice, favourites among them included
 const heardWithin = (seconds) => (n) => lastHeard(n) >= Date.now() / 1000 - seconds;
 const NODE_FILTERS = {
   all: { label: "All nodes", short: "All", test: () => true },
@@ -605,6 +605,7 @@ const NODE_FILTERS = {
   day: { label: "Heard in the last 24 hours", short: "Last 24 h", test: heardWithin(86400) },
   direct: { label: "Direct, no hops", short: "Direct", test: (n) => n.hops_away === 0 },
   messages: { label: "With messages", short: "Messages", test: (n, lastTs) => lastTs(n) > 0 },
+  ignored: { label: "Ignored nodes", short: "Ignored", test: (n) => !!n.ignored, only: "others" },
 };
 // the two choices of a section: what it lists and in which order
 const NODE_CHOICES = {
@@ -655,6 +656,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._loadsStarted = 0;
     this._loadShown = 0;
     this._linkChanges = new Map();
+    this._ignoring = new Set(); // `${entryId}|${num}` while the gateway confirms that it ignores the node, or no longer does
     this._messagesHtml = null;
     this._unsubscribe = null;
     this._initialized = false;
@@ -1151,7 +1153,25 @@ class MeshtasticChatPanel extends HTMLElement {
       : 'title="Favourite on the gateway"';
     return `<span class="star ${node.favorite ? "on" : ""} ${large ? "large" : ""}" ${interactive} aria-label="${escapeHtml(
       node.favorite ? "Favourite" : label
-    )}">${node.favorite ? "★" : "☆"}</span>`;
+    )}"><ha-icon icon="${node.favorite ? "mdi:star" : "mdi:star-outline"}"></ha-icon></span>`;
+  }
+
+  // like the star: shown while pointing at the node, and always when it is on
+  _ignoreMark(node, { canIgnore }) {
+    if (!canIgnore && !node.ignored) return "";
+    const label = node.ignored ? "Ignored – click to stop ignoring this node" : "Ignore this node";
+    const interactive = canIgnore
+      ? `data-action="ignore" data-node="${node.num}" data-ignored="${!node.ignored}" role="button" tabindex="0" title="${label}" aria-label="${label}"`
+      : 'role="img" title="Ignored by the gateway" aria-label="Ignored"';
+    return `<span class="ignore-mark ${node.ignored ? "on" : ""}" ${interactive}><ha-icon icon="mdi:cancel"></ha-icon></span>`;
+  }
+
+  _ignoreButton(node, { canIgnore, busy }) {
+    if (!canIgnore || node.is_gateway) return "";
+    const label = node.ignored ? "Stop ignoring this node" : "Ignore this node";
+    return `<button class="icon-button ignore ${node.ignored ? "on" : ""}" data-action="ignore" data-node="${node.num}" data-ignored="${!node.ignored}" aria-pressed="${!!node.ignored}" aria-label="${label}" title="${label}" ${busy ? "disabled" : ""}>
+      <ha-icon icon="mdi:cancel"></ha-icon>
+    </button>`;
   }
 
   // navigate inside Home Assistant without a page reload
@@ -1374,6 +1394,56 @@ class MeshtasticChatPanel extends HTMLElement {
       this._renderDetails();
       this._showError(`Could not ${favorite ? "add" : "remove"} the favourite: ${errorText(err)}`);
     }
+  }
+
+  // not shown before the gateway has confirmed it: the node must not look ignored while its messages still come in
+  async _setIgnored(num, ignored) {
+    const gateway = this._gateway();
+    const key = gateway && `${gateway.entry_id}|${num}`;
+    if (!gateway || !gateway.can_ignore || this._ignoring.has(key)) return;
+    // the node in the list and in the open details, as they are now: both can be loaded again in the meantime
+    const shown = () => {
+      const listed = (this._gateways.find((g) => g.entry_id === gateway.entry_id)?.nodes || []).find((n) => n.num === num);
+      const details = this._details;
+      const isOpen = details && details.kind === "node" && details.id === num && details.entryId === gateway.entry_id;
+      return [isOpen ? details.data : null, listed].filter(Boolean);
+    };
+    const [subject] = shown();
+    if (!subject) return;
+    const name = subject.long_name;
+    const gatewayName = gateway.gateway.long_name || gateway.title;
+    const prompt = ignored
+      ? `Ignore "${name}" on ${gatewayName}?\n\nThe gateway drops everything it receives from this node, so its messages no longer arrive here or in any app connected to the gateway, and the gateway does not relay them. It also deletes what it knows about the node, such as its position and, depending on the firmware, its public key.\n\nMessages already stored in Home Assistant stay. The node disappears from the list; to see it again or stop ignoring it, choose “Ignored nodes” under Show.`
+      : `Stop ignoring "${name}" on ${gatewayName}?\n\nMessages sent in the meantime are not recovered. Direct messages can fail until the gateway has heard the public key of the node again.`;
+    // eslint-disable-next-line no-alert
+    if (!window.confirm(prompt)) return;
+    this._ignoring.add(key);
+    this._renderDetails();
+    let error = null;
+    try {
+      await this._hass.callWS({ type: "meshtastic/chat/ignore", entry_id: gateway.entry_id, node_id: num, ignored });
+      for (const node of shown()) node.ignored = ignored;
+    } catch (err) {
+      error = `Could not ${ignored ? "ignore" : "stop ignoring"} ${name}: ${errorText(err)}`;
+    }
+    if (error) {
+      this._ignoring.delete(key);
+      this._render({ keepScroll: true });
+      this._showError(error);
+      return;
+    }
+    this._render({ keepScroll: true });
+    // the gateway also deleted what it knew about the node, such as its position and maybe its key; the node can be
+    // changed again once that is read, or an answer from before the next change would undo it here
+    const details = this._details;
+    const isOpen = details && details.kind === "node" && details.id === num && details.entryId === gateway.entry_id;
+    const [node] = await Promise.all([
+      isOpen ? this._hass.callWS({ type: "meshtastic/chat/node", entry_id: gateway.entry_id, node_id: num }).catch(() => null) : null,
+      this._loadGateways({ keepOnError: true }),
+    ]);
+    this._ignoring.delete(key);
+    if (node && this._details === details) details.data = node;
+    this._renderDetails();
   }
 
   _openDetailsFor(conversation) {
@@ -1989,6 +2059,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (isSet(node.battery_level)) rows.push(["Battery", batteryText(node.battery_level)]);
     const flags = [];
     if (node.favorite) flags.push("favourite");
+    if (node.ignored) flags.push("ignored");
     if (node.has_public_key) flags.push("public key");
     if (node.has_position) flags.push("position");
     if (flags.length) rows.push(["Flags", flags.join(", ")]);
@@ -2328,6 +2399,13 @@ class MeshtasticChatPanel extends HTMLElement {
         this._toggleFavorite(Number(star.dataset.node));
         return;
       }
+      const ignore = ev.target.closest("[data-action=ignore]");
+      if (ignore) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this._setIgnored(Number(ignore.dataset.node), ignore.dataset.ignored === "true");
+        return;
+      }
       const item = ev.target.closest("[data-conversation]");
       if (item) {
         ev.preventDefault();
@@ -2370,6 +2448,7 @@ class MeshtasticChatPanel extends HTMLElement {
       const { dataset } = action;
       if (dataset.action === "close-details") this._closeDetails();
       else if (dataset.action === "favorite") this._toggleFavorite(Number(dataset.node));
+      else if (dataset.action === "ignore") this._setIgnored(Number(dataset.node), dataset.ignored === "true");
       else if (dataset.action === "request") this._nodeRequest(dataset.request);
       else if (dataset.action === "navigate") this._navigate(dataset.href);
       else if (dataset.action === "more-info") this._moreInfo(dataset.entity);
@@ -2545,6 +2624,7 @@ class MeshtasticChatPanel extends HTMLElement {
         const current = this._nodeChoice(section, kind);
         const open = this._menu === menu;
         const choices = Object.entries(options)
+          .filter(([, { only }]) => !only || only === section)
           .map(
             ([value, option]) =>
               `<button role="menuitemradio" aria-checked="${value === current}" data-action="node-choice" data-section="${section}" data-kind="${kind}" data-value="${value}">${option.label}${value === current ? `<ha-icon icon="mdi:check"></ha-icon>` : ""}</button>`
@@ -2592,11 +2672,17 @@ class MeshtasticChatPanel extends HTMLElement {
       .map((c) => this._conversationInfo(gateway, c))
       .filter((n) => matches(n.long_name, n.user_id));
 
+    // a mark that is set comes first, so that no gap is left for a hidden star
+    const marks = (n) => {
+      const star = this._star(n, { canFavorite: gateway.can_favorite });
+      const ignore = this._ignoreMark(n, { canIgnore: gateway.can_ignore });
+      return n.ignored ? ignore + star : star + ignore;
+    };
     const nodeItem = (n) =>
       this._listItem(gateway, n.conversation, {
         avatar: this._avatar(n.num, n.short_name),
         title: n.long_name,
-        trailing: n.stub ? "" : this._star(n, { canFavorite: gateway.can_favorite }),
+        trailing: n.stub ? "" : marks(n),
         meta: n.last_heard ? `heard ${this._formatAgo(n.last_heard)} ago` : "",
         node: n.stub ? null : n.num,
       });
@@ -2605,20 +2691,23 @@ class MeshtasticChatPanel extends HTMLElement {
       const { compare } = NODE_SORTS[this._nodeChoice(section, "sort")];
       return list.filter((n) => test(n, lastTs)).sort((a, b) => compare(a, b, lastTs));
     };
-    const allFavourites = nodes.filter((n) => n.favorite);
-    const allOthers = [...nodes.filter((n) => !n.favorite), ...orphaned];
+    const ignored = nodes.filter((n) => n.ignored);
+    const allFavourites = nodes.filter((n) => n.favorite && !n.ignored);
+    const notIgnored = [...nodes.filter((n) => !n.favorite && !n.ignored), ...orphaned];
+    const allOthers = this._nodeChoice("others", "filter") === "ignored" ? ignored : notIgnored;
     const favourites = arranged("favourites", [...allFavourites]);
     const others = arranged("others", [...allOthers]);
     const nothing = (all) => `<p class="empty">${all.length ? "No nodes match this filter" : "No matching nodes"}</p>`;
+    const noOthers = allOthers === ignored && !filter ? '<p class="empty">No ignored nodes</p>' : nothing(allOthers);
     // a section that the filter empties keeps its heading, so that the filter can be taken off again
     const favouriteSection = allFavourites.length
       ? this._nodeHeading("favourites", "Favourites", favourites.length, allFavourites.length) +
         (favourites.map(nodeItem).join("") || nothing(allFavourites))
       : "";
     const otherSection =
-      allOthers.length || !allFavourites.length
+      allOthers.length || !allFavourites.length || ignored.length || allOthers === ignored
         ? this._nodeHeading("others", "Direct messages", others.length, allOthers.length) +
-          (others.map(nodeItem).join("") || nothing(allOthers))
+          (others.map(nodeItem).join("") || noOthers)
         : "";
 
     const notice = this._gatewayNotice(gateway);
@@ -2721,6 +2810,7 @@ class MeshtasticChatPanel extends HTMLElement {
       avatar = this._avatar(info.num, info.short_name);
       title = info.long_name;
       const parts = [info.user_id];
+      if (info.ignored) parts.push("ignored – its messages do not arrive");
       if (info.last_heard) parts.push(`heard ${this._formatAgo(info.last_heard)} ago`);
       if (info.hops_away !== undefined && info.hops_away !== null) parts.push(`${info.hops_away} hops`);
       parts.push(info.has_public_key ? "end-to-end encrypted" : "no public key yet");
@@ -2955,7 +3045,8 @@ class MeshtasticChatPanel extends HTMLElement {
           <div class="name">${escapeHtml(subject.long_name || info.user_id || "")}</div>
           <div class="subtitle">${escapeHtml(subject.short_name || "")} · ${escapeHtml(subject.user_id || "")}</div>
         </div>
-        ${data && !data.is_gateway ? this._star(data, { canFavorite: gateway.can_favorite, large: true }) : ""}`;
+        ${data && !data.is_gateway ? this._star(data, { canFavorite: gateway.can_favorite, large: true }) : ""}
+        ${data ? this._ignoreButton(data, { canIgnore: gateway.can_ignore, busy: this._ignoring.has(`${gateway.entry_id}|${details.id}`) }) : ""}`;
     }
 
     let body;

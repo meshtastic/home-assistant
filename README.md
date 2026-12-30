@@ -622,7 +622,7 @@ Home Assistant, so the history is the same on every device you open Home Assista
 
 - Channels and nodes are taken from the gateway, so new nodes appear as the gateway hears them.
 - One conversation per channel and per node, with unread markers and search.
-- Favourites and Direct messages each have **Show** (all, heard in the last hour or 24 hours, no hops, with messages) and **Sort** (latest message, recently heard, fewest hops, name).
+- Favourites and Direct messages each have **Show** (all, heard in the last hour or 24 hours, no hops, with messages) and **Sort** (latest message, recently heard, fewest hops, name). Direct messages can also show the ignored nodes, which the list leaves out otherwise.
 - Sent messages show their delivery state: heard by the mesh, acknowledged by the recipient (direct messages),
   no acknowledgement, or failed with the routing error.
 - Messages sent from the chat are also recorded in the logbook next to received ones.
@@ -644,6 +644,7 @@ and to every user once a gateway allows non-administrators (see the options belo
 |---|---|
 | Lock / globe on a channel | encrypted channel / public channel (default key, anyone in range can read it) |
 | Star on a node | favourite on the gateway; favourites have their own section above the other nodes |
+| Red ⊘ on a node | the gateway drops everything it receives from this node (see below) |
 | Blue dot | unread messages in that conversation |
 | Number next to the time | how many messages of that conversation are stored in Home Assistant |
 | `✓` on a sent message | heard by the mesh (a neighbour relayed it) |
@@ -699,6 +700,14 @@ node is probably out of range, offline or asleep), *No response received within 
 node database, exactly like the Meshtastic apps do, so the gateway's own screen and every client connected to it see it
 too. Each gateway keeps its own favourites and has no star itself. Favourites have their own section in the list. Setting favourites changes the device, so it is limited to Home Assistant
 administrators; reading details and sending requests follow the gateway's "Only administrators" option like the chat.
+
+**Ignoring a node** – administrators can block a node with ⊘ next to the star, like *Ignore* in the Meshtastic apps: in the
+list while pointing at the node, or in the details pane. The gateway then drops everything it receives from that node: its messages no longer reach Home Assistant
+or any app connected to the gateway, and the gateway does not relay them. The gateway also deletes what it knows about
+the node, such as its position and, depending on the firmware, its public key. Messages already stored in Home Assistant
+stay. An ignored node disappears from the list: choose **Show** > *Ignored nodes* above the direct messages to see it, a
+favourite included, and press ⊘ again to stop ignoring it. What it sent in the meantime is not recovered, and direct messages can
+fail until the gateway has heard its public key again.
 
 <p align="center"><img src="docs/mesh-chat/node-list.jpg" width="800" alt="The node list with a Favourites section and the Sort choices open"> </p>
 <p align="center"><img src="docs/mesh-chat/node-list-phone.jpg" width="240" alt="The node list on a phone, with a star on every node"></p>
