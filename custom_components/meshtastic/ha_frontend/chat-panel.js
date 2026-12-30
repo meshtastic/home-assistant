@@ -1341,21 +1341,23 @@ class MeshtasticChatPanel extends HTMLElement {
     } catch (err) {
       error = `Could not ${ignored ? "ignore" : "stop ignoring"} ${name}: ${errorText(err)}`;
     }
-    this._ignoring.delete(key);
-    this._render({ keepScroll: true });
     if (error) {
+      this._ignoring.delete(key);
+      this._render({ keepScroll: true });
       this._showError(error);
       return;
     }
-    // the gateway also deleted what it knew about the node, such as its position and maybe its key
+    this._render({ keepScroll: true });
+    // the gateway also deleted what it knew about the node, such as its position and maybe its key; the node can be
+    // changed again once that is read, or an answer from before the next change would undo it here
     const details = this._details;
     const isOpen = details && details.kind === "node" && details.id === num && details.entryId === gateway.entry_id;
     const [node] = await Promise.all([
       isOpen ? this._hass.callWS({ type: "meshtastic/chat/node", entry_id: gateway.entry_id, node_id: num }).catch(() => null) : null,
       this._loadGateways({ keepOnError: true }),
     ]);
-    if (!node || this._details !== details) return;
-    details.data = node;
+    this._ignoring.delete(key);
+    if (node && this._details === details) details.data = node;
     this._renderDetails();
   }
 

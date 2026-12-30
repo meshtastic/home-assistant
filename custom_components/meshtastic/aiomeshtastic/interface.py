@@ -451,8 +451,6 @@ class MeshInterface:
         self._restart_probe: asyncio.Task | None = None
         # when to check the connection, and the firmware timer that restart is on, if any
         self._restart_checks: list[tuple[float, str | None]] = []
-        self._notifications: list[str] | None = None  # the gateway's messages to the user while a write waits for them
-        self._ignore_lock = asyncio.Lock()
         self._restart_checks_changed = asyncio.Event()
 
         # MQTT client for persistent connection
@@ -1335,9 +1333,6 @@ class MeshInterface:
             self._connected_node_info = packet.my_info
         elif packet.HasField("metadata"):
             self._connected_node_metadata = packet.metadata
-        elif packet.HasField("clientNotification"):
-            if self._notifications is not None:
-                self._notifications.append(packet.clientNotification.message)
         elif packet.HasField("channel"):
             # replace by index: a bootstrap requested by another party (e.g. a TCP proxy client) resends all channels
             channels = self._connected_node_channels
@@ -2833,15 +2828,13 @@ class MeshInterface:
             await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
             return
 
-        async with self._ignore_lock:
-            notifications: list[str] = []
-            self._notifications = notifications
-            try:
-                answer = await self.send_admin_message_await_response(
-                    node=None, message=admin_message, expect_response=False
-                )
-            finally:
-                self._notifications = None
+        notifications: list[str] = []
+        answer = await self.send_admin_message_await_response(
+            node=None,
+            message=admin_message,
+            expect_response=False,
+            notification_callback=lambda notification: notifications.append(notification.message),
+        )
         if answer is None:
             msg = "The connection ended before the gateway confirmed the change"
             raise MeshInterfaceRequestError(msg)
@@ -2921,6 +2914,7 @@ class MeshInterface:
         *,
         want_response: bool = False,
         timeout: float = UNDEFINED,  # noqa: ASYNC109
+        notification_callback: Callable[[mesh_pb2.ClientNotification], None] | None = None,
     ) -> Packet:
         await self._hold_outgoing_write()
         actual_timeout = (
@@ -2946,6 +2940,7 @@ class MeshInterface:
                 channel_index=channel_index,
                 from_node=from_node,
                 ack_callback=on_ack,
+                notification_callback=notification_callback,
             )
         )
 
@@ -2987,6 +2982,7 @@ class MeshInterface:
         *,
         timeout: float = UNDEFINED,  # noqa: ASYNC109
         expect_response: bool = True,
+        notification_callback: Callable[[mesh_pb2.ClientNotification], None] | None = None,
     ) -> Packet[admin_pb2.AdminMessage]:
         if node is None:
             if not await self.connected_node_ready():
@@ -3001,6 +2997,7 @@ class MeshInterface:
             channel_index=self._get_admin_channel_index(node=node),
             want_response=expect_response,
             timeout=timeout,
+            notification_callback=notification_callback,
         )
 
     def _get_admin_channel_index(self, node: int) -> int:
