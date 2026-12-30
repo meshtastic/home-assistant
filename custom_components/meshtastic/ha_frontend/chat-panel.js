@@ -411,6 +411,12 @@ const errorText = (error) => {
   return String(error);
 };
 
+// a page is chosen by time: after the clock was set back it can hold messages that are loaded already
+const withoutLoaded = (page, loaded) => {
+  const ids = new Set(loaded.map((m) => m.id));
+  return page.filter((m) => !ids.has(m.id));
+};
+
 const utf8Length = (text) => new TextEncoder().encode(text).length;
 
 const isSet = (value) => value !== undefined && value !== null && value !== "";
@@ -561,7 +567,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._messages = new Map(); // `${entryId}|${conversation}` -> message[]
     this._outdated = new Set(); // `${entryId}|${conversation}`, loaded again when opened
     this._partial = new Set(); // the same for those whose newest messages are up to date, but not all older ones
-    this._arrived = new Set(); // ids of the messages received while one is being sent
+    this._arrived = null; // ids of the messages received while one is being sent
     this._reloads = new Map(); // `${entryId}|${conversation}` -> updates received during its latest reload
     this._filter = "";
     this._menu = null; // the open choices, as "section:kind"
@@ -776,7 +782,7 @@ class MeshtasticChatPanel extends HTMLElement {
     }
 
     const message = update.message;
-    if (this._sending && update.kind === "message") this._arrived.add(message.id);
+    if (update.kind === "message") this._arrived?.add(message.id);
     if (gateway && update.kind === "message") {
       const summary = gateway.conversations[update.conversation] || { count: 0 };
       gateway.conversations[update.conversation] = {
@@ -809,18 +815,16 @@ class MeshtasticChatPanel extends HTMLElement {
     else if (kind === "message") messages.push(message);
   }
 
-  // a message known only from the answer to sending it, because its live update was missed
-  _addSent(messages, message, isComplete) {
+  // A message known only from the answer to sending it, because it was stored before the panel received live updates
+  // again. Everything that arrived since is stored after it, whatever the clock of Home Assistant said meanwhile.
+  _addSent(messages, { message, arrived }) {
     if (messages.some((m) => m.id === message.id)) return;
-    const index = messages.findLastIndex((m) => m.ts <= message.ts);
-    // Older than what is loaded, which a clock set back can cause. In front of an incomplete history it would be taken
-    // for the place to load older messages from.
-    if (index < 0 && messages.length && !isComplete) return;
-    messages.splice(index + 1, 0, message);
+    const index = messages.findIndex((m) => arrived.has(m.id));
+    messages.splice(index < 0 ? messages.length : index, 0, message);
   }
 
   // bring loaded messages up to date with the updates received since they were requested
-  _applyUpdates(messages, updates, isComplete) {
+  _applyUpdates(messages, updates) {
     // Home Assistant sends updates and answers in order: everything up to the last message that the loaded history holds
     // came before it was read, so a message missing from it was already trimmed or deleted
     const loaded = new Set(messages.map((m) => m.id));
@@ -828,17 +832,13 @@ class MeshtasticChatPanel extends HTMLElement {
     const cleared = updates.findLastIndex((u) => u.kind === "cleared");
     updates.forEach((update, index) => {
       if (update.kind === "sent") {
-        if (index > cleared) this._addSent(messages, update.message, isComplete);
+        const isOlder = last > index || [...update.arrived].some((id) => loaded.has(id));
+        if (index > cleared && !isOlder) this._addSent(messages, update);
       } else if (update.kind === "update" || index > last) {
         if (update.kind === "cleared") messages.length = 0;
         else this._applyUpdate(messages, update);
       }
     });
-  }
-
-  _isComplete(entryId, conversation, messages) {
-    const gateway = this._gateways.find((g) => g.entry_id === entryId);
-    return !!gateway && messages.length >= (gateway.conversations[conversation]?.count || 0);
   }
 
   // Home Assistant drops the oldest messages of a full history. After the limit was lowered it keeps more until the next
@@ -872,12 +872,12 @@ class MeshtasticChatPanel extends HTMLElement {
         const older = await this._hass.callWS(request);
         const shown = this._messages.get(key) || [];
         if (!shown.length || shown[0].ts !== before) return false;
-        messages = [...older, ...shown];
+        messages = [...withoutLoaded(older, shown), ...shown];
       } else {
         ({ messages, error } = await this._loadShownPages(key, request));
         if (isSuperseded()) return false;
         this._reloads.delete(key);
-        this._applyUpdates(messages, updates, this._isComplete(entryId, conversation, messages));
+        this._applyUpdates(messages, updates);
         this._outdated.delete(key);
         if (error) this._partial.add(key);
         else this._partial.delete(key);
@@ -919,7 +919,7 @@ class MeshtasticChatPanel extends HTMLElement {
         const older = shown.slice(0, Math.max(0, shown.findIndex((m) => m.id === messages[0].id)));
         return { messages: [...older, ...messages], error };
       }
-      messages = [...page, ...messages];
+      messages = [...withoutLoaded(page, messages), ...messages];
     }
     return { messages, error: null };
   }
@@ -1133,7 +1133,8 @@ class MeshtasticChatPanel extends HTMLElement {
 
     const reply = this._reply && this._reply.entryId === gateway.entry_id && this._reply.conversation === conversation ? this._reply : null;
     this._sending = true;
-    this._arrived.clear();
+    const arrived = new Set();
+    this._arrived = arrived;
     this._updateComposer();
     try {
       const message = await this._hass.callWS({
@@ -1149,11 +1150,12 @@ class MeshtasticChatPanel extends HTMLElement {
       // covers a missing subscription.
       const key = `${gateway.entry_id}|${conversation}`;
       const cached = this._messages.get(key);
-      const isMissed = !this._arrived.has(message.id);
-      if (isMissed) this._reloads.get(key)?.push({ kind: "sent", message });
+      const isMissed = !arrived.has(message.id);
+      const sent = { kind: "sent", message, arrived };
+      if (isMissed) this._reloads.get(key)?.push(sent);
       const stillOpen = this._entryId === gateway.entry_id && this._conversation === conversation;
       if (cached && isMissed) {
-        this._addSent(cached, message, this._isComplete(gateway.entry_id, conversation, cached));
+        this._addSent(cached, sent);
         this._trimHistory(gateway.entry_id, conversation, cached);
       }
       if (cached && stillOpen) this._renderMessages({ stickToBottom: true });
@@ -1169,6 +1171,7 @@ class MeshtasticChatPanel extends HTMLElement {
       if (err && err.code === "channel_changed") this._loadGateways();
     } finally {
       this._sending = false;
+      this._arrived = null;
       this._updateComposer();
       this._textarea.focus();
     }
