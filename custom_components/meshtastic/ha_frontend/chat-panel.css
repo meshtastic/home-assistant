@@ -478,6 +478,7 @@ textarea {
 }
 .details-title { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .details .error { margin: 8px 16px 0; }
+.details .settings-form .error { margin: 8px 0 0; }
 .details-body { flex: 1; overflow-y: auto; padding: 0 16px 24px; }
 .details h3 {
   margin: 20px 0 6px;

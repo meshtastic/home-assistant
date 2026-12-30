@@ -53,6 +53,29 @@ class Radio:
         return SimpleNamespace(app_payload=reply)
 
 
+WRONG_ANSWERS = [
+    admin_pb2.AdminMessage(get_device_metadata_response=mesh_pb2.DeviceMetadata(firmware_version="2.7.26")),
+    admin_pb2.AdminMessage(get_config_response=config_pb2.Config(device=config_pb2.Config.DeviceConfig(tzdef="UTC0"))),
+]
+
+
+def _misanswer(radio: Radio, read: int, answer: admin_pb2.AdminMessage) -> None:
+    """Let the radio answer its nth read with something else, under the id of that request."""
+    send = radio.send
+    reads = 0
+
+    async def misanswer(**kwargs: Any) -> Any:
+        nonlocal reads
+        reply = await send(**kwargs)
+        if (kwargs["message"].WhichOneof("payload_variant") or "").startswith("get_"):
+            reads += 1
+            if reads == read:
+                return SimpleNamespace(app_payload=answer)
+        return reply
+
+    radio.send = misanswer  # type: ignore[method-assign]
+
+
 def _client(radio: Radio) -> tuple[MeshtasticApiClient, MeshInterface]:
     interface = MeshInterface(connection=MagicMock())
     interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY)
@@ -61,6 +84,41 @@ def _client(radio: Radio) -> tuple[MeshtasticApiClient, MeshInterface]:
     client = MeshtasticApiClient.__new__(MeshtasticApiClient)
     client._interface = interface
     return client, interface
+
+
+@pytest.mark.parametrize("answer", WRONG_ANSWERS, ids=["metadata", "another-config"])
+async def test_an_unexpected_answer_prevents_the_change(answer: admin_pb2.AdminMessage) -> None:
+    radio = Radio()
+    _misanswer(radio, 1, answer)
+    client, interface = _client(radio)
+    with pytest.raises(MeshtasticApiClientError) as raised:
+        await client.async_set_position(broadcast_secs=3600)
+    assert "something else" in str(raised.value.__cause__)
+    assert radio.writes == []
+    assert not interface._connected_node_local_config.ListFields()
+
+
+@pytest.mark.parametrize("answer", WRONG_ANSWERS, ids=["metadata", "another-config"])
+@pytest.mark.parametrize(
+    ("change", "read", "writes"),
+    [
+        ({"broadcast_secs": 3600}, 2, ["set_config"]),
+        # without the settings the node has, the interval is not written either
+        ({"fixed_position": True, "latitude": 47, "broadcast_secs": 3600}, 1, ["set_fixed_position"]),
+    ],
+)
+async def test_an_unexpected_answer_does_not_verify_the_change(
+    change: dict[str, Any], read: int, writes: list[str], answer: admin_pb2.AdminMessage
+) -> None:
+    radio = Radio()
+    _misanswer(radio, read, answer)
+    client, interface = _client(radio)
+    with pytest.raises(MeshtasticApiClientError) as raised:
+        await client.async_set_position(**change)
+    assert "could not be verified" in str(raised.value.__cause__)
+    assert radio.writes == writes
+    assert radio.config.position.gps_update_interval == 120
+    assert interface.nodes()[GATEWAY]["position"] == {"latitudeI": 1, "longitudeI": 2}
 
 
 async def test_interval_keeps_the_rest_of_the_config() -> None:

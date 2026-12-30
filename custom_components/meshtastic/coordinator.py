@@ -150,12 +150,19 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         """Whether the gateway link is up, or down for less than the grace period."""
         return not self._link_lost
 
+    @property
+    def link_generation(self) -> int:
+        """How often the gateway came back, also from an outage shorter than the grace period such as a restart."""
+        return self._link_generation
+
     @callback
     def async_connection_state_changed(self, state: ConnectionState) -> None:
         if state == ConnectionState.CONNECTED:
             was_down = self._link_down
             self._link_down = False
             self._cancel_link_grace_timer()
+            if was_down:
+                self._link_generation += 1
             if self._link_lost:
                 self._link_lost = False
                 self.async_update_listeners()
@@ -163,7 +170,6 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
                 # a restart after a radio reboot clears and rebuilds the node DB even when it answers
                 # inside the grace period, so the pre-drop data is stale either way; refresh it in one
                 # go instead of waiting for the hourly poll (events for nodes it does not hold are dropped)
-                self._link_generation += 1
                 self.hass.async_create_background_task(
                     self._async_recover_gateway(self._link_generation), name="meshtastic gateway recover"
                 )
