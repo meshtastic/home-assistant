@@ -13,7 +13,7 @@ import pytest
 
 from custom_components.meshtastic.aiomeshtastic.errors import MeshInterfaceRequestError
 from custom_components.meshtastic.aiomeshtastic.interface import MeshInterface
-from custom_components.meshtastic.aiomeshtastic.protobuf import admin_pb2, mesh_pb2
+from custom_components.meshtastic.aiomeshtastic.protobuf import admin_pb2, config_pb2, mesh_pb2
 from custom_components.meshtastic.api import MeshtasticApiClientError
 from custom_components.meshtastic.chat import async_setup_chat, async_unload_chat
 
@@ -45,12 +45,61 @@ class Radio:
         return SimpleNamespace(app_payload=reply)
 
 
+WRONG_ANSWERS = [
+    admin_pb2.AdminMessage(get_device_metadata_response=mesh_pb2.DeviceMetadata(firmware_version="2.7.26")),
+    admin_pb2.AdminMessage(get_config_response=config_pb2.Config(lora=config_pb2.Config.LoRaConfig(hop_limit=3))),
+]
+
+
+def _misanswer(radio: Radio, read: int, answer: admin_pb2.AdminMessage) -> None:
+    """Let the radio answer its nth read with something else, under the id of that request."""
+    send = radio.send
+    reads = 0
+
+    async def misanswer(**kwargs: Any) -> Any:
+        nonlocal reads
+        reply = await send(**kwargs)
+        if (kwargs["message"].WhichOneof("payload_variant") or "").startswith("get_"):
+            reads += 1
+            if reads == read:
+                return SimpleNamespace(app_payload=answer)
+        return reply
+
+    radio.send = misanswer  # type: ignore[method-assign]
+
+
 def _interface(radio: Radio) -> MeshInterface:
     interface = MeshInterface(connection=MagicMock())
     interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY)
     interface._node_database[GATEWAY] = {"num": GATEWAY, "user": {"longName": "Home", "hwModel": "HELTEC_V3"}}
     interface.send_admin_message_await_response = radio.send
     return interface
+
+
+@pytest.mark.parametrize("answer", WRONG_ANSWERS, ids=["metadata", "another-config"])
+async def test_an_unexpected_answer_prevents_the_rename(answer: admin_pb2.AdminMessage) -> None:
+    radio = Radio()
+    before = str(radio.owner)
+    _misanswer(radio, 1, answer)
+    interface = _interface(radio)
+    user = dict(interface.nodes()[GATEWAY]["user"])
+    with pytest.raises(MeshInterfaceRequestError, match="something else"):
+        await interface.write_names(long_name="Roof")
+    assert str(radio.owner) == before
+    assert interface.nodes()[GATEWAY]["user"] == user
+
+
+@pytest.mark.parametrize("answer", WRONG_ANSWERS, ids=["metadata", "another-config"])
+async def test_an_unexpected_answer_does_not_verify_the_rename(answer: admin_pb2.AdminMessage) -> None:
+    radio = Radio()
+    _misanswer(radio, 2, answer)
+    interface = _interface(radio)
+    interface._node_database[GATEWAY]["user"].update(isLicensed=True, isUnmessagable=True)
+    user = dict(interface.nodes()[GATEWAY]["user"])
+    with pytest.raises(MeshInterfaceRequestError, match="could not be verified"):
+        await interface.write_names(long_name="Roof")
+    assert (radio.owner.long_name, radio.owner.is_licensed, radio.owner.is_unmessagable) == ("Roof", True, True)
+    assert interface.nodes()[GATEWAY]["user"] == user
 
 
 async def test_write_names_keeps_the_rest_of_the_user() -> None:

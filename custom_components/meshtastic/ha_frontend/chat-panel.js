@@ -786,9 +786,7 @@ class MeshtasticChatPanel extends HTMLElement {
       const atEnd = this._isAtEnd(8);
       this._linkChanges.set(update.entry_id, this._loadsStarted);
       if (gateway) Object.assign(gateway, { available: update.available, targets_loaded: false });
-      if (update.available && this._details?.unsure && this._details.entryId === update.entry_id) {
-        Object.assign(this._details, { unsure: false, outdated: true });
-      }
+      this._outdateGatewayDetails(update.entry_id);
       this._renderList();
       this._updateComposer();
       if (atEnd) this._messagesEl.scrollTop = this._messagesEl.scrollHeight;
@@ -1553,6 +1551,12 @@ class MeshtasticChatPanel extends HTMLElement {
     return draft;
   }
 
+  // only what was edited: a field left alone follows the node, or saving would put its older value back
+  _settingsFormDraft(form) {
+    const { index, fields } = this._channelFormDraft(form);
+    return { index, fields: Object.fromEntries(Object.entries(fields).filter(([name, value]) => value !== this._settingsAsRead[name])) };
+  }
+
   _restoreChannelFormDraft(form, draft) {
     for (const [name, value] of Object.entries(draft.fields)) {
       const element = this._formField(form, name);
@@ -1795,7 +1799,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!gateway) return;
     this._hideTooltip();
     const previous = this._details;
-    const details = { kind, id, entryId: gateway.entry_id, data: null, error: null, loading: true, busy: null, results: {} };
+    const details = { kind, id, entryId: gateway.entry_id, data: null, error: null, loading: true, busy: null, results: {}, reads: 0, outdated: false };
     if (previous && previous.kind === kind && previous.id === id && previous.entryId === gateway.entry_id) {
       // reopening the same node keeps the results of earlier requests
       details.results = previous.results;
@@ -1805,16 +1809,14 @@ class MeshtasticChatPanel extends HTMLElement {
     this._renderDetails();
     this._renderList();
     try {
-      if (kind === "channel") {
-        details.data = await this._hass.callWS({ type: "meshtastic/chat/channel", entry_id: gateway.entry_id, index: id });
-      } else {
-        details.data = await this._hass.callWS({ type: "meshtastic/chat/node", entry_id: gateway.entry_id, node_id: id });
-      }
+      await this._readDetails(details);
     } catch (err) {
       details.error = errorText(err);
     }
     details.loading = false;
-    if (this._details === details) this._renderDetails();
+    if (this._details !== details) return;
+    this._renderDetails();
+    this._refreshOutdatedDetails();
   }
 
   _closeDetails({ render = true } = {}) {
@@ -2920,7 +2922,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const previousForm = el.querySelector("form.channel-form");
     const draft = previousForm ? this._channelFormDraft(previousForm) : null;
     const previousSettings = el.querySelector("form.settings-form");
-    const settingsDraft = previousSettings ? this._channelFormDraft(previousSettings) : null;
+    const settingsDraft = previousSettings ? this._settingsFormDraft(previousSettings) : null;
 
     el.hidden = false;
     el.innerHTML = `
@@ -2937,6 +2939,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const form = el.querySelector("form.channel-form");
     if (form && draft && draft.index === form.dataset.index) this._restoreChannelFormDraft(form, draft);
     const settingsForm = el.querySelector("form.settings-form");
+    if (settingsForm) this._settingsAsRead = this._channelFormDraft(settingsForm).fields;
     if (settingsForm && settingsDraft && previousSettings.dataset.settings === settingsForm.dataset.settings) {
       this._restoreChannelFormDraft(settingsForm, settingsDraft);
     }
@@ -2979,6 +2982,7 @@ class MeshtasticChatPanel extends HTMLElement {
       <form class="settings-form edit-form" data-settings="${details.editing}">
         <fieldset ${details.busy ? "disabled" : ""}>
           ${setting.fields(node)}
+          ${details.failure ? `<div class="error" role="alert">${escapeHtml(details.failure)}</div>` : ""}
           <div class="actions">
             <button type="submit" class="chip-button primary"><ha-icon icon="mdi:content-save-outline"></ha-icon>${details.busy ? "Saving…" : "Save changes"}</button>
             <button type="button" class="chip-button" data-action="edit-settings"><ha-icon icon="mdi:close"></ha-icon>Cancel</button>
@@ -2990,7 +2994,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _editSettings(name) {
     if (!this._details || this._details.busy) return;
-    this._details.editing = name || null;
+    Object.assign(this._details, { editing: name || null, failure: null });
     this._renderDetails();
     this._detailsEl.querySelector("form.settings-form :is(input, select)")?.focus();
   }
@@ -3009,51 +3013,59 @@ class MeshtasticChatPanel extends HTMLElement {
     const prompt = `Save these changes to ${gateway.gateway.long_name || gateway.title}?\n\n${lines.map((line) => `• ${line}`).join("\n")}`;
     // eslint-disable-next-line no-alert
     if (!window.confirm(warning ? `${prompt}\n\n${warning}` : prompt)) return;
-    details.busy = "settings";
-    details.reads = (details.reads || 0) + 1; // a read still under way may show the node as it was before this change
+    Object.assign(details, { busy: "settings", failure: null });
+    this._outdateGatewayDetails(gateway.entry_id);
     this._renderDetails();
-    let failure = null;
     try {
       await this._hass.callWS({ type: `meshtastic/chat/gateway/${name}`, entry_id: gateway.entry_id, ...values });
       details.editing = null;
     } catch (err) {
-      failure = errorText(err);
-      // the node may have stored the change all the same, which only a new connection to it shows
-      details.unsure = true;
+      details.failure = errorText(err); // stays in the form, as the pane is drawn again when the node reconnects
     }
-    // read the node after a failure as well: it can have stored a part of the change
-    try {
-      details.data = await this._hass.callWS({ type: "meshtastic/chat/node", entry_id: gateway.entry_id, node_id: details.id });
-      details.outdated = false;
-    } catch {
-      // the node may be restarting; the pane keeps what it showed until the node is back
-      details.outdated = true;
-    }
+    // after a failure as well: the node can have stored the change, or a part of it
+    this._outdateGatewayDetails(gateway.entry_id);
+    if (this._details === details) await this._readDetails(details).catch(() => {}); // stays outdated, read again later
     await this._loadGateways({ keepOnError: true });
     details.busy = null;
-    if (this._details !== details) return;
-    this._renderDetails();
-    if (failure) this._showError(failure);
+    const shown = this._details;
+    if (shown === details) this._renderDetails();
+    else if (details.failure && shown?.kind === "node" && shown.id === details.id && shown.entryId === details.entryId) {
+      this._showError(details.failure); // the pane was closed and opened again meanwhile
+    }
     this._refreshOutdatedDetails();
   }
 
-  // reads the node again after a change whose result could not be read; a failure waits for the next load
+  // Around a change and when the connection comes or goes, what was read from the gateway may no longer be true. That
+  // concerns the pane that is open now, which can be another one than the change was made in.
+  _outdateGatewayDetails(entryId) {
+    const details = this._details;
+    const gateway = this._gateways.find((g) => g.entry_id === entryId);
+    if (!gateway || !details || details.entryId !== entryId || details.kind !== "node" || details.id !== gateway.gateway.num) return;
+    details.outdated = true;
+    details.reads += 1; // the answer to a read still under way does not count
+  }
+
+  // reads what the pane shows; of overlapping reads only the last one counts
+  async _readDetails(details) {
+    details.reads += 1;
+    const read = details.reads;
+    const target = details.kind === "channel" ? { type: "meshtastic/chat/channel", index: details.id } : { type: "meshtastic/chat/node", node_id: details.id };
+    const data = await this._hass.callWS({ ...target, entry_id: details.entryId });
+    if (details.reads === read) Object.assign(details, { data, error: null, outdated: false });
+    else if (!details.data) details.data = data; // better than nothing until it is read again
+  }
+
+  // a failure waits for the next load
   async _refreshOutdatedDetails() {
     const details = this._details;
-    const gateway = this._gateway();
-    if (!details || !details.outdated || details.busy || !gateway || this._gatewayNotice(gateway)) return;
-    details.reads = (details.reads || 0) + 1;
-    const read = details.reads;
-    let data;
+    const gateway = this._gateways.find((g) => g.entry_id === details?.entryId);
+    if (!details || !details.outdated || details.loading || details.busy || !gateway || this._gatewayNotice(gateway)) return;
     try {
-      data = await this._hass.callWS({ type: "meshtastic/chat/node", entry_id: details.entryId, node_id: details.id });
+      await this._readDetails(details);
     } catch {
       return;
     }
-    if (details.reads !== read) return; // a newer read or a change started meanwhile
-    details.data = data;
-    details.outdated = false;
-    if (this._details !== details) return;
+    if (this._details !== details || details.outdated) return;
     const error = this._detailsErrorEl && !this._detailsErrorEl.hidden ? this._detailsErrorEl.textContent : null;
     this._renderDetails();
     if (error) this._showError(error);
