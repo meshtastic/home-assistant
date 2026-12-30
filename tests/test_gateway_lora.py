@@ -1,0 +1,178 @@
+# SPDX-FileCopyrightText: 2026 Meshtastic Home Assistant contributors
+#
+# SPDX-License-Identifier: MIT
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from custom_components.meshtastic.aiomeshtastic.errors import MeshInterfaceRequestError
+from custom_components.meshtastic.aiomeshtastic.interface import MeshInterface
+from custom_components.meshtastic.aiomeshtastic.protobuf import admin_pb2, config_pb2, mesh_pb2
+from custom_components.meshtastic.api import MeshtasticApiClient
+from custom_components.meshtastic.chat import async_setup_chat, async_unload_chat
+
+from .test_chat import GATEWAY, FakeClient, _make_entry
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from homeassistant.core import HomeAssistant
+    from pytest_homeassistant.typing import WebSocketGenerator
+
+LoRa = config_pb2.Config.LoRaConfig
+
+
+class Radio:
+    """Answers admin messages like ``AdminModule::handleSetConfig`` and ``handleGetConfig``."""
+
+    def __init__(self, correct: Callable[[LoRa], None] | None = None, **lora: Any) -> None:
+        self.correct = correct
+        self.reads = 0
+        self.config = config_pb2.Config()
+        self.config.lora.CopyFrom(LoRa(use_preset=True, hop_limit=3, tx_power=20, channel_num=7, **lora))
+
+    async def send(self, *, node: int | None, message: admin_pb2.AdminMessage, expect_response: bool = True) -> Any:
+        assert node is None
+        reply = admin_pb2.AdminMessage()
+        if message.HasField("set_config"):
+            assert not expect_response
+            self.config.CopyFrom(message.set_config)
+            if self.correct is not None:
+                self.correct(self.config.lora)
+        else:
+            assert message.get_config_request == admin_pb2.AdminMessage.ConfigType.LORA_CONFIG
+            self.reads += 1
+            reply.get_config_response.CopyFrom(self.config)
+        return SimpleNamespace(app_payload=reply)
+
+
+def _interface(radio: Radio, firmware: str = "2.7.26.54e0d8d") -> MeshInterface:
+    interface = MeshInterface(connection=MagicMock())
+    interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY)
+    interface._connected_node_metadata = mesh_pb2.DeviceMetadata(firmware_version=firmware)
+    interface.send_admin_message_await_response = radio.send
+    return interface
+
+
+async def test_hop_limit_keeps_the_rest_of_the_config() -> None:
+    radio = Radio(region=LoRa.EU_868)
+    interface = _interface(radio)
+    assert await interface.write_lora_settings(hop_limit=5)
+    lora = radio.config.lora
+    assert (lora.hop_limit, lora.region, lora.tx_power, lora.channel_num) == (5, LoRa.EU_868, 20, 7)
+    assert interface._connected_node_local_config.lora.hop_limit == 5
+
+
+async def test_a_new_preset_replaces_custom_values_and_the_slot() -> None:
+    radio = Radio(region=LoRa.EU_868)
+    radio.config.lora.use_preset = False
+    assert await _interface(radio).write_lora_settings(modem_preset=LoRa.MEDIUM_FAST)
+    lora = radio.config.lora
+    assert (lora.modem_preset, lora.use_preset, lora.channel_num) == (LoRa.MEDIUM_FAST, True, 0)
+
+
+async def test_settings_the_node_corrects_are_reported() -> None:
+    def correct(lora: LoRa) -> None:
+        lora.modem_preset = LoRa.LONG_FAST
+
+    interface = _interface(Radio(correct, region=LoRa.EU_868))
+    with pytest.raises(MeshInterfaceRequestError, match="region EU_868, modem preset LONG_FAST and hop limit 3"):
+        await interface.write_lora_settings(modem_preset=LoRa.SHORT_TURBO)
+
+
+@pytest.mark.parametrize(
+    ("firmware", "is_connected", "reads"), [("2.7.26.54e0d8d", True, 2), ("2.8.4.518d1da", False, 1)]
+)
+async def test_first_region_can_renumber_the_node(firmware: str, *, is_connected: bool, reads: int) -> None:
+    radio = Radio()
+    assert await _interface(radio, firmware).write_lora_settings(region=LoRa.US) is is_connected
+    assert radio.config.lora.region == LoRa.US
+    assert radio.reads == reads
+
+
+def _client(presets: mesh_pb2.LoRaRegionPresetMap | None, *, is_licensed: bool = False) -> MeshtasticApiClient:
+    client = MeshtasticApiClient.__new__(MeshtasticApiClient)
+    user = {"isLicensed": True} if is_licensed else {}
+    client._interface = SimpleNamespace(lora_region_presets=lambda: presets, connected_node=lambda: {"user": user})
+    return client
+
+
+def test_choices_of_older_firmware() -> None:
+    choices = _client(None).lora_choices()
+    regions = {region["value"]: region for region in choices["regions"]}
+    assert {"US", "EU_868", "BR_902"} <= set(regions)
+    assert not {"UNSET", "UA_868", "EU_N_868", "ITU1_2M"} & set(regions)
+    assert regions["US"]["label"] == "United States"
+    presets = {preset["value"] for preset in choices["presets"]}
+    assert {"LONG_FAST", "LONG_TURBO"} <= presets
+    assert not {"LONG_SLOW", "NARROW_FAST"} & presets
+
+
+@pytest.mark.parametrize(("is_licensed", "regions"), [(False, ["EU_868"]), (True, ["EU_868", "ITU1_2M"])])
+def test_choices_reported_by_the_node(regions: list[str], *, is_licensed: bool) -> None:
+    groups = [
+        mesh_pb2.LoRaPresetGroup(presets=[LoRa.LONG_FAST, LoRa.MEDIUM_FAST], default_preset=LoRa.LONG_FAST),
+        mesh_pb2.LoRaPresetGroup(presets=[LoRa.TINY_FAST], default_preset=LoRa.TINY_FAST, licensed_only=True),
+    ]
+    region_groups = [
+        mesh_pb2.LoRaRegionPresets(region=LoRa.UNSET, group_index=0),
+        mesh_pb2.LoRaRegionPresets(region=LoRa.EU_868, group_index=0),
+        mesh_pb2.LoRaRegionPresets(region=LoRa.ITU1_2M, group_index=1),
+        mesh_pb2.LoRaRegionPresets(region=LoRa.US, group_index=9),
+    ]
+    reported = mesh_pb2.LoRaRegionPresetMap(groups=groups, region_groups=region_groups)
+    choices = _client(reported, is_licensed=is_licensed).lora_choices()["regions"]
+    assert [region["value"] for region in choices] == regions
+    assert choices[0]["presets"] == ["LONG_FAST", "MEDIUM_FAST"]
+    assert choices[0]["default_preset"] == "LONG_FAST"
+
+
+async def test_websocket_lora(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    hass_read_only_access_token: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = FakeClient()
+    client.async_set_lora = AsyncMock(return_value=True)
+    reload = MagicMock()
+    monkeypatch.setattr(hass.config_entries, "async_schedule_reload", reload)
+    entry = _make_entry(hass, client, require_admin=False)
+    await async_setup_chat(hass, entry)
+    ws = await hass_ws_client(hass)
+    command = {"type": "meshtastic/chat/gateway/lora", "entry_id": entry.entry_id}
+
+    await ws.send_json({"id": 1, **command, "hop_limit": 0})
+    assert (await ws.receive_json())["success"]
+    client.async_set_lora.assert_awaited_once_with(hop_limit=0)
+    reload.assert_not_called()
+
+    refused: tuple[dict[str, Any], ...] = (
+        {},
+        {"hop_limit": 8},
+        {"region": "US"},
+        {"region": "UNSET"},
+        {"modem_preset": "NARROW_FAST"},
+        {"region": "EU_N_868"},  # the current preset is not allowed there
+    )
+    for number, change in enumerate(refused, start=2):
+        await ws.send_json({"id": number, **command, **change})
+        assert (await ws.receive_json())["error"]["code"] == "invalid_format", change
+    client.async_set_lora.assert_awaited_once()
+
+    client.async_set_lora.return_value = False
+    await ws.send_json({"id": 10, **command, "region": "EU_N_868", "modem_preset": "NARROW_FAST"})
+    assert (await ws.receive_json())["success"]
+    reload.assert_called_once_with(entry.entry_id)
+
+    reader = await hass_ws_client(hass, hass_read_only_access_token)
+    await reader.send_json({"id": 1, **command, "hop_limit": 3})
+    assert (await reader.receive_json())["error"]["code"] == "unauthorized"
+    await reader.send_json({"id": 2, "type": "meshtastic/chat/gateways"})
+    assert (await reader.receive_json())["result"][0]["can_edit_settings"] is False
+    await async_unload_chat(hass, entry)

@@ -237,6 +237,16 @@ class FakeClient:
     async def async_get_node_local_config(self) -> dict[str, Any]:
         return {"lora": {"region": "EU_868", "modemPreset": "LONG_FAST", "hopLimit": self.hop_limit}}
 
+    def lora_choices(self) -> dict[str, list[dict[str, Any]]]:
+        presets = ["LONG_FAST", "MEDIUM_FAST"]
+        return {
+            "regions": [
+                {"value": "EU_868", "label": "Europe", "presets": presets, "default_preset": "LONG_FAST"},
+                {"value": "EU_N_868", "label": "Narrow", "presets": ["NARROW_FAST"], "default_preset": "NARROW_FAST"},
+            ],
+            "presets": [{"value": preset, "label": preset} for preset in (*presets, "NARROW_FAST")],
+        }
+
     async def async_get_node_module_config(self) -> dict[str, Any]:
         return {"mqtt": {"enabled": True, "address": "mqtt.example.org"}, "storeForward": {"enabled": False}}
 
@@ -1433,7 +1443,9 @@ async def test_gateway_details_and_map(hass: HomeAssistant, chat_setup: ChatSetu
 
     details = await chat.async_node_details(GATEWAY)
     assert details["is_gateway"] is True
+    assert details["gateway_info"].pop("lora_choices") == FakeClient().lora_choices()
     assert details["gateway_info"] == {
+        "use_preset": True,
         "firmware_version": "2.7.26.abcdef",
         "hw_model": "HELTEC_V3",
         "role": "CLIENT",

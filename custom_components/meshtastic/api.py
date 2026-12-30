@@ -37,7 +37,14 @@ from .aiomeshtastic import (
 )
 from .aiomeshtastic.const import TEXT_MESSAGE_INTERVAL
 from .aiomeshtastic.errors import MeshGatewayIdentityError, MeshRoutingError, MeshtasticError
-from .aiomeshtastic.protobuf import apponly_pb2, channel_pb2, mesh_pb2, portnums_pb2, storeforward_pb2
+from .aiomeshtastic.protobuf import (
+    apponly_pb2,
+    channel_pb2,
+    config_pb2,
+    mesh_pb2,
+    portnums_pb2,
+    storeforward_pb2,
+)
 from .const import (
     CHAT_ACK_TIMEOUT,
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
@@ -51,6 +58,7 @@ from .const import (
     SEND_TEXT_TIMEOUT,
     ConnectionType,
 )
+from .field_metadata import enum_choices
 from .renumber import canonical_node_num, node_public_key
 
 if TYPE_CHECKING:
@@ -1071,6 +1079,57 @@ class MeshtasticApiClient:
         """Star or unstar a node in the gateway's node database."""
         try:
             await self._interface.set_favorite_node(node, favorite=favorite)
+        except MeshtasticError as e:
+            raise self._request_failed(e) from e
+
+    def lora_choices(self) -> dict[str, list[dict[str, Any]]]:
+        """
+        Return the regions and modem presets that can be chosen on the gateway's node, with their labels.
+
+        Since firmware 2.8 the node reports its regions with the presets each allows; regions for licensed operators
+        are left out unless the node is set to licensed operation. Older firmware has the regions up to BR_902 and the
+        presets up to LONG_TURBO, without a rule which go together.
+        """
+        lora = config_pb2.Config.LoRaConfig
+        regions = enum_choices(lora.RegionCode.DESCRIPTOR)
+        presets = enum_choices(lora.ModemPreset.DESCRIPTOR)
+        reported = self._interface.lora_region_presets()
+        if reported is None:
+            regions = [r for r in regions if lora.RegionCode.Value(r["value"]) <= lora.RegionCode.BR_902]
+            presets = [p for p in presets if lora.ModemPreset.Value(p["value"]) <= lora.ModemPreset.LONG_TURBO]
+            names = [preset["value"] for preset in presets]
+            choices = [{**region, "presets": names, "default_preset": "LONG_FAST"} for region in regions]
+        else:
+            is_licensed = bool(self.get_own_node().get("user", {}).get("isLicensed", False))
+            groups = {
+                entry.region: reported.groups[entry.group_index]
+                for entry in reported.region_groups
+                if entry.group_index < len(reported.groups)
+            }
+            known = lora.ModemPreset.DESCRIPTOR.values_by_number
+            choices = [
+                {
+                    **region,
+                    "presets": [known[p].name for p in group.presets if p in known],
+                    "default_preset": known[group.default_preset].name if group.default_preset in known else None,
+                }
+                for region in regions
+                if (group := groups.get(lora.RegionCode.Value(region["value"]))) is not None
+                and (is_licensed or not group.licensed_only)
+            ]
+        return {"regions": [r for r in choices if r["value"] != "UNSET"], "presets": presets}
+
+    async def async_set_lora(
+        self, *, region: str | None = None, modem_preset: str | None = None, hop_limit: int | None = None
+    ) -> bool:
+        """Change LoRa settings of the gateway's node. Return False if its connection has to be set up again."""
+        lora = config_pb2.Config.LoRaConfig
+        try:
+            return await self._interface.write_lora_settings(
+                region=None if region is None else lora.RegionCode.Value(region),
+                modem_preset=None if modem_preset is None else lora.ModemPreset.Value(modem_preset),
+                hop_limit=hop_limit,
+            )
         except MeshtasticError as e:
             raise self._request_failed(e) from e
 

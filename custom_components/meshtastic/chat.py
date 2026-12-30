@@ -306,6 +306,7 @@ class MeshtasticChat:
         self._pending: set[asyncio.Task] = set()
         # held while a channel is checked and written, so a change cannot pass the check of one still being written
         self.channel_lock = asyncio.Lock()
+        self.settings_lock = asyncio.Lock()
 
     @property
     def requires_admin(self) -> bool:
@@ -677,7 +678,9 @@ class MeshtasticChat:
             "role": metadata.get("role") or local_config.get("device", {}).get("role"),
             "region": lora.get("region"),
             "modem_preset": lora.get("modemPreset"),
+            "use_preset": lora.get("usePreset", True),
             "hop_limit": lora.get("hopLimit"),
+            "lora_choices": client.lora_choices(),
             "tx_power": lora.get("txPower"),
             "tx_enabled": lora.get("txEnabled", True),
             "mqtt_enabled": bool(mqtt.get("enabled", False)),
@@ -745,6 +748,38 @@ class MeshtasticChat:
 
     async def async_set_favorite(self, node_id: int, *, favorite: bool) -> None:
         await self.entry.runtime_data.client.async_set_favorite(node_id, favorite=favorite)
+
+    async def async_set_lora(
+        self,
+        *,
+        region: str | None = None,
+        modem_preset: str | None = None,
+        hop_limit: int | None = None,
+        user: User | None = None,
+    ) -> None:
+        """Change LoRa settings of the connected node; one left out stays."""
+        client = self.entry.runtime_data.client
+        changes: dict[str, Any] = {"region": region, "modem_preset": modem_preset, "hop_limit": hop_limit}
+        changes = {name: value for name, value in changes.items() if value is not None}
+        if not changes:
+            msg = "No setting to change"
+            raise vol.Invalid(msg)
+        if region is not None or modem_preset is not None:
+            lora = (await client.async_get_node_local_config()).get("lora", {})
+            choices = {choice["value"]: choice for choice in client.lora_choices()["regions"]}
+            chosen = choices.get(region or lora.get("region", ""))
+            if region is not None and chosen is None:
+                msg = f"The region {region} can't be chosen on this node"
+                raise vol.Invalid(msg)
+            preset = modem_preset or lora.get("modemPreset")
+            is_preset_used = modem_preset is not None or lora.get("usePreset", True)
+            if chosen is not None and is_preset_used and preset not in chosen["presets"]:
+                msg = f"The modem preset {preset} can't be used in the region {chosen['value']}"
+                raise vol.Invalid(msg)
+        is_connected = await client.async_set_lora(**changes)
+        _LOGGER.info("LoRa settings changed by %s: %s", user.name if user else "unknown", changes)
+        if not is_connected:
+            self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
 
     def node_activity(self, node_id: int) -> dict[str, Any]:
         """Count the stored messages from a node, in its direct messages and on the channels."""
@@ -1239,6 +1274,7 @@ def _async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_chat_channel)
     websocket_api.async_register_command(hass, websocket_chat_channel_set)
     websocket_api.async_register_command(hass, websocket_chat_map)
+    websocket_api.async_register_command(hass, websocket_chat_gateway_lora)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "meshtastic/chat/gateways"})
@@ -1275,6 +1311,7 @@ async def websocket_chat_gateways(
                 "prefix": chat.prefix_for(connection.user),
                 "can_clear": connection.user.is_admin,
                 "can_favorite": connection.user.is_admin,
+                "can_edit_settings": connection.user.is_admin,
                 "can_manage_channels": chat.can_manage_channels(connection.user),
                 "conversations": chat.summaries(),
                 "history_size": chat.history_size,
@@ -1550,3 +1587,37 @@ async def websocket_chat_map(
         connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
         return
     connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "meshtastic/chat/gateway/lora",
+        vol.Required("entry_id"): str,
+        vol.Optional("region"): str,
+        vol.Optional("modem_preset"): str,
+        # Config.LoRaConfig.hop_limit, bounded by its field metadata
+        vol.Optional("hop_limit"): vol.All(vol.Coerce(int), vol.Range(min=0, max=7)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_chat_gateway_lora(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    if (chat := _get_chat(hass, connection, msg)) is None:
+        return
+    try:
+        async with chat.settings_lock:
+            await chat.async_set_lora(
+                region=msg.get("region"),
+                modem_preset=msg.get("modem_preset"),
+                hop_limit=msg.get("hop_limit"),
+                user=connection.user,
+            )
+    except vol.Invalid as e:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
+        return
+    except _REQUEST_ERRORS as e:
+        connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
+        return
+    connection.send_result(msg["id"])
