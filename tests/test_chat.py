@@ -6,13 +6,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import probatio as vol
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.storage import Store
 from pytest_homeassistant.common import MockConfigEntry, async_capture_events
 
 from custom_components.meshtastic.aiomeshtastic.connection import ClientApiConnection
@@ -33,6 +36,7 @@ from custom_components.meshtastic.api import (
 )
 from custom_components.meshtastic.chat import (
     DATA_CHAT,
+    DATA_CHAT_FINGERPRINT_SECRET,
     MeshtasticChat,
     MessageStatus,
     _error_text,
@@ -42,7 +46,12 @@ from custom_components.meshtastic.chat import (
     precision_to_meters,
     short_user_name,
 )
-from custom_components.meshtastic.const import CHAT_CHANNEL_NAME_MAX_BYTES, CHAT_MAX_TEXT_BYTES, DOMAIN
+from custom_components.meshtastic.const import (
+    CHAT_CHANNEL_NAME_MAX_BYTES,
+    CHAT_FINGERPRINT_STORAGE_KEY,
+    CHAT_MAX_TEXT_BYTES,
+    DOMAIN,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -1168,6 +1177,59 @@ async def test_channels_with_the_same_name_and_key_get_different_fingerprints(ha
         fingerprints |= {c["fingerprint"] for c in channels if c["index"] in (3, 4)}
 
     assert len(fingerprints) == 4
+
+
+async def test_fingerprints_use_a_private_value_of_the_installation(
+    hass: HomeAssistant, hass_storage: dict[str, Any], hass_ws_client: WebSocketGenerator
+) -> None:
+    """The same channels get the same fingerprints after a restart, and others on another installation."""
+    entry = _make_entry(hass, FakeClient(), require_admin=False)
+
+    async def fingerprints() -> list[str]:
+        chat = await async_setup_chat(hass, entry)
+        return [channel["fingerprint"] for channel in (await chat.async_targets())["channels"]]
+
+    first = await fingerprints()
+    secret = hass_storage[CHAT_FINGERPRINT_STORAGE_KEY]["data"]["secret"]
+    assert len(bytes.fromhex(secret)) == 32
+
+    del hass.data[DATA_CHAT_FINGERPRINT_SECRET]  # as after a restart
+    assert await fingerprints() == first
+
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": "meshtastic/chat/gateways"})
+    assert secret not in json.dumps(await ws.receive_json())
+
+    del hass.data[DATA_CHAT_FINGERPRINT_SECRET]
+    del hass_storage[CHAT_FINGERPRINT_STORAGE_KEY]
+    assert not set(await fingerprints()) & set(first)
+    await async_unload_chat(hass, entry)
+
+
+async def test_gateways_set_up_together_share_the_private_value(
+    hass: HomeAssistant, hass_storage: dict[str, Any]
+) -> None:
+    entries = [_make_entry(hass, FakeClient()) for _ in range(3)]
+    chats = await asyncio.gather(*(async_setup_chat(hass, entry) for entry in entries))
+
+    stored = bytes.fromhex(hass_storage[CHAT_FINGERPRINT_STORAGE_KEY]["data"]["secret"])
+    assert {chat._fingerprint_secret for chat in chats} == {stored}
+    for entry in entries:
+        await async_unload_chat(hass, entry)
+
+
+async def test_the_private_value_is_loaded_again_after_an_error(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry = _make_entry(hass, FakeClient())
+    with monkeypatch.context() as patched:
+        patched.setattr(Store, "async_load", AsyncMock(side_effect=HomeAssistantError("disk")))
+        with pytest.raises(HomeAssistantError):
+            await async_setup_chat(hass, entry)
+
+    chat = await async_setup_chat(hass, entry)
+    assert chat._fingerprint_secret
+    await async_unload_chat(hass, entry)
 
 
 @pytest.mark.parametrize(

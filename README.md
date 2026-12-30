@@ -785,6 +785,8 @@ own Map panel and automations know as well; the chat map does not need them.
 | Channel management from the chat | off | *Administrators only* or *All chat users* lets those users create, rename, re-key, enable or disable channels on the gateway from the channel details; off keeps channels read-only |
 
 History is kept in `.storage/meshtastic.chat.<entry id>` and removed when the gateway is deleted.
+`.storage/meshtastic.chat_fingerprint` holds a random value of this installation, with which the panel recognizes a
+changed channel without learning its key.
 
 ### Automations and other chats
 

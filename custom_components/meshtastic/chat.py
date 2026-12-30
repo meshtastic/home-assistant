@@ -54,6 +54,8 @@ from .const import (
     CHAT_CHANNEL_ROLE_PRIMARY,
     CHAT_CHANNEL_ROLE_SECONDARY,
     CHAT_DEDUPLICATE_WINDOW,
+    CHAT_FINGERPRINT_STORAGE_KEY,
+    CHAT_FINGERPRINT_STORAGE_VERSION,
     CHAT_HISTORY_PAGE_SIZE,
     CHAT_HISTORY_PAGE_SIZE_MAX,
     CHAT_MAX_TEXT_BYTES,
@@ -98,6 +100,7 @@ _LOGGER = LOGGER.getChild(__name__)
 SIGNAL_CHAT_UPDATE = f"{DOMAIN}_chat_update"
 
 DATA_CHAT: HassKey[dict[str, MeshtasticChat]] = HassKey(f"{DOMAIN}_chat")
+DATA_CHAT_FINGERPRINT_SECRET: HassKey[asyncio.Task[bytes]] = HassKey(f"{DOMAIN}_chat_fingerprint_secret")
 DATA_CHAT_WEBSOCKET_REGISTERED: HassKey[bool] = HassKey(f"{DOMAIN}_chat_websocket")
 
 CONVERSATION_CHANNEL = "channel"
@@ -175,9 +178,38 @@ class ChannelChangedError(vol.Invalid):
     """The slot of a channel conversation no longer holds the channel that a message was written for."""
 
 
-def _channel_fingerprint(entry_id: str, index: int, channel: ChannelIdentity) -> str:
-    """Tell a channel from another one in the same slot by its name and key, without giving away the key."""
-    digest = hashlib.blake2b(f"{entry_id}:{index}".encode(), digest_size=16)
+async def _async_load_fingerprint_secret(hass: HomeAssistant) -> bytes:
+    store: Store[dict[str, str]] = Store(
+        hass, CHAT_FINGERPRINT_STORAGE_VERSION, CHAT_FINGERPRINT_STORAGE_KEY, private=True
+    )
+    if data := await store.async_load():
+        return bytes.fromhex(data["secret"])
+    secret = secrets.token_bytes(32)
+    await store.async_save({"secret": secret.hex()})
+    return secret
+
+
+async def _async_fingerprint_secret(hass: HomeAssistant) -> bytes:
+    """Return the private value of this installation; gateways that are set up at the same time share one load."""
+    if (task := hass.data.get(DATA_CHAT_FINGERPRINT_SECRET)) is None:
+        task = hass.async_create_task(_async_load_fingerprint_secret(hass), "meshtastic chat fingerprint secret")
+        hass.data[DATA_CHAT_FINGERPRINT_SECRET] = task
+    try:
+        return await asyncio.shield(task)
+    except Exception:
+        # load it again at the next setup
+        if hass.data.get(DATA_CHAT_FINGERPRINT_SECRET) is task:
+            del hass.data[DATA_CHAT_FINGERPRINT_SECRET]
+        raise
+
+
+def _channel_fingerprint(secret: bytes, entry_id: str, index: int, channel: ChannelIdentity) -> str:
+    """
+    Tell a channel from another one in the same slot by its name and key, without giving away the key.
+
+    Every chat user receives it. The secret stays on the server, so that nobody can test guesses of the key against it.
+    """
+    digest = hashlib.blake2b(f"{entry_id}:{index}".encode(), key=secret, digest_size=16)
     digest.update(b"\0")
     digest.update(channel.key.encode())
     digest.update(b"\0")
@@ -296,6 +328,7 @@ class MeshtasticChat:
         self._store: Store[dict[str, Any]] = Store(
             hass, CHAT_STORAGE_VERSION, f"{DOMAIN}.chat.{entry.entry_id}", private=True
         )
+        self._fingerprint_secret = b""
         self._conversations: dict[str, list[dict[str, Any]]] = {}
         self._history_size = int(
             chat_options(entry).get(CONF_OPTION_CHAT_HISTORY_SIZE, CONF_OPTION_CHAT_HISTORY_SIZE_DEFAULT)
@@ -344,6 +377,7 @@ class MeshtasticChat:
         return self.entry.runtime_data.coordinator.gateway_available
 
     async def async_setup(self) -> None:
+        self._fingerprint_secret = await _async_fingerprint_secret(self.hass)
         data = await self._store.async_load()
         if data:
             self._conversations = {k: list(v) for k, v in data.get("conversations", {}).items()}
@@ -544,7 +578,7 @@ class MeshtasticChat:
                     "name": _channel_name(channel),
                     "primary": role == CHAT_CHANNEL_ROLE_PRIMARY,
                     "public": _is_public_channel(channel.get("settings", {}).get("psk")),
-                    "fingerprint": _channel_fingerprint(self.entry.entry_id, index, on_air[index]),
+                    "fingerprint": self._fingerprint(index, on_air[index]),
                     "conversation": channel_conversation(index),
                 }
             )
@@ -575,10 +609,13 @@ class MeshtasticChat:
         targets: dict[str, Any] = {"channels": channels, "nodes": nodes, "free_channel_indexes": free_indexes}
         return targets
 
+    def _fingerprint(self, index: int, channel: ChannelIdentity) -> str:
+        return _channel_fingerprint(self._fingerprint_secret, self.entry.entry_id, index, channel)
+
     async def _async_require_channel(self, index: int, fingerprint: str) -> None:
         client = self.entry.runtime_data.client
         channel = (await async_channels_on_air(client, await client.async_get_channels())).get(index)
-        if channel is None or _channel_fingerprint(self.entry.entry_id, index, channel) != fingerprint:
+        if channel is None or self._fingerprint(index, channel) != fingerprint:
             msg = "The channel was removed or replaced, or its name or key changed. The message was not sent."
             raise ChannelChangedError(msg)
 

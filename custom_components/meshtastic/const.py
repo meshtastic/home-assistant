@@ -96,6 +96,8 @@ CONF_OPTION_CHAT_HISTORY_SIZE_MIN = 10
 CONF_OPTION_CHAT_HISTORY_SIZE_MAX = 2000
 
 CHAT_STORAGE_VERSION = 1
+CHAT_FINGERPRINT_STORAGE_KEY = "meshtastic.chat_fingerprint"
+CHAT_FINGERPRINT_STORAGE_VERSION = 1
 CHAT_STORAGE_SAVE_DELAY = 10  # seconds the history is held back before it is written to disk
 CHAT_TARGETS_TIMEOUT = 5
 CHAT_MAX_TEXT_BYTES = 200  # a Meshtastic text message, sender prefix included
