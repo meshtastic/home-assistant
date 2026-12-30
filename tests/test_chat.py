@@ -365,6 +365,27 @@ async def test_receive_channel_and_direct_messages(hass: HomeAssistant, chat_set
     assert chat.node_activity(0x12345678) == {"direct": 0, "channels": 0, "total": 0, "last_ts": None}
 
 
+async def test_summary_keeps_latest_incoming_after_a_reply(hass: HomeAssistant, chat_setup: ChatSetup) -> None:
+    # a browser that never loaded the history judges unread from the summary alone,
+    # so an outgoing reply must not replace the incoming message waiting to be read
+    entry, chat, _ = chat_setup
+
+    await chat.async_send("channel:1", "outgoing only")
+    await hass.async_block_till_done()
+    assert chat.summaries()["channel:1"]["last_in_ts"] is None
+
+    _fire_text(hass, entry, channel=1, message_id=20, text="waiting")
+    await hass.async_block_till_done()
+    incoming = chat.history("channel:1")[-1]
+    assert chat.summaries()["channel:1"]["last_in_ts"] == incoming["ts"]
+
+    await chat.async_send("channel:1", "reply from another client")
+    await hass.async_block_till_done()
+    summary = chat.summaries()["channel:1"]
+    assert summary["direction"] == "out"
+    assert summary["last_in_ts"] == incoming["ts"]
+
+
 @pytest.mark.parametrize(
     ("conversation", "ack", "expected_status", "expected_to", "expected_channel"),
     [
@@ -664,6 +685,29 @@ async def test_websocket_non_admin_allowed(
     )
     response = await ws.receive_json()
     assert response["error"]["code"] == "unauthorized"
+    await async_unload_chat(hass, entry)
+
+
+async def test_websocket_tells_how_many_messages_are_kept(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    """The panel trims what it shows to the same limit as the stored history."""
+    entry = _make_entry(hass, FakeClient(), history_size=10)
+    await async_setup_chat(hass, entry)
+    for number in range(1, 12):
+        _fire_text(hass, entry, channel=1, message_id=number, text=str(number))
+    await hass.async_block_till_done()
+    ws = await hass_ws_client(hass)
+
+    await ws.send_json({"id": 1, "type": "meshtastic/chat/gateways"})
+    gateway = (await ws.receive_json())["result"][0]
+    assert gateway["history_size"] == 10
+    assert gateway["conversations"]["channel:1"]["count"] == 10
+
+    await ws.send_json(
+        {"id": 2, "type": "meshtastic/chat/history", "entry_id": entry.entry_id, "conversation": "channel:1"}
+    )
+    assert [m["text"] for m in (await ws.receive_json())["result"]] == [str(number) for number in range(2, 12)]
     await async_unload_chat(hass, entry)
 
 
