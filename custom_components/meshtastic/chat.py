@@ -343,13 +343,23 @@ class MeshtasticChat:
         # held while a channel is checked and written, so a change cannot pass the check of one still being written
         self.channel_lock = asyncio.Lock()
         self._settings_lock = asyncio.Lock()
+        self._settings_limits: set[asyncio.Timeout] = set()
 
     @contextlib.asynccontextmanager
     async def settings_change(self) -> AsyncIterator[None]:
-        """Change the gateway's settings one request at a time, giving up on a gateway that does not come back."""
+        """
+        Change the gateway's settings one request at a time, giving up on a gateway that does not come back.
+
+        Unloading the entry gives up too, as the answer cannot arrive over the connection it closes.
+        """
         try:
-            async with asyncio.timeout(CHAT_SETTINGS_TIMEOUT) as limit, self._settings_lock:
-                yield
+            async with asyncio.timeout(CHAT_SETTINGS_TIMEOUT) as limit:
+                self._settings_limits.add(limit)
+                try:
+                    async with self._settings_lock:
+                        yield
+                finally:
+                    self._settings_limits.discard(limit)
         except TimeoutError as e:
             if not limit.expired():
                 raise
@@ -416,6 +426,9 @@ class MeshtasticChat:
         if self._unsubscribe_coordinator:
             self._unsubscribe_coordinator()
             self._unsubscribe_coordinator = None
+        for limit in self._settings_limits:
+            if not limit.expired():
+                limit.reschedule(self.hass.loop.time())
         for task in list(self._pending):
             task.cancel()
         if self._pending:
