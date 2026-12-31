@@ -422,6 +422,45 @@ async def test_summary_keeps_latest_incoming_after_a_reply(hass: HomeAssistant, 
     assert summary["last_in_ts"] == incoming["ts"]
 
 
+async def test_live_update_clears_latest_incoming_when_history_trims_it(hass: HomeAssistant) -> None:
+    # a browser that never opened the conversation keeps the unread dot from the
+    # live updates alone, so an update must say when trimming pushed the only
+    # incoming message out of stored history instead of leaving the dot behind
+    client = FakeClient()
+    entry = _make_entry(hass, client, history_size=10)
+    chat = await async_setup_chat(hass, entry)
+    updates: list[dict[str, Any]] = []
+    remove = async_dispatcher_connect(hass, SIGNAL_CHAT_UPDATE, updates.append)
+    try:
+        _fire_text(hass, entry, channel=1, message_id=30, text="waiting")
+        await hass.async_block_till_done()
+        incoming = chat.history("channel:1")[-1]
+        assert updates[-1]["last_in_ts"] == incoming["ts"]
+        assert chat.summaries()["channel:1"]["last_in_ts"] == incoming["ts"]
+
+        for i in range(9):
+            await chat.async_send("channel:1", f"reply {i}")
+        await hass.async_block_till_done()
+        # the incoming message is still stored, so the dot stays
+        assert updates[-1]["last_in_ts"] == incoming["ts"]
+        assert chat.summaries()["channel:1"]["last_in_ts"] == incoming["ts"]
+
+        await chat.async_send("channel:1", "reply 9")
+        await hass.async_block_till_done()
+        # the tenth reply trimmed the only incoming message out of history
+        assert [m["direction"] for m in chat.history("channel:1")] == ["out"] * 10
+        assert updates[-1]["last_in_ts"] is None
+        assert chat.summaries()["channel:1"]["last_in_ts"] is None
+        assert chat.summaries()["channel:1"]["count"] == 10
+
+        _fire_text(hass, entry, channel=1, message_id=31, text="again")
+        await hass.async_block_till_done()
+        assert updates[-1]["last_in_ts"] == chat.history("channel:1")[-1]["ts"]
+    finally:
+        remove()
+        await async_unload_chat(hass, entry)
+
+
 @pytest.mark.parametrize(
     ("conversation", "ack", "expected_status", "expected_to", "expected_channel"),
     [

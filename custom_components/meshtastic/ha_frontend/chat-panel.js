@@ -858,7 +858,13 @@ class MeshtasticChatPanel extends HTMLElement {
         direction: message.direction,
         from_short: message.from_short,
         count: Math.min(summary.count + 1, gateway.history_size ?? Infinity),
-        last_in_ts: message.direction === "in" ? message.ts : summary.last_in_ts || null,
+        // the gateway reports the latest incoming message still in stored
+        // history, so trimming it out clears the unread dot without a reload
+        last_in_ts: Object.hasOwn(update, "last_in_ts")
+          ? update.last_in_ts
+          : message.direction === "in"
+            ? message.ts
+            : summary.last_in_ts || null,
       };
       if (!this._conversationInfo(gateway, update.conversation)) {
         // message from a node the gateway did not know when the list was loaded
