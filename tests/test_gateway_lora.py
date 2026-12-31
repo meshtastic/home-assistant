@@ -8,7 +8,7 @@ import asyncio
 import contextlib
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
@@ -279,27 +279,70 @@ async def test_websocket_lora(
 
     client.may_be_renumbered = True
     first_region = {**command, "region": "EU_N_868", "modem_preset": "NARROW_FAST"}
-    await ws.send_json({"id": 10, **first_region})
-    assert (await ws.receive_json())["success"]
-    reload.assert_called_once_with(entry.entry_id)
-
     # the node can have made the change although it is reported as failed, also when it is given up
     failures = (MeshtasticApiClientError("No acknowledgement"), TimeoutError("No answer"))
     for number, failure in enumerate(failures, start=11):
         client.async_set_lora.side_effect = failure
         await ws.send_json({"id": number, **first_region})
         assert str(failure) in (await ws.receive_json())["error"]["message"]
-    assert reload.call_count == 3
+    assert reload.call_args_list == [call(entry.entry_id)] * 2
     entry.mock_state(hass, ConfigEntryState.UNLOAD_IN_PROGRESS)
     await ws.send_json({"id": 13, **first_region})
     assert not (await ws.receive_json())["success"]
-    assert reload.call_count == 3
+    assert reload.call_count == 2
 
     reader = await hass_ws_client(hass, hass_read_only_access_token)
     await reader.send_json({"id": 1, **command, "hop_limit": 3})
     assert (await reader.receive_json())["error"]["code"] == "unauthorized"
     await reader.send_json({"id": 2, "type": "meshtastic/chat/gateways"})
     assert (await reader.receive_json())["result"][0]["can_edit_settings"] is False
+    await async_unload_chat(hass, entry)
+
+
+@pytest.mark.parametrize(
+    ("stored", "error"),
+    [
+        ({"region": "EU_N_868", "modemPreset": "NARROW_FAST"}, None),
+        ({"modemPreset": "NARROW_FAST"}, "did not store the settings as requested, it now uses region UNSET"),
+        (None, "did not come back in time to verify it"),
+    ],
+    ids=["stored", "dropped", "stays-away"],
+)
+async def test_first_region_is_verified_after_the_reload(
+    hass: HomeAssistant,
+    hass_ws_client: WebSocketGenerator,
+    monkeypatch: pytest.MonkeyPatch,
+    stored: dict[str, Any] | None,
+    error: str | None,
+) -> None:
+    client = FakeClient()
+    client.async_set_lora = AsyncMock()
+    client.may_be_renumbered = True
+    entry = _make_entry(hass, client)
+    entry.mock_state(hass, ConfigEntryState.LOADED)
+    await async_setup_chat(hass, entry)
+
+    async def set_up_again() -> None:
+        await asyncio.sleep(0)
+        entry.mock_state(hass, ConfigEntryState.LOADED)
+
+    def reload(_entry_id: str) -> None:
+        entry.mock_state(hass, ConfigEntryState.SETUP_IN_PROGRESS)
+        if stored is not None:
+            entry.runtime_data.client = FakeClient()
+            entry.runtime_data.client.async_get_node_local_config = AsyncMock(return_value={"lora": stored})
+            hass.async_create_task(set_up_again(), eager_start=False)
+
+    monkeypatch.setattr(hass.config_entries, "async_schedule_reload", reload)
+    if stored is None:
+        monkeypatch.setattr("custom_components.meshtastic.chat.CHAT_SETTINGS_TIMEOUT", 0.05)
+    ws = await hass_ws_client(hass)
+    command = {"type": "meshtastic/chat/gateway/lora", "entry_id": entry.entry_id}
+    await ws.send_json({"id": 1, **command, "region": "EU_N_868", "modem_preset": "NARROW_FAST"})
+    answer = await asyncio.wait_for(ws.receive_json(), 5)
+    assert answer["success"] is (error is None)
+    if error is not None:
+        assert error in answer["error"]["message"]
     await async_unload_chat(hass, entry)
 
 

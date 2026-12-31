@@ -771,7 +771,7 @@ Assistant log with the user's name.
   node in its details, under *Settings*. Only what the node's firmware offers can be chosen: since firmware 2.8 the
   node reports the presets each region allows. A new region or preset puts the frequency slot back to automatic, and
   the node may restart. After the first region of a new node the gateway is set up again, as firmware 2.8 then gives
-  the node its key and number.
+  the node its key and number, and the settings are compared with the requested ones once it is back.
 
 <p align="center"><img src="docs/mesh-chat/gateway.png" width="800" alt="The gateway's details with the gauges, and received messages with their signal under the text"></p>
 - **Map of the mesh**: the map button in the toolbar replaces the conversation with a full-size map of every node
