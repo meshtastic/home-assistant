@@ -2570,8 +2570,15 @@ class MeshInterface:
         is_first_region = before.region == config_pb2.Config.LoRaConfig.RegionCode.UNSET != config.lora.region
         if is_first_region and self._firmware_limits_precision():
             return False
-        with self._verifying():
-            stored = (await self._request_own_config(config_type, "lora")).lora
+        try:
+            with self._verifying():
+                stored = (await self._request_own_config(config_type, "lora")).lora
+        except MeshInterfaceRequestError:
+            # the node reports its settings by itself only after a restart, which not every change here needs, so ask
+            # once more for the ones to show
+            with contextlib.suppress(MeshInterfaceRequestError):
+                await self._request_own_config(config_type, "lora")
+            raise
         if (stored.region, stored.use_preset, stored.modem_preset, stored.hop_limit) != (
             *wanted,
             config.lora.hop_limit,

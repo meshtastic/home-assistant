@@ -104,7 +104,8 @@ async def test_an_unexpected_answer_does_not_verify_the_change(answer: admin_pb2
         await interface.write_lora_settings(hop_limit=5)
     lora = radio.config.lora
     assert (lora.hop_limit, lora.region, lora.tx_enabled, lora.tx_power, lora.channel_num) == (5, LoRa.US, True, 20, 7)
-    assert interface._connected_node_local_config.lora.region == LoRa.US
+    # read once more for the details, as the node does not restart for this change
+    assert interface._connected_node_local_config.lora == lora
     assert not interface._connected_node_local_config.HasField("device")
 
 
