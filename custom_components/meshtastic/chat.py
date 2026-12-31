@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import math
 import secrets
 import time
@@ -19,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 import probatio as vol
 from homeassistant.components import websocket_api
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_connect, async_dispatcher_send
@@ -35,6 +37,7 @@ from .api import (
     EVENT_MESHTASTIC_API_TEXT_MESSAGE,
     MeshtasticApiClientError,
 )
+from .channel_identity import async_channels_on_air
 from .const import (
     CHAT_ACK_TIMEOUT,
     CHAT_CHANNEL_COUNT,
@@ -51,6 +54,8 @@ from .const import (
     CHAT_CHANNEL_ROLE_PRIMARY,
     CHAT_CHANNEL_ROLE_SECONDARY,
     CHAT_DEDUPLICATE_WINDOW,
+    CHAT_FINGERPRINT_STORAGE_KEY,
+    CHAT_FINGERPRINT_STORAGE_VERSION,
     CHAT_HISTORY_PAGE_SIZE,
     CHAT_HISTORY_PAGE_SIZE_MAX,
     CHAT_MAX_TEXT_BYTES,
@@ -87,6 +92,7 @@ if TYPE_CHECKING:
     from homeassistant.auth.models import User
     from homeassistant.config_entries import ConfigEntry
 
+    from .channel_identity import ChannelIdentity
     from .data import MeshtasticConfigEntry
 
 _LOGGER = LOGGER.getChild(__name__)
@@ -94,6 +100,8 @@ _LOGGER = LOGGER.getChild(__name__)
 SIGNAL_CHAT_UPDATE = f"{DOMAIN}_chat_update"
 
 DATA_CHAT: HassKey[dict[str, MeshtasticChat]] = HassKey(f"{DOMAIN}_chat")
+DATA_CHAT_FINGERPRINT_SECRET: HassKey[asyncio.Task[bytes]] = HassKey(f"{DOMAIN}_chat_fingerprint_secret")
+DATA_CHAT_FINGERPRINT_SECRET_UNSAVED: HassKey[bytes] = HassKey(f"{DOMAIN}_chat_fingerprint_secret_unsaved")
 DATA_CHAT_WEBSOCKET_REGISTERED: HassKey[bool] = HassKey(f"{DOMAIN}_chat_websocket")
 
 CONVERSATION_CHANNEL = "channel"
@@ -167,6 +175,71 @@ def _is_public_channel(psk: str | None) -> bool:
     return length is not None and length <= 1
 
 
+class ChannelChangedError(vol.Invalid):
+    """The slot of a channel conversation no longer holds the channel that a message was written for."""
+
+
+def _fingerprint_store(hass: HomeAssistant) -> Store[dict[str, str]]:
+    return Store(hass, CHAT_FINGERPRINT_STORAGE_VERSION, CHAT_FINGERPRINT_STORAGE_KEY, private=True)
+
+
+async def _async_save_fingerprint_secret(hass: HomeAssistant, secret: bytes) -> bool:
+    """Save the private value and check that it landed; Store.async_save only logs a failed write."""
+    store = _fingerprint_store(hass)
+    await store.async_save({"secret": secret.hex()})
+    try:
+        data = await store.async_load()
+    except Exception:  # noqa: BLE001  # an unreadable store is retried at the next setup, like a failed write
+        return False
+    return data is not None and data.get("secret") == secret.hex()
+
+
+async def _async_load_fingerprint_secret(hass: HomeAssistant) -> bytes:
+    if data := await _fingerprint_store(hass).async_load():
+        return bytes.fromhex(data["secret"])
+    secret = secrets.token_bytes(32)
+    if not await _async_save_fingerprint_secret(hass, secret):
+        # keep the value that fingerprints are already using and save it at the next setup, so that a
+        # transient write failure does not change the fingerprint of an unchanged channel after a restart
+        hass.data[DATA_CHAT_FINGERPRINT_SECRET_UNSAVED] = secret
+        _LOGGER.warning("Mesh Chat could not save its private fingerprint value; it will retry at the next setup")
+    return secret
+
+
+async def _async_fingerprint_secret(hass: HomeAssistant) -> bytes:
+    """Return the private value of this installation; gateways that are set up at the same time share one load."""
+    if unsaved := hass.data.get(DATA_CHAT_FINGERPRINT_SECRET_UNSAVED):
+        if await _async_save_fingerprint_secret(hass, unsaved) and (
+            hass.data.get(DATA_CHAT_FINGERPRINT_SECRET_UNSAVED) is unsaved
+        ):
+            del hass.data[DATA_CHAT_FINGERPRINT_SECRET_UNSAVED]
+        return unsaved
+    if (task := hass.data.get(DATA_CHAT_FINGERPRINT_SECRET)) is None:
+        task = hass.async_create_task(_async_load_fingerprint_secret(hass), "meshtastic chat fingerprint secret")
+        hass.data[DATA_CHAT_FINGERPRINT_SECRET] = task
+    try:
+        return await asyncio.shield(task)
+    except Exception:
+        # load it again at the next setup
+        if hass.data.get(DATA_CHAT_FINGERPRINT_SECRET) is task:
+            del hass.data[DATA_CHAT_FINGERPRINT_SECRET]
+        raise
+
+
+def _channel_fingerprint(secret: bytes, entry_id: str, index: int, channel: ChannelIdentity) -> str:
+    """
+    Tell a channel from another one in the same slot by its name and key, without giving away the key.
+
+    Every chat user receives it. The secret stays on the server, so that nobody can test guesses of the key against it.
+    """
+    digest = hashlib.blake2b(f"{entry_id}:{index}".encode(), key=secret, digest_size=16)
+    digest.update(b"\0")
+    digest.update(channel.key.encode())
+    digest.update(b"\0")
+    digest.update(channel.name.encode())
+    return digest.hexdigest()
+
+
 def precision_to_meters(precision_bits: int | None) -> int | None:
     """Convert the number of position bits a node (or channel) shares to a precision in meters."""
     # https://github.com/meshtastic/Meshtastic-Android/issues/893: 2 bits ~ 5976 km, each extra bit halves it
@@ -225,6 +298,10 @@ def _error_text(error: Exception) -> str:
     return str(shown) or type(shown).__name__
 
 
+def _not_sent() -> HomeAssistantError:
+    return HomeAssistantError(translation_domain=DOMAIN, translation_key="message_not_sent")
+
+
 def _user_fields(node_id: int, user: Mapping[str, Any]) -> dict[str, Any]:
     """Describe a node by the user part of its node database entry, the way the panel shows it."""
     user_id = user.get("id") or f"!{node_id:08x}"
@@ -274,6 +351,7 @@ class MeshtasticChat:
         self._store: Store[dict[str, Any]] = Store(
             hass, CHAT_STORAGE_VERSION, f"{DOMAIN}.chat.{entry.entry_id}", private=True
         )
+        self._fingerprint_secret = b""
         self._conversations: dict[str, list[dict[str, Any]]] = {}
         self._history_size = int(
             chat_options(entry).get(CONF_OPTION_CHAT_HISTORY_SIZE, CONF_OPTION_CHAT_HISTORY_SIZE_DEFAULT)
@@ -306,6 +384,10 @@ class MeshtasticChat:
         return chat_options(self.entry).get(CONF_OPTION_CHAT_PREFIX_SENDER, CONF_OPTION_CHAT_PREFIX_SENDER_DEFAULT)
 
     @property
+    def history_size(self) -> int:
+        return self._history_size
+
+    @property
     def gateway_node(self) -> Mapping[str, Any]:
         return self.entry.runtime_data.gateway_node or {}
 
@@ -318,6 +400,7 @@ class MeshtasticChat:
         return self.entry.runtime_data.coordinator.gateway_available
 
     async def async_setup(self) -> None:
+        self._fingerprint_secret = await _async_fingerprint_secret(self.hass)
         data = await self._store.async_load()
         if data:
             self._conversations = {k: list(v) for k, v in data.get("conversations", {}).items()}
@@ -359,12 +442,25 @@ class MeshtasticChat:
             return f"Meshtastic {user_id[-4:]}", user_id[-4:], user_id
         return node.long_name or user_id, node.short_name or user_id[-4:], node.user_id or user_id
 
+    def _last_in_ts(self, conversation: str) -> float | None:
+        # the panel judges unread from this when it has no loaded history, so it
+        # must follow stored history: a reply keeps it, trimming the last
+        # incoming message out of history clears it
+        messages = self._conversations.get(conversation, [])
+        return max((m["ts"] for m in messages if m["direction"] == "in"), default=None)
+
     def _publish(self, kind: str, conversation: str, message: dict[str, Any]) -> None:
         self._store.async_delay_save(self._data_to_save, CHAT_STORAGE_SAVE_DELAY)
         async_dispatcher_send(
             self.hass,
             SIGNAL_CHAT_UPDATE,
-            {"entry_id": self.entry.entry_id, "kind": kind, "conversation": conversation, "message": dict(message)},
+            {
+                "entry_id": self.entry.entry_id,
+                "kind": kind,
+                "conversation": conversation,
+                "message": dict(message),
+                "last_in_ts": self._last_in_ts(conversation),
+            },
         )
 
     def _append(self, conversation: str, message: dict[str, Any]) -> None:
@@ -494,6 +590,7 @@ class MeshtasticChat:
                 "direction": last["direction"],
                 "from_short": last.get("from_short"),
                 "count": len(messages),
+                "last_in_ts": self._last_in_ts(conversation),
             }
         return result
 
@@ -501,7 +598,9 @@ class MeshtasticChat:
         client = self.entry.runtime_data.client
         channels = []
         used_indexes = set()
-        for channel in await client.async_get_channels():
+        device_channels = await client.async_get_channels()
+        on_air = await async_channels_on_air(client, device_channels)
+        for channel in device_channels:
             role = channel.get("role")
             if role == CHAT_CHANNEL_ROLE_DISABLED:
                 continue
@@ -513,6 +612,7 @@ class MeshtasticChat:
                     "name": _channel_name(channel),
                     "primary": role == CHAT_CHANNEL_ROLE_PRIMARY,
                     "public": _is_public_channel(channel.get("settings", {}).get("psk")),
+                    "fingerprint": self._fingerprint(index, on_air[index]),
                     "conversation": channel_conversation(index),
                 }
             )
@@ -535,6 +635,7 @@ class MeshtasticChat:
                     "battery_level": node.get("deviceMetrics", {}).get("batteryLevel"),
                     "has_position": "latitude" in node.get("position", {}),
                     "favorite": bool(node.get("isFavorite", False)),
+                    "ignored": bool(node.get("isIgnored", False)),
                     "has_public_key": bool(user.get("publicKey")),
                     "conversation": node_conversation(node_id),
                 }
@@ -542,6 +643,16 @@ class MeshtasticChat:
         free_indexes = [i for i in range(1, CHAT_CHANNEL_COUNT) if i not in used_indexes]
         targets: dict[str, Any] = {"channels": channels, "nodes": nodes, "free_channel_indexes": free_indexes}
         return targets
+
+    def _fingerprint(self, index: int, channel: ChannelIdentity) -> str:
+        return _channel_fingerprint(self._fingerprint_secret, self.entry.entry_id, index, channel)
+
+    async def _async_require_channel(self, index: int, fingerprint: str) -> None:
+        client = self.entry.runtime_data.client
+        channel = (await async_channels_on_air(client, await client.async_get_channels())).get(index)
+        if channel is None or self._fingerprint(index, channel) != fingerprint:
+            msg = "The channel was removed or replaced, or its name or key changed. The message was not sent."
+            raise ChannelChangedError(msg)
 
     def _device_id(self, node_id: int) -> str | None:
         device = dr.async_get(self.hass).async_get_device_by_identifier((DOMAIN, str(node_id)), self.entry.entry_id)
@@ -601,7 +712,8 @@ class MeshtasticChat:
             "role": node_role(user),
             "is_licensed": bool(user.get("isLicensed", False)),
             "has_public_key": bool(user.get("publicKey")),
-            "favorite": bool(node.get("isFavorite", False)),
+            # the firmware reports its own node as a favorite to every client (PhoneAPI.cpp), nobody chose it
+            "favorite": node_id != self.gateway_id and bool(node.get("isFavorite", False)),
             "ignored": bool(node.get("isIgnored", False)),
             "last_heard": node.get("lastHeard"),
             "hops_away": node.get("hopsAway"),
@@ -706,6 +818,17 @@ class MeshtasticChat:
 
     async def async_set_favorite(self, node_id: int, *, favorite: bool) -> None:
         await self.entry.runtime_data.client.async_set_favorite(node_id, favorite=favorite)
+
+    async def async_set_ignored(self, node_id: int, *, ignored: bool) -> None:
+        if node_id == self.gateway_id:
+            msg = "The gateway cannot ignore itself"
+            raise vol.Invalid(msg)
+        client = self.entry.runtime_data.client
+        # firmware acknowledges the request for a node it does not know, but released versions then do nothing
+        if node_id not in await client.async_get_all_nodes():
+            msg = f"Unknown node {node_id}"
+            raise vol.Invalid(msg)
+        await client.async_set_ignored(node_id, ignored=ignored)
 
     def node_activity(self, node_id: int) -> dict[str, Any]:
         """Count the stored messages from a node, in its direct messages and on the channels."""
@@ -913,8 +1036,10 @@ class MeshtasticChat:
         sent_by: str | None = None,
         channel_index: int | None = None,
         reply_to: str | None = None,
+        fingerprint: str | None = None,
         want_ack: bool = True,
         raise_on_error: bool = False,
+        hop_limit: int | None = None,
     ) -> dict[str, Any]:
         """
         Send a message and keep it in the history.
@@ -925,11 +1050,13 @@ class MeshtasticChat:
         decides (the node's PKI channel or the primary channel).
         ``reply_to`` is the id of a message of the same conversation this one answers: it is sent as a Meshtastic
         reply (the apps show it as a quote) and kept with the quoted text.
+        ``fingerprint`` refuses the message when the channel of the conversation is not the one with that fingerprint.
         ``want_ack`` requests an acknowledgement and tracks the delivery of the message; without it the message is
         only handed to the mesh and shown as sent.
         ``raise_on_error`` makes the call wait until the radio has taken the message and raise the error when it
         could not be sent, like sending without the chat does; the delivery itself still runs in the background.
-        The failed message stays in the history.
+        The failed message stays in the history. ``hop_limit`` sets how many hops this one message may
+        travel; without it the radio's configured limit is used.
         """
         kind, target = parse_conversation(conversation)
         prefix = self.prefix_for(user)
@@ -949,6 +1076,8 @@ class MeshtasticChat:
                 raise vol.Invalid(msg)
 
         if kind == CONVERSATION_CHANNEL:
+            if fingerprint is not None:
+                await self._async_require_channel(target, fingerprint)
             destination = MeshInterface.BROADCAST_NUM
             channel_index = target
         else:
@@ -981,7 +1110,13 @@ class MeshtasticChat:
         handed_over: asyncio.Future[None] | None = self.hass.loop.create_future() if raise_on_error else None
         task = self.hass.async_create_background_task(
             self._async_deliver(
-                conversation, message, destination, channel_index, want_ack=want_ack, handed_over=handed_over
+                conversation,
+                message,
+                destination,
+                channel_index,
+                want_ack=want_ack,
+                handed_over=handed_over,
+                hop_limit=hop_limit,
             ),
             name=f"{DOMAIN}_chat_send_{message['id']}",
         )
@@ -989,7 +1124,7 @@ class MeshtasticChat:
         task.add_done_callback(self._pending.discard)
         if handed_over is not None:
             # never leave the caller waiting, whatever ends the delivery
-            task.add_done_callback(lambda _: None if handed_over.done() else handed_over.set_result(None))
+            task.add_done_callback(lambda _: None if handed_over.done() else handed_over.set_exception(_not_sent()))
             await asyncio.shield(handed_over)
         return dict(message)
 
@@ -1002,10 +1137,15 @@ class MeshtasticChat:
         *,
         want_ack: bool = True,
         handed_over: asyncio.Future[None] | None = None,
+        hop_limit: int | None = None,
     ) -> None:
         client = self.entry.runtime_data.client
 
+        is_sent = False
+
         def _handed_over() -> None:
+            nonlocal is_sent
+            is_sent = True
             if handed_over is not None and not handed_over.done():
                 handed_over.set_result(None)
 
@@ -1018,6 +1158,7 @@ class MeshtasticChat:
                     ack_timeout=CHAT_ACK_TIMEOUT,
                     packet_id=message["packet_id"],
                     reply_id=message["reply_to"],
+                    hop_limit=hop_limit,
                     on_sent=_handed_over,
                 )
             else:
@@ -1028,34 +1169,43 @@ class MeshtasticChat:
                     channel_index=channel_index,
                     packet_id=message["packet_id"],
                     reply_id=message["reply_to"],
+                    hop_limit=hop_limit,
                 )
         except asyncio.CancelledError:
-            message["status"] = MessageStatus.NO_ACK
+            if client.is_write_interrupted(message["packet_id"]):
+                _handed_over()
+            message.update(
+                {"status": MessageStatus.NO_ACK}
+                if is_sent
+                else {"status": MessageStatus.FAILED, "error": "Stopped before it was sent"}
+            )
             self._publish("update", conversation, message)
-            _handed_over()
             raise
         except (MeshtasticApiClientError, ValueError) as e:
             _LOGGER.debug("Failed to send chat message", exc_info=True)
-            message["status"] = MessageStatus.FAILED
-            message["error"] = _error_text(e)
-            self._publish("update", conversation, message)
-            if handed_over is not None and not handed_over.done():
-                handed_over.set_exception(e)
-            return
-        _handed_over()
-
-        if not want_ack:
-            # no delivery tracking: the message counts as sent once the mesh has taken it
-            if sent:
-                message["status"] = MessageStatus.SENT
-            else:
+            if not is_sent:
                 message["status"] = MessageStatus.FAILED
-                message["error"] = "Timed out while sending"
+                message["error"] = _error_text(e)
+                self._publish("update", conversation, message)
+                if handed_over is not None and not handed_over.done():
+                    handed_over.set_exception(e)
+                return
+            error = None
+        is_interrupted = client.is_write_interrupted(message["packet_id"])
+        if is_interrupted or (not want_ack and sent):
+            _handed_over()
+
+        if not is_sent:
+            message.update({"status": MessageStatus.FAILED, "error": "Timed out while sending"})
+        elif is_interrupted:
+            message["status"] = MessageStatus.NO_ACK
+        elif not want_ack:
+            # no delivery tracking: the message counts as sent once the mesh has taken it
+            message["status"] = MessageStatus.SENT
         elif error is None:
             message["status"] = MessageStatus.NO_ACK
         elif error != "NONE":
-            message["status"] = MessageStatus.FAILED
-            message["error"] = error
+            message.update({"status": MessageStatus.FAILED, "error": error})
         elif ack_from == destination:
             message["status"] = MessageStatus.DELIVERED
         else:
@@ -1170,6 +1320,7 @@ def _async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_chat_node)
     websocket_api.async_register_command(hass, websocket_chat_node_request)
     websocket_api.async_register_command(hass, websocket_chat_favorite)
+    websocket_api.async_register_command(hass, websocket_chat_ignore)
     websocket_api.async_register_command(hass, websocket_chat_channel)
     websocket_api.async_register_command(hass, websocket_chat_channel_set)
     websocket_api.async_register_command(hass, websocket_chat_map)
@@ -1209,8 +1360,10 @@ async def websocket_chat_gateways(
                 "prefix": chat.prefix_for(connection.user),
                 "can_clear": connection.user.is_admin,
                 "can_favorite": connection.user.is_admin,
+                "can_ignore": connection.user.is_admin,
                 "can_manage_channels": chat.can_manage_channels(connection.user),
                 "conversations": chat.summaries(),
+                "history_size": chat.history_size,
                 **targets,
             }
         )
@@ -1257,6 +1410,7 @@ def websocket_chat_history(
         vol.Required("conversation"): str,
         vol.Required("text"): str,
         vol.Optional("reply_to"): str,
+        vol.Optional("fingerprint"): str,
     }
 )
 @websocket_api.async_response
@@ -1266,9 +1420,21 @@ async def websocket_chat_send(
     if (chat := _get_chat(hass, connection, msg)) is None:
         return
     try:
-        message = await chat.async_send(msg["conversation"], msg["text"], connection.user, reply_to=msg.get("reply_to"))
+        message = await chat.async_send(
+            msg["conversation"],
+            msg["text"],
+            connection.user,
+            reply_to=msg.get("reply_to"),
+            fingerprint=msg.get("fingerprint"),
+        )
+    except ChannelChangedError as e:
+        connection.send_error(msg["id"], "channel_changed", str(e))
+        return
     except vol.Invalid as e:
         connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
+        return
+    except _REQUEST_ERRORS as e:
+        connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
         return
     connection.send_result(msg["id"], message)
 
@@ -1380,6 +1546,32 @@ async def websocket_chat_favorite(
         connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
         return
     connection.send_result(msg["id"], {"node_id": msg["node_id"], "favorite": msg["favorite"]})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "meshtastic/chat/ignore",
+        vol.Required("entry_id"): str,
+        vol.Required("node_id"): vol.Coerce(int),
+        vol.Required("ignored"): bool,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_chat_ignore(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    if (chat := _get_chat(hass, connection, msg)) is None:
+        return
+    try:
+        await chat.async_set_ignored(msg["node_id"], ignored=msg["ignored"])
+    except vol.Invalid as e:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
+        return
+    except _REQUEST_ERRORS as e:
+        connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
+        return
+    connection.send_result(msg["id"], {"node_id": msg["node_id"], "ignored": msg["ignored"]})
 
 
 @websocket_api.websocket_command(
