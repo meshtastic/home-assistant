@@ -424,6 +424,7 @@ async def test_live_update_clears_latest_incoming_when_history_trims_it(hass: Ho
         await hass.async_block_till_done()
         incoming = chat.history("channel:1")[-1]
         assert updates[-1]["last_in_ts"] == incoming["ts"]
+        assert updates[-1]["count"] == 1
         assert chat.summaries()["channel:1"]["last_in_ts"] == incoming["ts"]
 
         for i in range(9):
@@ -438,6 +439,9 @@ async def test_live_update_clears_latest_incoming_when_history_trims_it(hass: Ho
         # the tenth reply trimmed the only incoming message out of history
         assert [m["direction"] for m in chat.history("channel:1")] == ["out"] * 10
         assert updates[-1]["last_in_ts"] is None
+        # the update carries the stored count, so a panel whose summary went
+        # stale while disconnected does not shrink it by counting from there
+        assert updates[-1]["count"] == 10
         assert chat.summaries()["channel:1"]["last_in_ts"] is None
         assert chat.summaries()["channel:1"]["count"] == 10
 
