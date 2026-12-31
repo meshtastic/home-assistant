@@ -1746,9 +1746,10 @@ class MeshtasticChatPanel extends HTMLElement {
     return `<div class="hint" role="status">It is not known yet whether channel ${details.id} was created. You can try again in this slot: nothing is overwritten if it was.</div>`;
   }
 
-  // whether a creation that seemed to fail worked: the slot now holds a channel with the name that was sent
+  // whether a creation without an answer worked: the slot now holds a channel with the name that was sent. After a
+  // rejection it is somebody else's channel, whatever its name.
   _isCreatedAfterAll(details) {
-    if (!details || details.kind !== "new-channel" || !details.draft) return false;
+    if (!details || details.kind !== "new-channel" || !details.draft || !details.isUnconfirmed) return false;
     const channel = this._triedSlotChannel(this._gateway(), details);
     return !!channel && channel.name === details.draft.fields.name.trim();
   }
