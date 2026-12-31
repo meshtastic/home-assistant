@@ -439,9 +439,11 @@ const GATEWAY_SETTINGS = {
       const values = {};
       const lines = [];
       for (const [name, label] of [["long_name", "long name"], ["short_name", "short name"]]) {
-        const value = field(name).value.trim();
+        const input = field(name);
+        const value = input.value.trim();
         const limit = node.gateway_info[`${name}_max_bytes`];
-        if (value === (node[name] || "")) continue;
+        // a name left alone stays as it is, also one with spaces around it
+        if (input.value === input.defaultValue || value === (node[name] || "")) continue;
         if (!value) return { error: `Enter a ${label}` };
         if (utf8Length(value) > limit) return { error: `The ${label} is limited to ${limit} bytes; accents and emoji take more than one` };
         values[name] = value;
