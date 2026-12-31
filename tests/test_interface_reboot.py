@@ -638,7 +638,7 @@ async def test_live_peers_from_an_interrupted_exchange_survive_the_reconnect() -
     await interface.start()
     try:
         for _ in range(500):
-            if 0x3333 in interface._node_database:
+            if 0x7777 in interface._node_database:  # the last one
                 break
             await asyncio.sleep(0.01)
         await settle()
@@ -651,7 +651,7 @@ async def test_live_peers_from_an_interrupted_exchange_survive_the_reconnect() -
         radio.receive(telemetry_packet(0x6666, 123456))
         radio.receive(timestamp_packet(0x7777, 123456))
         for _ in range(500):
-            if 0x5555 in interface._node_database:
+            if "lastHeard" in interface._node_database[0x7777]:  # set by the last packet
                 break
             await asyncio.sleep(0.01)
         await settle()
