@@ -1958,6 +1958,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _showError(message) {
     const target = this._details && this._detailsErrorEl ? this._detailsErrorEl : this._errorEl;
+    for (const element of [this._errorEl, this._detailsErrorEl]) if (element) element.hidden = true; // one message at a time
     target.textContent = message;
     target.hidden = false;
     window.clearTimeout(this._errorTimer);
@@ -3147,10 +3148,10 @@ class MeshtasticChatPanel extends HTMLElement {
     if (this._details === details) await this._readDetails(details).catch(() => {}); // stays outdated, read again later
     await this._loadGateways({ keepOnError: true });
     details.busy = null;
-    const shown = this._details;
-    if (shown === details) this._renderDetails();
-    else if (details.failure && shown?.kind === "node" && shown.id === details.id && shown.entryId === details.entryId) {
-      this._showError(details.failure); // the pane was closed and opened again meanwhile
+    if (this._details === details) this._renderDetails();
+    else if (details.failure) {
+      // the pane was closed, opened again or shows something else meanwhile
+      this._showError(`Could not save the settings of ${gateway.gateway.long_name || gateway.title}: ${details.failure}`);
     }
     this._refreshOutdatedDetails();
   }
