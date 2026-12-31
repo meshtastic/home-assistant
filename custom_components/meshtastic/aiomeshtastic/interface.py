@@ -1344,6 +1344,8 @@ class MeshInterface:
             self._connected_node_info = packet.my_info
         elif packet.HasField("metadata"):
             self._connected_node_metadata = packet.metadata
+            # firmware since 2.8 sends its regions next (STATE_SEND_REGION_PRESETS), older firmware none at all
+            self._lora_region_presets = None
         elif packet.HasField("channel"):
             # replace by index: a bootstrap requested by another party (e.g. a TCP proxy client) resends all channels
             channels = self._connected_node_channels

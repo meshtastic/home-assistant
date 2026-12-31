@@ -188,6 +188,17 @@ def test_choices_reported_by_the_node(regions: list[str], *, is_licensed: bool) 
     assert "MEDIUM_FAST" not in labels
 
 
+async def test_reported_regions_do_not_outlive_the_firmware_that_reported_them() -> None:
+    interface = _interface(Radio())
+    reported = mesh_pb2.LoRaRegionPresetMap(region_groups=[mesh_pb2.LoRaRegionPresets(region=LoRa.EU_868)])
+    new, old = (mesh_pb2.DeviceMetadata(firmware_version=version) for version in ("2.8.0.abc", "2.7.26.54e0d8d"))
+    for packet in (mesh_pb2.FromRadio(metadata=new), mesh_pb2.FromRadio(region_presets=reported)):
+        await interface._process_connected_node_packets(packet)
+    assert interface.lora_region_presets() == reported
+    await interface._process_connected_node_packets(mesh_pb2.FromRadio(metadata=old))
+    assert interface.lora_region_presets() is None
+
+
 async def test_websocket_lora(
     hass: HomeAssistant,
     hass_ws_client: WebSocketGenerator,
