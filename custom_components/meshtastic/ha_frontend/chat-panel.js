@@ -650,6 +650,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._loadsStarted = 0;
     this._loadShown = 0;
     this._linkChanges = new Map();
+    this._entryReloads = new Map(); // entry_id -> until when the entry can be missing, as it is loaded again
     this._ignoring = new Set(); // `${entryId}|${num}` while the gateway confirms that it ignores the node, or no longer does
     this._messagesHtml = null;
     this._unsubscribe = null;
@@ -780,7 +781,7 @@ class MeshtasticChatPanel extends HTMLElement {
           gateway.targets_loaded = false;
         }
       }
-      const isKept = this._keepReloadingGateway(gateways);
+      const isKept = this._keepReloadingGateways(gateways);
       this._followGatewayNumber(gateways);
       this._gateways = gateways;
       this._loadError = null;
@@ -2004,6 +2005,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _showError(message) {
     const target = this._details && this._detailsErrorEl ? this._detailsErrorEl : this._errorEl;
+    for (const element of [this._errorEl, this._detailsErrorEl]) if (element) element.hidden = true; // one message at a time
     target.textContent = message;
     target.hidden = false;
     window.clearTimeout(this._errorTimer);
@@ -3190,7 +3192,7 @@ class MeshtasticChatPanel extends HTMLElement {
     // eslint-disable-next-line no-alert
     if (!window.confirm(warning ? `${prompt}\n\n${warning}` : prompt)) return;
     Object.assign(details, { busy: "settings", failure: null });
-    if (values.region) details.reloadUntil = Infinity;
+    if (values.region) this._entryReloads.set(gateway.entry_id, Infinity);
     this._outdateGatewayDetails(gateway.entry_id);
     this._renderDetails();
     try {
@@ -3204,11 +3206,11 @@ class MeshtasticChatPanel extends HTMLElement {
     if (this._details === details) await this._readDetails(details).catch(() => {}); // stays outdated, read again later
     await this._loadGateways({ keepOnError: true });
     details.busy = null;
-    if (values.region) details.reloadUntil = Date.now() + ENTRY_RELOAD_MS;
-    const shown = this._details;
-    if (shown === details) this._renderDetails();
-    else if (details.failure && (!shown || (shown.kind === "node" && shown.id === details.id && shown.entryId === details.entryId))) {
-      this._showError(details.failure); // the pane was closed meanwhile, as when the entry is loaded again, or opened again
+    if (values.region) this._entryReloads.set(gateway.entry_id, Date.now() + ENTRY_RELOAD_MS);
+    if (this._details === details) this._renderDetails();
+    else if (details.failure) {
+      // the pane was closed, opened again or shows something else meanwhile
+      this._showError(`Could not save the settings of ${gateway.gateway.long_name || gateway.title}: ${details.failure}`);
     }
     this._refreshOutdatedDetails();
   }
@@ -3223,13 +3225,15 @@ class MeshtasticChatPanel extends HTMLElement {
     details.reads += 1; // the answer to a read still under way does not count
   }
 
-  // The first region loads the entry again, and it is not listed meanwhile. Its gateway stays, as offline, for the pane.
-  _keepReloadingGateway(gateways) {
-    const index = this._gateways.findIndex((g) => g.entry_id === this._details?.entryId);
-    const gateway = this._gateways[index];
-    if (!gateway || !(Date.now() < this._details.reloadUntil) || gateways.some((g) => g.entry_id === gateway.entry_id)) return false;
-    gateways.splice(index, 0, Object.assign(gateway, { available: false, targets_loaded: false }));
-    return true;
+  // The first region loads the entry again, and it is not listed meanwhile. Its gateway stays, as offline.
+  _keepReloadingGateways(gateways) {
+    let isKept = false;
+    this._gateways.forEach((gateway, index) => {
+      if (!(Date.now() < this._entryReloads.get(gateway.entry_id)) || gateways.some((g) => g.entry_id === gateway.entry_id)) return;
+      gateways.splice(index, 0, Object.assign(gateway, { available: false, targets_loaded: false }));
+      isKept = true;
+    });
+    return isKept;
   }
 
   // the first region gives a node with firmware 2.8 another number; its open pane goes on with that one
