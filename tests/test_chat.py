@@ -15,8 +15,10 @@ import probatio as vol
 import pytest
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import storage
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.storage import Store
+from homeassistant.util.file import WriteError
 from pytest_homeassistant.common import MockConfigEntry, async_capture_events
 
 from custom_components.meshtastic.aiomeshtastic.connection import ClientApiConnection
@@ -38,6 +40,7 @@ from custom_components.meshtastic.api import (
 from custom_components.meshtastic.chat import (
     DATA_CHAT,
     DATA_CHAT_FINGERPRINT_SECRET,
+    DATA_CHAT_FINGERPRINT_SECRET_UNSAVED,
     SIGNAL_CHAT_UPDATE,
     MeshtasticChat,
     MessageStatus,
@@ -1327,6 +1330,43 @@ async def test_fingerprints_use_a_private_value_of_the_installation(
     del hass.data[DATA_CHAT_FINGERPRINT_SECRET]
     del hass_storage[CHAT_FINGERPRINT_STORAGE_KEY]
     assert not set(await fingerprints()) & set(first)
+    await async_unload_chat(hass, entry)
+
+
+async def test_a_failed_first_fingerprint_write_is_retried_on_reload(
+    hass: HomeAssistant, hass_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient first-write failure must not change an unchanged channel's fingerprint after a restart."""
+    entry = _make_entry(hass, FakeClient())
+
+    async def fingerprints() -> list[str]:
+        chat = await async_setup_chat(hass, entry)
+        return [channel["fingerprint"] for channel in (await chat.async_targets())["channels"]]
+
+    original_write = storage._FileStoreIO.async_write
+
+    async def failing_write(self: storage._FileStoreIO, mode: str, json_data: str | bytes) -> None:
+        if self._key == CHAT_FINGERPRINT_STORAGE_KEY:
+            msg = "disk"
+            raise WriteError(msg)
+        await original_write(self, mode, json_data)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(storage._FileStoreIO, "async_write", failing_write)
+        first = await fingerprints()
+        assert CHAT_FINGERPRINT_STORAGE_KEY not in hass_storage
+
+        await async_unload_chat(hass, entry)  # still failing: the same value is kept, not a new one
+        assert await fingerprints() == first
+        assert CHAT_FINGERPRINT_STORAGE_KEY not in hass_storage
+
+    await async_unload_chat(hass, entry)  # storage has recovered; reloading the gateway retries the save
+    assert await fingerprints() == first
+    assert hass_storage[CHAT_FINGERPRINT_STORAGE_KEY]["data"]["secret"]
+    assert DATA_CHAT_FINGERPRINT_SECRET_UNSAVED not in hass.data
+
+    del hass.data[DATA_CHAT_FINGERPRINT_SECRET]  # as after a restart
+    assert await fingerprints() == first
     await async_unload_chat(hass, entry)
 
 
