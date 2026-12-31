@@ -22,6 +22,7 @@ const PANEL_STYLES = loadStyleSheet("chat-panel.css");
 const MARKER_STYLES = loadStyleSheet("chat-map-marker.css");
 const STORAGE_KEY = "meshtastic-chat";
 const HISTORY_LIMIT = 200;
+const ERR_CONNECTION_LOST = 3; // of home-assistant-js-websocket
 const TARGET_REFRESH_MS = 120 * 1000;
 const TARGET_RETRY_MS = 10 * 1000;
 const TOOLTIP_DELAY_MS = 350;
@@ -411,12 +412,6 @@ const errorText = (error) => {
   return String(error);
 };
 
-// a page is chosen by time: after the clock was set back it can hold messages that are loaded already
-const withoutLoaded = (page, loaded) => {
-  const ids = new Set(loaded.map((m) => m.id));
-  return page.filter((m) => !ids.has(m.id));
-};
-
 const utf8Length = (text) => new TextEncoder().encode(text).length;
 
 const isSet = (value) => value !== undefined && value !== null && value !== "";
@@ -569,6 +564,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._outdated = new Set(); // `${entryId}|${conversation}`, loaded again when opened
     this._partial = new Set(); // the same for those whose newest messages are up to date, but not all older ones
     this._arrived = null; // ids of the messages received while one is being sent
+    this._unconfirmed = null; // the message whose sending lost the connection before it was answered
     this._reloads = new Map(); // `${entryId}|${conversation}` -> updates received during its latest reload
     this._filter = "";
     this._menu = null; // the open choices, as "section:kind"
@@ -803,6 +799,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const cached = this._messages.get(key);
     if (cached) {
       this._applyUpdate(cached, update);
+      this._settleUnconfirmed(key);
       this._trimHistory(update.entry_id, update.conversation, cached);
     }
 
@@ -858,14 +855,14 @@ class MeshtasticChatPanel extends HTMLElement {
     const key = `${entryId}|${conversation}`;
     const request = { type: "meshtastic/chat/history", entry_id: entryId, conversation, limit: HISTORY_LIMIT };
     const updates = [];
-    if (before) request.before = before;
+    if (before) request.before_id = before;
     else this._reloads.set(key, updates);
     const requestedFor = this._messages.get(key);
     // a reload replaces the list, live updates change it in place and can drop the message the page was requested for
     const isSuperseded = () => {
       if (!before) return this._reloads.get(key) !== updates;
       const shown = this._messages.get(key);
-      return shown !== requestedFor || shown?.[0]?.ts !== before;
+      return shown !== requestedFor || shown?.[0]?.id !== before;
     };
     try {
       let messages;
@@ -873,8 +870,8 @@ class MeshtasticChatPanel extends HTMLElement {
       if (before) {
         const older = await this._hass.callWS(request);
         const shown = this._messages.get(key) || [];
-        if (!shown.length || shown[0].ts !== before) return false;
-        messages = [...withoutLoaded(older, shown), ...shown];
+        if (!shown.length || shown[0].id !== before) return false;
+        messages = [...older, ...shown];
       } else {
         ({ messages, error } = await this._loadShownPages(key, request));
         if (isSuperseded()) return false;
@@ -886,6 +883,7 @@ class MeshtasticChatPanel extends HTMLElement {
       }
       this._trimHistory(entryId, conversation, messages);
       this._messages.set(key, messages);
+      this._settleUnconfirmed(key);
       if (error) this._showError(errorText(error));
       return true;
     } catch (err) {
@@ -909,19 +907,19 @@ class MeshtasticChatPanel extends HTMLElement {
   async _loadShownPages(key, request) {
     let page = await this._hass.callWS(request);
     let messages = page;
-    const isShownEarlier = (first) => {
+    const isShownEarlier = () => {
       const [shown] = this._messages.get(key) || [];
-      return !!shown && !!first && shown.ts < first.ts;
+      return !!shown && !messages.some((m) => m.id === shown.id);
     };
-    while (isShownEarlier(page[0])) {
+    while (page.length === request.limit && isShownEarlier()) {
       try {
-        page = await this._hass.callWS({ ...request, before: page[0].ts });
+        page = await this._hass.callWS({ ...request, before_id: page[0].id });
       } catch (error) {
         const shown = this._messages.get(key) || [];
         const older = shown.slice(0, Math.max(0, shown.findIndex((m) => m.id === messages[0].id)));
         return { messages: [...older, ...messages], error };
       }
-      messages = [...withoutLoaded(page, messages), ...messages];
+      messages = [...page, ...messages];
     }
     return { messages, error: null };
   }
@@ -1153,6 +1151,10 @@ class MeshtasticChatPanel extends HTMLElement {
 
     const reply = this._reply && this._reply.entryId === gateway.entry_id && this._reply.conversation === conversation ? this._reply : null;
     this._sending = true;
+    const key = `${gateway.entry_id}|${conversation}`;
+    const before = this._messages.get(key);
+    const sending = { key, edit, reply, text: this._composed(text), known: before && new Set(before.map((m) => m.id)) };
+    this._unconfirmed = null;
     const arrived = new Set();
     this._arrived = arrived;
     this._updateComposer();
@@ -1168,7 +1170,6 @@ class MeshtasticChatPanel extends HTMLElement {
       // the user may have moved on while the request was pending: the result belongs to the conversation it
       // was sent in. Normally the subscription delivers the message first, and what became of it since is known; this
       // covers a missing subscription.
-      const key = `${gateway.entry_id}|${conversation}`;
       const cached = this._messages.get(key);
       const isMissed = !arrived.has(message.id);
       const sent = { kind: "sent", message, arrived };
@@ -1179,15 +1180,13 @@ class MeshtasticChatPanel extends HTMLElement {
         this._trimHistory(gateway.entry_id, conversation, cached);
       }
       if (cached && stillOpen) this._renderMessages({ stickToBottom: true });
-      const draftKey = `${gateway.entry_id}|${conversation}`;
-      if (draftKey === this._draftKey) {
-        if (this._draftEdit === edit) this._setDraft("");
-      } else if ((this._drafts.get(draftKey) || {}).edit === edit) {
-        this._drafts.delete(draftKey);
-      }
-      if (this._reply === reply) this._cancelReply();
+      this._clearSent(sending);
     } catch (err) {
       this._showError(errorText(err));
+      if ((err?.error?.code ?? err?.code) === ERR_CONNECTION_LOST) {
+        this._unconfirmed = sending;
+        this._settleUnconfirmed(key);
+      }
       if (err && err.code === "channel_changed") this._loadGateways();
     } finally {
       this._sending = false;
@@ -1195,6 +1194,29 @@ class MeshtasticChatPanel extends HTMLElement {
       this._updateComposer();
       this._textarea.focus();
     }
+  }
+
+  // the text box keeps what was edited since
+  _clearSent({ key, edit, reply }) {
+    if (key === this._draftKey) {
+      if (this._draftEdit === edit) this._setDraft("");
+    } else if ((this._drafts.get(key) || {}).edit === edit) {
+      this._drafts.delete(key);
+    }
+    if (this._reply === reply) this._cancelReply();
+  }
+
+  // Home Assistant can have sent a message although the connection was lost before it said so. Once the message shows up,
+  // its text must not stay in the text box as if it still had to be sent.
+  _settleUnconfirmed(key) {
+    const lost = this._unconfirmed;
+    if (!lost || lost.key !== key || !lost.known) return;
+    const isSent = (m) => m.direction === "out" && m.text === lost.text && !lost.known.has(m.id);
+    if (!this._messages.get(key)?.some(isSent)) return;
+    this._unconfirmed = null;
+    this._clearSent(lost);
+    this._errorEl.hidden = true;
+    this._updateComposer();
   }
 
   // ---------- replies and emoji ----------
@@ -1297,7 +1319,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const key = `${this._entryId}|${this._conversation}`;
     const messages = this._messages.get(key) || [];
     if (!messages.length) return;
-    if (!(await this._loadHistory(this._entryId, this._conversation, messages[0].ts))) return;
+    if (!(await this._loadHistory(this._entryId, this._conversation, messages[0].id))) return;
     if (key !== `${this._entryId}|${this._conversation}`) return;
     this._renderMessages();
   }
@@ -1904,10 +1926,15 @@ class MeshtasticChatPanel extends HTMLElement {
     if (this._details === details) this._renderDetails();
   }
 
-  _composedLength(text) {
+  // the text as it is sent
+  _composed(text) {
     const gateway = this._gateway();
     const prefix = gateway && gateway.prefix ? `${gateway.prefix}: ` : "";
-    return utf8Length(prefix + text);
+    return prefix + text;
+  }
+
+  _composedLength(text) {
+    return utf8Length(this._composed(text));
   }
 
   _showError(message) {
