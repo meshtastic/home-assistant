@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from homeassistant.config_entries import ConfigEntryState
 
+from custom_components.meshtastic.aiomeshtastic.connection.errors import ClientApiNotConnectedError
 from custom_components.meshtastic.aiomeshtastic.errors import MeshInterfaceRequestError
 from custom_components.meshtastic.aiomeshtastic.interface import MeshInterface
 from custom_components.meshtastic.aiomeshtastic.protobuf import admin_pb2, config_pb2, mesh_pb2
@@ -87,6 +88,24 @@ def _interface(radio: Radio, firmware: str = "2.7.26.54e0d8d") -> MeshInterface:
     interface._connected_node_metadata = mesh_pb2.DeviceMetadata(firmware_version=firmware)
     interface.send_admin_message_await_response = radio.send
     return interface
+
+
+async def test_a_connection_lost_during_the_readback_is_reported_as_unverified() -> None:
+    radio = Radio(region=LoRa.US)
+    interface = _interface(radio)
+    send = radio.send
+    is_written = False
+
+    async def lose_the_connection(**kwargs: Any) -> Any:
+        nonlocal is_written
+        if is_written:
+            raise ClientApiNotConnectedError
+        is_written = kwargs["message"].WhichOneof("payload_variant").startswith("set_")
+        return await send(**kwargs)
+
+    interface.send_admin_message_await_response = lose_the_connection
+    with pytest.raises(MeshInterfaceRequestError, match="could not be verified: Not connected"):
+        await interface.write_lora_settings(hop_limit=5)
 
 
 @pytest.mark.parametrize("answer", WRONG_ANSWERS, ids=["metadata", "another-config"])

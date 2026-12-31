@@ -23,6 +23,7 @@ const MARKER_STYLES = loadStyleSheet("chat-map-marker.css");
 const STORAGE_KEY = "meshtastic-chat";
 const HISTORY_LIMIT = 200;
 const TARGET_REFRESH_MS = 120 * 1000;
+const ENTRY_RELOAD_MS = 60 * 1000; // for an entry that is loaded again, with the restart of its node
 const TARGET_RETRY_MS = 10 * 1000;
 const TOOLTIP_DELAY_MS = 350;
 const OFFLINE_TEXT = "The gateway is not connected. History is still available.";
@@ -421,6 +422,9 @@ const prettyEnum = (value) => {
   return text.charAt(0).toUpperCase() + text.slice(1);
 };
 
+// a value that is unknown here is a number, and a text in the form
+const enumText = (value) => String(value ?? "");
+
 const loraRegionOptions = ({ region, lora_choices: { regions } }) => {
   const current = regions.some(({ value }) => value === region)
     ? ""
@@ -432,10 +436,12 @@ const loraRegionOptions = ({ region, lora_choices: { regions } }) => {
 };
 
 // `selected` is empty while the node uses a bandwidth and spreading factor of its own instead of a preset
-const loraPresetOptions = ({ region: current, modem_preset: used, lora_choices: { regions, presets } }, region, selected) => {
+const loraPresetOptions = (info, region, selected) => {
+  const { regions, presets } = info.lora_choices;
+  const [current, used] = [enumText(info.region), enumText(info.modem_preset)];
   const choice = regions.find(({ value }) => value === region);
   const allowed = [...(choice ? choice.presets : presets.map(({ value }) => value))];
-  if (region === current && selected === used && !allowed.includes(used)) allowed.unshift(used);
+  if (enumText(region) === current && selected === used && !allowed.includes(used)) allowed.unshift(used);
   const chosen = !selected || allowed.includes(selected) ? selected : choice?.default_preset;
   const label = (name) => presets.find(({ value }) => value === name)?.label || prettyEnum(name);
   const custom = selected ? "" : `<option value="" selected>Custom, set in the app</option>`;
@@ -454,7 +460,7 @@ const GATEWAY_SETTINGS = {
         <select name="region">${loraRegionOptions(g)}</select>
       </label>
       <label>Modem preset
-        <select name="modem_preset">${loraPresetOptions(g, g.region, g.use_preset ? g.modem_preset : "")}</select>
+        <select name="modem_preset">${loraPresetOptions(g, g.region, g.use_preset ? enumText(g.modem_preset) : "")}</select>
       </label>
       <label>Hop limit
         <select name="hop_limit">${[0, 1, 2, 3, 4, 5, 6, 7]
@@ -468,11 +474,11 @@ const GATEWAY_SETTINGS = {
       const region = field("region").value;
       const preset = field("modem_preset").value;
       const hops = Number(field("hop_limit").value);
-      if (region !== g.region) {
+      if (region !== enumText(g.region)) {
         values.region = region;
         lines.push(`region: ${text("region")}`);
       }
-      if (preset && (preset !== g.modem_preset || !g.use_preset)) {
+      if (preset && (preset !== enumText(g.modem_preset) || !g.use_preset)) {
         values.modem_preset = preset;
         lines.push(`modem preset: ${text("modem_preset")}`);
       }
@@ -774,11 +780,12 @@ class MeshtasticChatPanel extends HTMLElement {
           gateway.targets_loaded = false;
         }
       }
+      const isKept = this._keepReloadingGateway(gateways);
       this._followGatewayNumber(gateways);
       this._gateways = gateways;
       this._loadError = null;
       window.clearTimeout(this._retryTimer);
-      if (this.isConnected && gateways.some((g) => g.available && g.targets_loaded === false)) {
+      if (this.isConnected && (isKept || gateways.some((g) => g.available && g.targets_loaded === false))) {
         this._retryTimer = window.setTimeout(() => this._loadGateways(), TARGET_RETRY_MS);
       }
     } catch (err) {
@@ -3177,6 +3184,7 @@ class MeshtasticChatPanel extends HTMLElement {
     // eslint-disable-next-line no-alert
     if (!window.confirm(warning ? `${prompt}\n\n${warning}` : prompt)) return;
     Object.assign(details, { busy: "settings", failure: null });
+    if (values.region) details.reloadUntil = Infinity;
     this._outdateGatewayDetails(gateway.entry_id);
     this._renderDetails();
     try {
@@ -3190,6 +3198,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (this._details === details) await this._readDetails(details).catch(() => {}); // stays outdated, read again later
     await this._loadGateways({ keepOnError: true });
     details.busy = null;
+    if (values.region) details.reloadUntil = Date.now() + ENTRY_RELOAD_MS;
     const shown = this._details;
     if (shown === details) this._renderDetails();
     else if (details.failure && (!shown || (shown.kind === "node" && shown.id === details.id && shown.entryId === details.entryId))) {
@@ -3206,6 +3215,15 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!gateway || !details || details.entryId !== entryId || details.kind !== "node" || details.id !== gateway.gateway.num) return;
     details.outdated = true;
     details.reads += 1; // the answer to a read still under way does not count
+  }
+
+  // The first region loads the entry again, and it is not listed meanwhile. Its gateway stays, as offline, for the pane.
+  _keepReloadingGateway(gateways) {
+    const index = this._gateways.findIndex((g) => g.entry_id === this._details?.entryId);
+    const gateway = this._gateways[index];
+    if (!gateway || !(Date.now() < this._details.reloadUntil) || gateways.some((g) => g.entry_id === gateway.entry_id)) return false;
+    gateways.splice(index, 0, Object.assign(gateway, { available: false, targets_loaded: false }));
+    return true;
   }
 
   // the first region gives a node with firmware 2.8 another number; its open pane goes on with that one

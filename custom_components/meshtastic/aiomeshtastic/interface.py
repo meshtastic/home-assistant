@@ -2541,7 +2541,7 @@ class MeshInterface:
         """Say about a failed read of what the node stored that the change itself was sent."""
         try:
             yield
-        except MeshInterfaceRequestError as e:
+        except MeshtasticError as e:  # also a connection that ended meanwhile
             msg = f"The node acknowledged the change, but it could not be verified: {e}"
             raise MeshInterfaceRequestError(msg) from e
 
@@ -2616,7 +2616,7 @@ class MeshInterface:
         except MeshInterfaceRequestError:
             # The node can have made the change nonetheless. It reports its settings by itself only after a restart,
             # which not every change here needs, so ask once more for the ones in use.
-            with contextlib.suppress(MeshInterfaceRequestError):
+            with contextlib.suppress(MeshtasticError):
                 await self._request_own_config(config_type, "lora")
             raise
         if (stored.region, stored.use_preset, stored.modem_preset, stored.hop_limit) != (
