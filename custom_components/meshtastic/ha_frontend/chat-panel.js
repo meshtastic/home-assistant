@@ -677,7 +677,10 @@ class MeshtasticChatPanel extends HTMLElement {
   // reload after the websocket reconnected; registered only while the element is in the document
   _addReadyListener() {
     if (this._onReady || !this._hass || !this._initialized) return;
-    this._onReady = () => this._reload();
+    this._onReady = () => {
+      this._outdateGatewayDetails(this._entryId); // an update can have been missed
+      this._reload();
+    };
     this._hass.connection.addEventListener("ready", this._onReady);
   }
 
