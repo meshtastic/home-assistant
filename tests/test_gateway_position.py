@@ -166,6 +166,24 @@ async def test_an_unclear_fixed_position_is_read_again(change: dict[str, Any], f
     assert interface.nodes()[GATEWAY]["position"] == {}
 
 
+async def test_a_node_that_restarts_meanwhile_does_not_hide_the_failure() -> None:
+    radio = Radio()
+    client, interface = _client(radio)
+    send = radio.send
+
+    async def restart(**kwargs: Any) -> Any:
+        if kwargs["message"].WhichOneof("payload_variant") != "get_config_request":
+            interface._connected_node_info = None  # as _clear_config_snapshot does
+            radio.is_ack_lost = True
+        return await send(**kwargs)
+
+    interface.send_admin_message_await_response = restart
+    with pytest.raises(MeshtasticApiClientError) as raised:
+        await client.async_set_position(fixed_position=True, latitude=47)
+    assert "No acknowledgement" in str(raised.value.__cause__)
+    assert interface._connected_node_local_config.position.fixed_position
+
+
 async def test_interval_keeps_the_rest_of_the_config() -> None:
     radio = Radio()
     client, interface = _client(radio)

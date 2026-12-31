@@ -2588,8 +2588,9 @@ class MeshInterface:
                 # The node can have made the change nonetheless. It reports its settings by itself only after a
                 # restart, which this change does not need, so ask once more for the ones in use. They do not hold the
                 # coordinates, so those are unknown now, and the old ones must not be taken for the current ones.
-                assert self._connected_node_info is not None  # noqa: S101  # the write needed it
-                await self._node_database_update(self._connected_node_info.my_node_num, position={})
+                # After a restart of the node they are not here anyway, until it reports them.
+                if self._connected_node_info is not None:
+                    await self._node_database_update(self._connected_node_info.my_node_num, position={})
                 with contextlib.suppress(MeshtasticError):
                     await self._request_own_config(config_type, "position")
                 raise
