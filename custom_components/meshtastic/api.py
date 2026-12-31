@@ -1089,6 +1089,11 @@ class MeshtasticApiClient:
         except MeshtasticError as e:
             raise self._request_failed(e) from e
 
+    @property
+    def may_be_renumbered(self) -> bool:
+        """Whether the gateway's node can have another number by now, so its connection has to be set up again."""
+        return self._interface.may_be_renumbered
+
     def lora_choices(self) -> dict[str, list[dict[str, Any]]]:
         """
         Return the regions and modem presets that can be chosen on the gateway's node, with their labels.
@@ -1133,11 +1138,11 @@ class MeshtasticApiClient:
 
     async def async_set_lora(
         self, *, region: str | None = None, modem_preset: str | None = None, hop_limit: int | None = None
-    ) -> bool:
-        """Change LoRa settings of the gateway's node. Return False if its connection has to be set up again."""
+    ) -> None:
+        """Change LoRa settings of the gateway's node."""
         lora = config_pb2.Config.LoRaConfig
         try:
-            return await self._interface.write_lora_settings(
+            await self._interface.write_lora_settings(
                 region=None if region is None else lora.RegionCode.Value(region),
                 modem_preset=None if modem_preset is None else lora.ModemPreset.Value(modem_preset),
                 hop_limit=hop_limit,

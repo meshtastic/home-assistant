@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 import probatio as vol
 from homeassistant.components import websocket_api
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
@@ -872,10 +873,13 @@ class MeshtasticChat:
             if chosen is not None and is_preset_used and preset not in chosen["presets"]:
                 msg = f"The modem preset {preset} can't be used in the region {chosen['value']}"
                 raise vol.Invalid(msg)
-        is_connected = await client.async_set_lora(**changes)
+        try:
+            await client.async_set_lora(**changes)
+        finally:
+            # also after a failure, as the node can have made the change; not while the entry is unloaded anyway
+            if client.may_be_renumbered and self.entry.state is ConfigEntryState.LOADED:
+                self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
         _LOGGER.info("LoRa settings changed by %s: %s", user.name if user else "unknown", changes)
-        if not is_connected:
-            self.hass.config_entries.async_schedule_reload(self.entry.entry_id)
 
     def node_activity(self, node_id: int) -> dict[str, Any]:
         """Count the stored messages from a node, in its direct messages and on the channels."""

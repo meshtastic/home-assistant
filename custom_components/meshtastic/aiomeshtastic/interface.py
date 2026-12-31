@@ -360,6 +360,7 @@ class MeshInterface:
         self._connected_node_local_config = localonly_pb2.LocalConfig()
         self._connected_node_module_config = localonly_pb2.LocalModuleConfig()
         self._lora_region_presets: mesh_pb2.LoRaRegionPresetMap | None = None
+        self._may_be_renumbered = False
 
         self._connected_node_ready = asyncio.Event()
         # The gateway identity this interface may activate: a saved public key and the
@@ -2567,20 +2568,25 @@ class MeshInterface:
         """Return the modem presets each region allows, which the node reports since firmware 2.8."""
         return self._lora_region_presets
 
+    @property
+    def may_be_renumbered(self) -> bool:
+        """Whether a change was sent that can give the node another number, under which it has to be set up again."""
+        return self._may_be_renumbered
+
     async def write_lora_settings(
         self,
         *,
         region: config_pb2.Config.LoRaConfig.RegionCode.ValueType | None = None,
         modem_preset: config_pb2.Config.LoRaConfig.ModemPreset.ValueType | None = None,
         hop_limit: int | None = None,
-    ) -> bool:
+    ) -> None:
         """
-        Change LoRa settings of the own node, one left out stays. Return False if the node has to be connected again.
+        Change LoRa settings of the own node; one left out stays.
 
         ``AdminModule::handleSetConfig`` replaces the whole LoRa config, so the change starts from the one the node has
         now. It is read back, as the firmware corrects or drops what it does not allow. The first region gives a node
         with firmware 2.8 its key and with it another number (``NodeDB::ensurePkiIdentity``), under which this
-        connection does not know it.
+        connection does not know it, see ``may_be_renumbered``.
         """
         config_type = admin_pb2.AdminMessage.ConfigType.LORA_CONFIG
         before = (await self._request_own_config(config_type, "lora")).lora
@@ -2597,16 +2603,19 @@ class MeshInterface:
         if wanted != (before.region, before.use_preset, before.modem_preset):
             # the slots depend on region and bandwidth (RadioInterface::frequencySlotCount), 0 lets the firmware choose
             config.lora.channel_num = 0
-        await self._write_own(admin_pb2.AdminMessage(set_config=config))
         is_first_region = before.region == config_pb2.Config.LoRaConfig.RegionCode.UNSET != config.lora.region
         if is_first_region and self._firmware_limits_precision():
-            return False
+            # known before it is sent, as the node can make the change without its acknowledgement arriving
+            self._may_be_renumbered = True
+            await self._write_own(admin_pb2.AdminMessage(set_config=config))
+            return
         try:
+            await self._write_own(admin_pb2.AdminMessage(set_config=config))
             with self._verifying():
                 stored = (await self._request_own_config(config_type, "lora")).lora
         except MeshInterfaceRequestError:
-            # the node reports its settings by itself only after a restart, which not every change here needs, so ask
-            # once more for the ones to show
+            # The node can have made the change nonetheless. It reports its settings by itself only after a restart,
+            # which not every change here needs, so ask once more for the ones in use.
             with contextlib.suppress(MeshInterfaceRequestError):
                 await self._request_own_config(config_type, "lora")
             raise
@@ -2621,7 +2630,6 @@ class MeshInterface:
                 f"and hop limit {stored.hop_limit}"
             )
             raise MeshInterfaceRequestError(msg)
-        return True
 
     async def _write_remote_channel(
         self, channel: channel_pb2.Channel, node: int, admin_message: admin_pb2.AdminMessage

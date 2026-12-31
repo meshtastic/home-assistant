@@ -92,6 +92,7 @@ class FakeClient:
         self.changed_on_radio: dict[int, dict[str, Any]] = {}  # by another client, not known here yet
         self.hop_limit = 3
         self.preset_name = "LongFast"
+        self.may_be_renumbered = False
         self.metadata = {"firmwareVersion": "2.7.26.abcdef", "hwModel": "HELTEC_V3", "role": "CLIENT"}
 
     @staticmethod

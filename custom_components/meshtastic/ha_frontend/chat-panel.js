@@ -716,7 +716,10 @@ class MeshtasticChatPanel extends HTMLElement {
   // reload after the websocket reconnected; registered only while the element is in the document
   _addReadyListener() {
     if (this._onReady || !this._hass || !this._initialized) return;
-    this._onReady = () => this._reload();
+    this._onReady = () => {
+      this._outdateGatewayDetails(this._entryId); // an update can have been missed
+      this._reload();
+    };
     this._hass.connection.addEventListener("ready", this._onReady);
   }
 
@@ -771,6 +774,7 @@ class MeshtasticChatPanel extends HTMLElement {
           gateway.targets_loaded = false;
         }
       }
+      this._followGatewayNumber(gateways);
       this._gateways = gateways;
       this._loadError = null;
       window.clearTimeout(this._retryTimer);
@@ -3188,8 +3192,8 @@ class MeshtasticChatPanel extends HTMLElement {
     details.busy = null;
     const shown = this._details;
     if (shown === details) this._renderDetails();
-    else if (details.failure && shown?.kind === "node" && shown.id === details.id && shown.entryId === details.entryId) {
-      this._showError(details.failure); // the pane was closed and opened again meanwhile
+    else if (details.failure && (!shown || (shown.kind === "node" && shown.id === details.id && shown.entryId === details.entryId))) {
+      this._showError(details.failure); // the pane was closed meanwhile, as when the entry is loaded again, or opened again
     }
     this._refreshOutdatedDetails();
   }
@@ -3202,6 +3206,15 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!gateway || !details || details.entryId !== entryId || details.kind !== "node" || details.id !== gateway.gateway.num) return;
     details.outdated = true;
     details.reads += 1; // the answer to a read still under way does not count
+  }
+
+  // the first region gives a node with firmware 2.8 another number; its open pane goes on with that one
+  _followGatewayNumber(gateways) {
+    const details = this._details;
+    const number = (list) => list.find((g) => g.entry_id === details?.entryId)?.gateway.num;
+    const [before, now] = [number(this._gateways), number(gateways)];
+    if (details?.kind !== "node" || details.id !== before || !isSet(now) || now === before) return;
+    Object.assign(details, { id: now, outdated: true, reads: details.reads + 1 });
   }
 
   // reads what the pane shows; of overlapping reads only the last one counts
