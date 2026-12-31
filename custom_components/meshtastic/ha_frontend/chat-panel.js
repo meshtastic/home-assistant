@@ -442,7 +442,7 @@ const GATEWAY_SETTINGS = {
       const current = g.position_broadcast_secs ?? 0;
       const intervals = POSITION_INTERVALS.includes(current) ? POSITION_INTERVALS : [...POSITION_INTERVALS, current].sort((a, b) => a - b);
       const input = (name, label, value, attributes) =>
-        `<label class="fixed-only">${label}<input type="number" name="${name}" value="${isSet(value) ? value : ""}" ${attributes}></label>`;
+        `<label>${label}<input type="number" name="${name}" value="${isSet(value) ? value : ""}" ${attributes}></label>`;
       return `
         <label>Broadcast interval
           <select name="broadcast_secs">${intervals
@@ -452,12 +452,14 @@ const GATEWAY_SETTINGS = {
         <label class="check"><input type="checkbox" name="smart_broadcast" ${g.position_smart_broadcast ? "checked" : ""}> Smart position</label>
         <p class="hint">Also sends the position when the node has moved. Needs a GPS, or a phone that shares its location with the node.</p>
         <label class="check"><input type="checkbox" name="fixed_position" ${g.position_fixed ? "checked" : ""}> Fixed position</label>
+        <fieldset class="fixed-only" ${g.position_fixed ? "" : "disabled"}>
         ${input("latitude", "Latitude", position ? coordinate(position.latitude) : null, 'min="-90" max="90" step="any"')}
         ${input("longitude", "Longitude", position ? coordinate(position.longitude) : null, 'min="-180" max="180" step="any"')}
         ${input("altitude", "Altitude (m)", position?.altitude, 'step="1"')}
-        <div class="actions fixed-only">
+        <div class="actions">
           <button type="button" class="chip-button" data-action="home-location"><ha-icon icon="mdi:home-map-marker"></ha-icon>Use the location of Home Assistant</button>
-        </div>`;
+        </div>
+        </fieldset>`;
     },
     read: (field, { position, gateway_info: g }) => {
       const values = {};
@@ -732,7 +734,10 @@ class MeshtasticChatPanel extends HTMLElement {
   // reload after the websocket reconnected; registered only while the element is in the document
   _addReadyListener() {
     if (this._onReady || !this._hass || !this._initialized) return;
-    this._onReady = () => this._reload();
+    this._onReady = () => {
+      this._outdateGatewayDetails(this._entryId); // an update can have been missed
+      this._reload();
+    };
     this._hass.connection.addEventListener("ready", this._onReady);
   }
 
@@ -1700,6 +1705,13 @@ class MeshtasticChatPanel extends HTMLElement {
     const custom = this._formField(form, "custom_key");
     const key = this._formField(form, "key");
     if (custom && key) custom.hidden = key.value !== "custom";
+    this._syncFixedPosition(form);
+  }
+
+  // coordinates that are not used must not keep the form from being saved, so they are disabled besides hidden
+  _syncFixedPosition(form) {
+    const fixed = this._formField(form, "fixed_position");
+    if (fixed) form.querySelector(".fixed-only").disabled = !fixed.checked;
   }
 
   _restoreFocus(form, typing) {
@@ -2501,6 +2513,7 @@ class MeshtasticChatPanel extends HTMLElement {
     });
     this._detailsEl.addEventListener("change", (ev) => {
       if (ev.target.matches("select.telemetry-type")) this._telemetryType = ev.target.value;
+      if (ev.target.matches("[name=fixed_position]")) this._syncFixedPosition(ev.target.form);
       if (ev.target.matches("select[name=key]")) {
         const custom = this._formField(ev.target.form, "custom_key");
         custom.hidden = ev.target.value !== "custom";

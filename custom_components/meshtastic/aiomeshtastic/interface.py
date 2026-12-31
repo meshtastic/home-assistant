@@ -2574,17 +2574,23 @@ class MeshInterface:
         for the other settings, and starts from the config the node has then.
         """
         config_type = admin_pb2.AdminMessage.ConfigType.POSITION_CONFIG
-        is_fixed: bool | None = None
-        if fixed_position is not None:
-            await self._write_own(admin_pb2.AdminMessage(set_fixed_position=fixed_position))
-            is_fixed = True
-        elif remove_fixed_position:
-            await self._write_own(admin_pb2.AdminMessage(remove_fixed_position=True))
-            is_fixed = False
-        with self._verifying() if is_fixed is not None else contextlib.nullcontext():
+        if fixed_position is None and not remove_fixed_position:
             stored = (await self._request_own_config(config_type, "position")).position
-        if is_fixed is not None:
-            if stored.fixed_position != is_fixed:
+        else:
+            message = admin_pb2.AdminMessage(remove_fixed_position=True)
+            if fixed_position is not None:
+                message = admin_pb2.AdminMessage(set_fixed_position=fixed_position)
+            try:
+                await self._write_own(message)
+                with self._verifying():
+                    stored = (await self._request_own_config(config_type, "position")).position
+            except MeshInterfaceRequestError:
+                # The node can have made the change nonetheless. It reports its settings by itself only after a
+                # restart, which this change does not need, so ask once more for the ones in use.
+                with contextlib.suppress(MeshInterfaceRequestError):
+                    await self._request_own_config(config_type, "position")
+                raise
+            if stored.fixed_position != (fixed_position is not None):
                 msg = "The node did not store the fixed position as requested"
                 raise MeshInterfaceRequestError(msg)
             assert self._connected_node_info is not None  # noqa: S101  # the node just answered

@@ -29,6 +29,7 @@ class Radio:
 
     def __init__(self, *, stores: bool = True) -> None:
         self.stores = stores
+        self.is_ack_lost = False
         self.writes: list[str] = []
         self.fixed: mesh_pb2.Position | None = None
         self.config = config_pb2.Config()
@@ -50,6 +51,9 @@ class Radio:
         elif self.stores:
             self.config.position.fixed_position = variant == "set_fixed_position"
             self.fixed = message.set_fixed_position if variant == "set_fixed_position" else None
+        if self.is_ack_lost:
+            msg = "No acknowledgement received"
+            raise MeshInterfaceRequestError(msg)
         return SimpleNamespace(app_payload=reply)
 
 
@@ -119,6 +123,24 @@ async def test_an_unexpected_answer_does_not_verify_the_change(
     assert radio.writes == writes
     assert radio.config.position.gps_update_interval == 120
     assert interface.nodes()[GATEWAY]["position"] == {"latitudeI": 1, "longitudeI": 2}
+
+
+@pytest.mark.parametrize("failure", ["acknowledgement", "readback"])
+@pytest.mark.parametrize("change", [{"fixed_position": True, "latitude": 47}, {"fixed_position": False}])
+async def test_an_unclear_fixed_position_is_read_again(change: dict[str, Any], failure: str) -> None:
+    radio = Radio()
+    radio.config.position.fixed_position = not change["fixed_position"]
+    if failure == "acknowledgement":
+        radio.is_ack_lost = True
+    else:
+        _misanswer(radio, 1, WRONG_ANSWERS[0])
+    client, interface = _client(radio)
+    interface._process_connected_node_config(radio.config)
+    with pytest.raises(MeshtasticApiClientError) as raised:
+        await client.async_set_position(**change)
+    assert ("No acknowledgement" if radio.is_ack_lost else "could not be verified") in str(raised.value.__cause__)
+    # the node does not restart for this change, so it would not report the new state by itself
+    assert interface._connected_node_local_config.position.fixed_position is change["fixed_position"]
 
 
 async def test_interval_keeps_the_rest_of_the_config() -> None:

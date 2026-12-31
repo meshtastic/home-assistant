@@ -634,7 +634,7 @@ button.author:focus-visible { outline: 2px solid var(--primary-color); border-ra
 }
 .edit-form input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--primary-color); }
 .edit-form .actions { margin-top: 4px; }
-.settings-form:not(:has([name=fixed_position]:checked)) .fixed-only { display: none; }
+.edit-form .fixed-only[disabled] { display: none; }
 .chip-button.danger { color: var(--error-color, #db4437); }
 a.chip-button { text-decoration: none; color: inherit; }
 .qr { width: 180px; max-width: 100%; margin: 8px auto; padding: 8px; background: #fff; border-radius: 8px; }
