@@ -1818,6 +1818,37 @@ async def test_a_requested_hop_limit_is_used_for_that_message_only(requested: in
     assert sent[-1].hop_limit == 3
 
 
+async def test_older_messages_are_found_after_the_clock_was_set_back(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    entry = _make_entry(hass, FakeClient())
+    chat = await async_setup_chat(hass, entry)
+    times = [500, 501, 502, 100, 101]
+    chat._conversations["channel:1"] = [{"id": f"m{i}", "ts": ts, "text": str(i)} for i, ts in enumerate(times)]
+    ws = await hass_ws_client(hass)
+
+    async def page(**which: Any) -> list[str]:
+        await ws.send_json_auto_id(
+            {
+                "type": "meshtastic/chat/history",
+                "entry_id": entry.entry_id,
+                "conversation": "channel:1",
+                "limit": 2,
+                **which,
+            }
+        )
+        return [m["id"] for m in (await ws.receive_json())["result"]]
+
+    assert await page() == ["m3", "m4"]
+    assert await page(before_id="m3") == ["m1", "m2"]
+    assert await page(before_id="m1") == ["m0"]
+    assert await page(before_id="m0") == []
+    assert await page(before_id="trimmed") == []
+    # a panel from before this asks by time
+    assert await page(before=101) == ["m3"]
+    await async_unload_chat(hass, entry)
+
+
 async def test_reply_is_sent_with_the_packet_id_and_kept_with_the_quote(
     hass: HomeAssistant, chat_setup: ChatSetup
 ) -> None:

@@ -562,9 +562,18 @@ class MeshtasticChat:
         }
 
     def history(
-        self, conversation: str, before: float | None = None, limit: int = CHAT_HISTORY_PAGE_SIZE
+        self,
+        conversation: str,
+        before: float | None = None,
+        limit: int = CHAT_HISTORY_PAGE_SIZE,
+        *,
+        before_id: str | None = None,
     ) -> list[dict[str, Any]]:
+        """Return the newest messages, or those stored before a message, also when the clock was set back since."""
         messages = self._conversations.get(conversation, [])
+        if before_id is not None:
+            # nothing is older than a message that is not kept any more
+            messages = messages[: next((i for i, m in enumerate(messages) if m["id"] == before_id), 0)]
         if before is not None:
             messages = [m for m in messages if m["ts"] < before]
         return [dict(m) for m in messages[-limit:]]
@@ -1389,6 +1398,7 @@ async def websocket_chat_gateways(
         vol.Required("entry_id"): str,
         vol.Required("conversation"): str,
         vol.Optional("before"): vol.Coerce(float),
+        vol.Optional("before_id"): str,
         vol.Optional("limit", default=CHAT_HISTORY_PAGE_SIZE): vol.All(
             vol.Coerce(int), vol.Range(min=1, max=CHAT_HISTORY_PAGE_SIZE_MAX)
         ),
@@ -1400,7 +1410,10 @@ def websocket_chat_history(
 ) -> None:
     if (chat := _get_chat(hass, connection, msg)) is None:
         return
-    connection.send_result(msg["id"], chat.history(msg["conversation"], msg.get("before"), msg["limit"]))
+    connection.send_result(
+        msg["id"],
+        chat.history(msg["conversation"], msg.get("before"), msg["limit"], before_id=msg.get("before_id")),
+    )
 
 
 @websocket_api.websocket_command(
