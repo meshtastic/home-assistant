@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from custom_components.meshtastic.aiomeshtastic.connection.errors import ClientApiNotConnectedError
 from custom_components.meshtastic.aiomeshtastic.errors import MeshInterfaceRequestError
 from custom_components.meshtastic.aiomeshtastic.interface import MeshInterface
 from custom_components.meshtastic.aiomeshtastic.protobuf import admin_pb2, config_pb2, mesh_pb2
@@ -88,6 +89,25 @@ def _client(radio: Radio) -> tuple[MeshtasticApiClient, MeshInterface]:
     client = MeshtasticApiClient.__new__(MeshtasticApiClient)
     client._interface = interface
     return client, interface
+
+
+@pytest.mark.parametrize("change", [{"broadcast_secs": 3600}, {"remove_fixed_position": True}])
+async def test_a_connection_lost_during_the_readback_is_reported_as_unverified(change: dict[str, Any]) -> None:
+    radio = Radio()
+    _, interface = _client(radio)
+    send = radio.send
+    is_written = False
+
+    async def lose_the_connection(**kwargs: Any) -> Any:
+        nonlocal is_written
+        if is_written:
+            raise ClientApiNotConnectedError
+        is_written = kwargs["message"].WhichOneof("payload_variant") != "get_config_request"
+        return await send(**kwargs)
+
+    interface.send_admin_message_await_response = lose_the_connection
+    with pytest.raises(MeshInterfaceRequestError, match="could not be verified: Not connected"):
+        await interface.write_position_settings(**change)
 
 
 @pytest.mark.parametrize("answer", WRONG_ANSWERS, ids=["metadata", "another-config"])
