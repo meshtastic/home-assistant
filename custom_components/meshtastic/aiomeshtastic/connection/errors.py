@@ -31,3 +31,7 @@ class ClientApiConnectFailedError(ClientApiConnectionError):
 class ClientApiDisconnectFailedError(ClientApiConnectionError):
     def __init__(self) -> None:
         super().__init__("Disconnect failed")
+
+
+class ClientApiPairingError(ClientApiConnectionError):
+    """The radio did not pair with the PIN it was given."""

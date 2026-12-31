@@ -19,6 +19,7 @@ CURRENT_CONFIG_VERSION_MAJOR = 1
 CURRENT_CONFIG_VERSION_MINOR = 2
 
 CONF_CONNECTION_BLUETOOTH_ADDRESS = "bluetooth_address"
+CONF_CONNECTION_BLUETOOTH_PIN = "bluetooth_pin"
 CONF_CONNECTION_SERIAL_PORT = "serial_port"
 
 CONF_CONNECTION_TCP_HOST = "tcp_host"
@@ -67,6 +68,8 @@ CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT = False
 CONF_OPTION_TCP_PROXY_PORT = "port"
 CONF_OPTION_TCP_PROXY_PORT_DEFAULT = 4403
 
+CONF_OPTION_TCP_PROXY_PASSWORD = "password"  # noqa: S105 - the option's name
+
 # The service type Meshtastic firmware advertises for its TCP API and the
 # official apps browse for, so a proxy is discoverable exactly like a radio.
 ZEROCONF_SERVICE_TYPE = "_meshtastic._tcp.local."
@@ -93,10 +96,12 @@ CONF_OPTION_CHAT_HISTORY_SIZE_MIN = 10
 CONF_OPTION_CHAT_HISTORY_SIZE_MAX = 2000
 
 CHAT_STORAGE_VERSION = 1
+CHAT_FINGERPRINT_STORAGE_KEY = "meshtastic.chat_fingerprint"
+CHAT_FINGERPRINT_STORAGE_VERSION = 1
 CHAT_STORAGE_SAVE_DELAY = 10  # seconds the history is held back before it is written to disk
 CHAT_TARGETS_TIMEOUT = 5
 CHAT_MAX_TEXT_BYTES = 200  # a Meshtastic text message, sender prefix included
-SEND_TEXT_TIMEOUT = 30  # seconds for a text to be sent and, if requested, acknowledged
+SEND_TEXT_TIMEOUT = 30  # seconds for the radio to take a text
 CHAT_ACK_TIMEOUT = 60  # seconds to wait for the mesh to acknowledge a message
 CHAT_DEDUPLICATE_WINDOW = 25  # the gateway can report the same packet more than once
 CHAT_HISTORY_PAGE_SIZE = 100
@@ -131,8 +136,10 @@ ATTR_SERVICE_DATA_TO = "to"
 ATTR_SERVICE_DATA_CHANNEL = "channel"
 ATTR_SERVICE_DATA_FROM = "from"
 ATTR_SERVICE_DATA_ACK = "ack"
+ATTR_SERVICE_DATA_ACCEPT_REPEAT = "accept_repeat"
 ATTR_SERVICE_DATA_REPLY_ID = "reply_id"
 ATTR_SERVICE_DATA_IS_REACTION = "is_reaction"
+ATTR_SERVICE_DATA_HOP_LIMIT = "hop_limit"
 
 
 ATTR_SERVICE_SEND_TEXT_DATA_TEXT = "text"
