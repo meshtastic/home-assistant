@@ -20,13 +20,13 @@ from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnu
 from custom_components.meshtastic.api import EVENT_MESHTASTIC_API_NODE_UPDATED, EVENT_MESHTASTIC_API_PACKET
 
 from .conftest import GATEWAY_NUM, PEER_NUM
-from .test_interface_reboot import FakeRadio, announcement_packet, node_packet, settle
+from .test_interface_reboot import FakeRadio, announcement_packet, node_packet, position_packet, settle
 
 if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
     from pytest_homeassistant.common import MockConfigEntry
 
-OLD_KEY, NEW_KEY = bytes(range(32)), bytes(range(32, 64))
+OLD_KEY, NEW_KEY, THIRD_KEY = bytes(range(32)), bytes(range(32, 64)), bytes(range(64, 96))
 READINGS = [
     "position",
     "deviceMetrics",
@@ -280,3 +280,117 @@ async def test_a_replacement_after_a_keyless_update_keeps_only_the_readings_it_s
         assert not node.get("viaMqtt")
     finally:
         await interface.stop()
+
+
+@pytest.mark.parametrize("final_supplies_position", [False, True], ids=["saved restored", "final supplied"])
+async def test_saved_fields_return_when_replay_cleanup_removes_the_replacements(
+    *, final_supplies_position: bool
+) -> None:
+    """B's replayed position must not block A's saved position once A is final again."""
+    replacement = node_packet(PEER_NUM, "Replacement", NEW_KEY)
+    replacement.node_info.position.latitude_i, replacement.node_info.position.longitude_i = 491_370_000, 115_750_000
+    retry_packets = [
+        mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM)),
+        node_packet(GATEWAY_NUM, "Gateway"),
+        replacement,
+        announcement_packet(PEER_NUM, "Old peer", 234567, OLD_KEY),
+    ]
+    if final_supplies_position:
+        retry_packets.append(position_packet(PEER_NUM, 234568, latitude_i=501_370_000))
+
+    radio = FakeRadio()
+    radio.incomplete_config_requests = 1
+    radio.config_stream_packets = [
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM)),
+            node_packet(GATEWAY_NUM, "Gateway"),
+            node_packet(PEER_NUM, "Old peer", OLD_KEY),
+        ],
+        retry_packets,
+    ]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    await interface.start()
+    try:
+        for _ in range(500):
+            if PEER_NUM in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        assert not interface._connected_node_ready.is_set()
+
+        # A's live position is saved while the first exchange is unfinished
+        radio.receive(position_packet(PEER_NUM, 123456))
+        await settle()
+        assert interface._node_database[PEER_NUM]["position"]["latitudeI"] == 481_370_000
+
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        node = interface.nodes()[PEER_NUM]
+        assert node["user"]["publicKey"] == base64.b64encode(OLD_KEY).decode()
+        assert node["position"]["latitudeI"] == (501_370_000 if final_supplies_position else 481_370_000)
+        assert node["lastHeard"] == (234568 if final_supplies_position else 234567)
+    finally:
+        await interface.stop()
+
+
+@pytest.mark.parametrize(
+    ("final_name", "final_key"),
+    [("Replacement", NEW_KEY), ("Third peer", THIRD_KEY)],
+    ids=["first announcer final", "second announcer final"],
+)
+async def test_staged_announcements_in_the_same_second_keep_receipts_per_key(
+    hass: HomeAssistant, entry: MockConfigEntry, final_name: str, final_key: bytes
+) -> None:
+    """B and C announcing at A's number in one second must not suppress each other's receipt."""
+    radio = FakeRadio()
+    my_info = mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM))
+    radio.config_stream_packets = [[my_info, node_packet(GATEWAY_NUM, "Gateway"), old_peer()]]
+    with (
+        patch("custom_components.meshtastic.api.AioTcpConnection", return_value=radio),
+        patch("custom_components.meshtastic.fetch_meshtastic_hardware_names", AsyncMock(return_value={})),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        coordinator = entry.runtime_data.coordinator
+        assert coordinator.data[PEER_NUM]["lastHeard"] == 1000
+
+        heard_at = int(time.time())
+        with patch("custom_components.meshtastic.coordinator.time.time", return_value=heard_at):
+            for name, key in (("Replacement", NEW_KEY), ("Third peer", THIRD_KEY)):
+                announcement = announcement_packet(PEER_NUM, name, 0, key)
+                hass.bus.async_fire(
+                    EVENT_MESHTASTIC_API_PACKET,
+                    {
+                        "config_entry_id": entry.entry_id,
+                        "node": PEER_NUM,
+                        "data": json_format.MessageToDict(announcement.packet),
+                    },
+                )
+                await hass.async_block_till_done()
+
+        # neither receipt freshens the old peer still standing at the number
+        assert coordinator.data[PEER_NUM]["lastHeard"] == 1000
+
+        hass.bus.async_fire(
+            EVENT_MESHTASTIC_API_NODE_UPDATED,
+            {
+                "config_entry_id": entry.entry_id,
+                "node": PEER_NUM,
+                "data": {
+                    "num": PEER_NUM,
+                    "user": {
+                        "id": f"!{PEER_NUM:08x}",
+                        "longName": final_name,
+                        "publicKey": base64.b64encode(final_key).decode(),
+                    },
+                },
+            },
+        )
+        await hass.async_block_till_done()
+
+        node = coordinator.data[PEER_NUM]
+        assert node["user"]["longName"] == final_name
+        assert node["lastHeard"] == heard_at
+        assert await hass.config_entries.async_unload(entry.entry_id)

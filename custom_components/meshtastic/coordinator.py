@@ -129,8 +129,11 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         # receipt evidence for selected nodes with no entry yet, or whose
         # announcement names a replacement the staged commit has not
         # published yet: the generic packet event lands first, and its
-        # receipt must survive, under the announcing key, until then
-        self._pending_receipts: dict[int, tuple[int, str | None]] = {}
+        # receipt must survive, under the announcing key, until then.
+        # Several peers can announce at one number during the staged
+        # window, so each key keeps its own receipt; a keyless packet's
+        # receipt is kept apart under None
+        self._pending_receipts: dict[int, dict[str | None, int]] = {}
         # the last known key that owned each peer's retained readings,
         # tracked apart from the advertised key: a keyless update removes
         # publicKey but keeps the readings, and a different key claiming
@@ -305,31 +308,38 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
 
     def _retain_pending_receipt(self, node_id: int, heard_at: int, public_key: str | None = None) -> None:
         """Retain receipt evidence until the entry it belongs to is published."""
-        pending = self._pending_receipts.get(node_id)
-        if pending is None or heard_at > pending[0]:
-            self._pending_receipts[node_id] = (heard_at, public_key)
+        receipts = self._pending_receipts.setdefault(node_id, {})
+        if heard_at > receipts.get(public_key, -1):
+            receipts[public_key] = heard_at
 
     def _apply_pending_receipt(
         self, node_id: int, node: MutableMapping[str, Any], *, authoritative: bool = False
     ) -> None:
         """Fold retained receipt evidence into a node entry a typed event just created or updated."""
-        pending = self._pending_receipts.get(node_id)
-        if pending is None:
+        receipts = self._pending_receipts.get(node_id)
+        if not receipts:
             return
-        heard_at, public_key = pending
         node_key = node.get("user", {}).get("publicKey")
-        if public_key and node_key != public_key:
-            # the receipt belongs to the announcing peer, not to whoever
-            # currently stands at its number: a refresh still showing the
-            # old peer keeps it for the commit, while a node update naming
-            # a different known key settles that the announcer lost the
-            # number and its receipt goes with it
-            if authoritative and node_key:
-                self._pending_receipts.pop(node_id, None)
-            return
-        self._pending_receipts.pop(node_id, None)
-        if heard_at > (node.get("lastHeard") or 0):
-            node["lastHeard"] = heard_at
+        heard: list[int] = []
+        # a keyless packet's receipt names no peer, so it folds into
+        # whoever stands at the number, as it did before receipts were
+        # kept per key
+        if None in receipts:
+            heard.append(receipts.pop(None))
+        if node_key:
+            if node_key in receipts:
+                heard.append(receipts.pop(node_key))
+            if authoritative:
+                # a node update naming a known key settles who owns the
+                # number: receipts under other keys belong to announcers
+                # that lost it, and go with them. A refresh still showing
+                # the old peer is not that settlement, so it keeps them
+                # for the commit that publishes the final peer
+                receipts.clear()
+        if not receipts:
+            self._pending_receipts.pop(node_id, None)
+        if heard and max(heard) > (node.get("lastHeard") or 0):
+            node["lastHeard"] = max(heard)
 
     @staticmethod
     def _announcement_public_key(data: Mapping[str, Any]) -> str | None:

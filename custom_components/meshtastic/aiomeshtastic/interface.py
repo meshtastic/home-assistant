@@ -1817,8 +1817,11 @@ class MeshInterface:
         before: dict[int, dict[str, Any] | None] = {}
         # fields the replay itself set on a kept peer, so the merge below
         # only fills what the completed exchange did not report: a staged
-        # value wins over the saved live one, exactly as it did when it
-        # overwrote the restored row
+        # value still on the final record wins over the saved live one,
+        # exactly as it did when it overwrote the restored row. A staged
+        # replacement's reading that a later announcement from the saved
+        # owner cleaned off the record is no longer reported, though, so
+        # the saved owner's own reading fills the gap it left
         staged_fields: dict[int, set[str]] = {}
         for packet in staged:
             touched = self._node_touched_by(packet)
@@ -1834,7 +1837,7 @@ class MeshInterface:
                 existing = self._node_database[node_id] = copy.deepcopy(fields)
             else:
                 for name, value in fields.items():
-                    if name not in staged_fields.get(node_id, set()):
+                    if name not in staged_fields.get(node_id, set()) or name not in existing:
                         existing[name] = copy.deepcopy(value)
                 # a record the replay created for a node_info with no user of
                 # its own holds only the presumptive placeholder: when neither
