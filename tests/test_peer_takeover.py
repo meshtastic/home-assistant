@@ -207,3 +207,76 @@ async def test_a_staged_replacement_announcement_keeps_its_own_receipt(
         assert node["user"]["longName"] == "Replacement"
         assert before <= node["lastHeard"] <= int(time.time())
         assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_a_keyless_update_does_not_transfer_the_old_readings_to_a_replacement(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    """Removing the advertised key does not make the retained readings ownerless."""
+    radio = FakeRadio()
+    my_info = mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM))
+    radio.config_stream_packets = [[my_info, node_packet(GATEWAY_NUM, "Gateway"), old_peer()]]
+    with (
+        patch("custom_components.meshtastic.api.AioTcpConnection", return_value=radio),
+        patch("custom_components.meshtastic.fetch_meshtastic_hardware_names", AsyncMock(return_value={})),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        coordinator, interface = entry.runtime_data.coordinator, entry.runtime_data.client._interface
+        for node in (interface._node_database[PEER_NUM], coordinator.data[PEER_NUM]):
+            node.update({name: {"value": 1} for name in READINGS[2:]})
+
+        radio.receive(announcement_packet(PEER_NUM, "Key removed", 2000))
+        await settle()
+        await hass.async_block_till_done()
+
+        for node in (interface.nodes()[PEER_NUM], coordinator.data[PEER_NUM]):
+            # the deliberately removed key stays removed, and the readings
+            # it supplied stay until a different known key claims the number
+            assert "publicKey" not in node["user"]
+            assert {*READINGS} <= node.keys()
+            assert node["deviceMetrics"]["batteryLevel"] == 88
+            assert node["lastHeard"] == 2000
+
+        heard_at = int(time.time())
+        announcement = announcement_packet(PEER_NUM, "Replacement", heard_at, NEW_KEY)
+        announcement.packet.rx_rssi, announcement.packet.rx_snr = -80, 2.5
+        announcement.packet.hop_start, announcement.packet.hop_limit = 3, 1
+        radio.receive(announcement)
+        await settle()
+        await hass.async_block_till_done()
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+
+        for node in (interface.nodes()[PEER_NUM], coordinator.data[PEER_NUM]):
+            assert node["user"]["publicKey"] == base64.b64encode(NEW_KEY).decode()
+            assert not {*READINGS} & node.keys()
+            assert (node["snr"], node["hopsAway"], node["viaMqtt"], node["lastHeard"]) == (2.5, 2, False, heard_at)
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_a_replacement_after_a_keyless_update_keeps_only_the_readings_it_supplies() -> None:
+    radio = FakeRadio()
+    radio.config_stream_packets = [[old_peer()]]
+    interface = await started(radio)
+    try:
+        interface._node_database[PEER_NUM].update({name: {"value": 1} for name in READINGS[2:]})
+        radio.receive(announcement_packet(PEER_NUM, "Key removed", 2000))
+        await settle()
+        assert "publicKey" not in interface.nodes()[PEER_NUM]["user"]
+
+        replacement = node_packet(PEER_NUM, "Replacement", NEW_KEY)
+        replacement.node_info.position.latitude_i = replacement.node_info.position.longitude_i = 0
+        replacement.node_info.device_metrics.battery_level = replacement.node_info.hops_away = 0
+        replacement.node_info.last_heard = 3000
+        radio.receive(replacement)
+        await settle()
+
+        node = interface.nodes()[PEER_NUM]
+        assert node["position"] == {"latitudeI": 0, "longitudeI": 0}
+        assert node["deviceMetrics"] == {"batteryLevel": 0}
+        assert (node["hopsAway"], node["lastHeard"]) == (0, 3000)
+        assert not {*READINGS[2:], "snr"} & node.keys()
+        assert not node.get("viaMqtt")
+    finally:
+        await interface.stop()

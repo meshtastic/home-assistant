@@ -407,6 +407,12 @@ class MeshInterface:
         self._response_timeout = 60.0 if response_timeout is None else response_timeout.total_seconds()
 
         self._node_database: dict[int, dict[str, Any]] = {}
+        # the last known key that owned each peer's retained readings,
+        # tracked apart from the advertised key: a keyless update removes
+        # publicKey from the record but keeps the readings, and they do
+        # not become ownerless for a different key to inherit. The removed
+        # key itself is never restored to the record
+        self._peer_reading_owners: dict[int, str] = {}
         # set while a startup exchange rebuilds the snapshot _start_config
         # cleared: the packet loop applies its records live, so until that
         # exchange completes the node database and gateway fields are an
@@ -1458,6 +1464,7 @@ class MeshInterface:
                     # pending exchange fails so get_config does not retry
                     # against the refused radio
                     self._node_database = {}
+                    self._peer_reading_owners.clear()
                     await self._refuse_gateway_identity()
                     continue
                 await self._process_connected_node_packets(from_radio)
@@ -1540,7 +1547,7 @@ class MeshInterface:
             return
 
         if node_id in self._node_database:
-            self._clear_replaced_peer_readings(self._node_database[node_id], updates)
+            self._clear_replaced_peer_readings(node_id, self._node_database[node_id], updates)
             if notify:
                 await self._node_database_update(node_id, **updates)
             else:
@@ -1651,6 +1658,7 @@ class MeshInterface:
         self._connected_node_channels = []
         self._connected_node_queue_status = None
         self._node_database = {}
+        self._peer_reading_owners.clear()
 
     def _note_live_node_update(self, node_id: int, updates: Mapping[str, Any], *, owner_key: str | None = None) -> None:
         # only while unconfirmed: a confirmed snapshot is merged into, not
@@ -1674,7 +1682,11 @@ class MeshInterface:
         user = updates.get("user")
         owner_key = owner_key or (user.get("publicKey") if isinstance(user, Mapping) else None)
         if not owner_key and node_id not in self._unconfirmed_live_node_keys:
-            owner_key = self._node_database.get(node_id, {}).get("user", {}).get("publicKey")
+            # a keyless record still has a reading owner when an earlier
+            # known key supplied what it retains
+            owner_key = self._peer_reading_owners.get(node_id) or self._node_database.get(node_id, {}).get(
+                "user", {}
+            ).get("publicKey")
         if owner_key:
             if self._unconfirmed_live_node_keys.get(node_id) not in (None, owner_key):
                 self._unconfirmed_live_nodes[node_id] = {"num": node_id}
@@ -1734,6 +1746,20 @@ class MeshInterface:
         if contact is not None and contact[3]:
             fields.update(contact[1])
         return fields
+
+    def _note_restored_reading_owner(
+        self, node_id: int, fields: Mapping[str, Any], existing: Mapping[str, Any]
+    ) -> None:
+        # restored readings keep the owner captured when they were saved,
+        # even when the restored record itself is keyless; a known key the
+        # replay established at the number stands
+        restored_key = self._unconfirmed_live_node_keys.get(node_id)
+        fields_user = fields.get("user")
+        if not restored_key and isinstance(fields_user, Mapping):
+            restored_key = fields_user.get("publicKey")
+        existing_key = existing.get("user", {}).get("publicKey")
+        if restored_key and existing_key in (None, restored_key):
+            self._peer_reading_owners[node_id] = restored_key
 
     async def _commit_staged_reconnect_packets(self, staged: list[mesh_pb2.FromRadio]) -> None:
         # Apply the completed exchange in arrival order, then notify once per
@@ -1805,21 +1831,22 @@ class MeshInterface:
         for node_id, fields in kept_live_nodes.items():
             existing = self._node_database.get(node_id)
             if existing is None:
-                self._node_database[node_id] = copy.deepcopy(fields)
-                continue
-            for name, value in fields.items():
-                if name not in staged_fields.get(node_id, set()):
-                    existing[name] = copy.deepcopy(value)
-            # a record the replay created for a node_info with no user of
-            # its own holds only the presumptive placeholder: when neither
-            # the exchange nor the live traffic reported a user, it is not
-            # a value either of them set, so it does not survive the merge
-            if (
-                "user" not in staged_fields.get(node_id, set())
-                and "user" not in fields
-                and existing.get("user") == self._presumptive_user(node_id)
-            ):
-                del existing["user"]
+                existing = self._node_database[node_id] = copy.deepcopy(fields)
+            else:
+                for name, value in fields.items():
+                    if name not in staged_fields.get(node_id, set()):
+                        existing[name] = copy.deepcopy(value)
+                # a record the replay created for a node_info with no user of
+                # its own holds only the presumptive placeholder: when neither
+                # the exchange nor the live traffic reported a user, it is not
+                # a value either of them set, so it does not survive the merge
+                if (
+                    "user" not in staged_fields.get(node_id, set())
+                    and "user" not in fields
+                    and existing.get("user") == self._presumptive_user(node_id)
+                ):
+                    del existing["user"]
+            self._note_restored_reading_owner(node_id, fields, existing)
 
         # restored nodes the staged exchange never touched still compare
         # against their pre-restore records: one whose final record lost
@@ -1880,15 +1907,26 @@ class MeshInterface:
             elif is_new:
                 await self._notify_node_update(sender)
 
-    @staticmethod
-    def _clear_replaced_peer_readings(node: MutableMapping[str, Any], updates: Mapping[str, Any]) -> None:
-        """Drop the previous peer's readings when a different known key takes over its number."""
-        old_key = node.get("user", {}).get("publicKey")
+    def _clear_replaced_peer_readings(
+        self, node_id: int, node: MutableMapping[str, Any], updates: Mapping[str, Any]
+    ) -> None:
+        """
+        Drop the previous peer's readings when a different known key takes over its number.
+
+        The previous peer is the retained readings' last known owner, not
+        only the advertised key: a keyless update in between removes the
+        key from the record without transferring its readings, so the
+        owner is remembered separately and a keyless update leaves it
+        standing. A known key in the update becomes the owner either way.
+        """
+        old_key = self._peer_reading_owners.get(node_id) or node.get("user", {}).get("publicKey")
         user = updates.get("user")
         new_key = user.get("publicKey") if isinstance(user, Mapping) else None
         if old_key and new_key and old_key != new_key:
             for name in _PEER_READING_FIELDS - updates.keys():
                 node.pop(name, None)
+        if new_key:
+            self._peer_reading_owners[node_id] = new_key
 
     def _apply_node_info_record(self, packet: mesh_pb2.FromRadio) -> int | None:
         if not packet.HasField("node_info"):
@@ -1898,7 +1936,7 @@ class MeshInterface:
             db_node = self._get_or_create_node(packet.node_info.num)
             if "viaMqtt" in db_node or "viaMqtt" in self._unconfirmed_live_nodes.get(packet.node_info.num, {}):
                 node_info_dict.setdefault("viaMqtt", False)
-            self._clear_replaced_peer_readings(db_node, node_info_dict)
+            self._clear_replaced_peer_readings(packet.node_info.num, db_node, node_info_dict)
             db_node.update(node_info_dict)
         except Exception:
             self._logger.warning("Failed to process node info", exc_info=True)
@@ -2031,6 +2069,9 @@ class MeshInterface:
             n.update(node_info)
 
         self._node_database[node_num] = n
+        user = n.get("user")
+        if isinstance(user, Mapping) and user.get("publicKey"):
+            self._peer_reading_owners[node_num] = user["publicKey"]
 
         return n
 
@@ -2447,11 +2488,13 @@ class MeshInterface:
                 # mid-exchange and failed this completion; the partial rebuild
                 # is the refused radio's and is not served or retried
                 self._node_database = {}
+                self._peer_reading_owners.clear()
             elif configured and not self._gateway_identity_matches(*self._connected_gateway_identity(), pin=True):
                 # readiness is the activation this exchange would publish, so the
                 # identity decision is enforced here, on this connection; the
                 # rebuilt database is the refused radio's and is not served
                 self._node_database = {}
+                self._peer_reading_owners.clear()
                 await self._refuse_gateway_identity()
             elif configured:
                 self._confirm_config_snapshot()
