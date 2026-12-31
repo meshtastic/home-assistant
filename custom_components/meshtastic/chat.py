@@ -299,7 +299,8 @@ async def _async_verify_first_region(
         unsubscribe()
     stored = {
         "region": lora.get("region", "UNSET"),
-        "modem_preset": lora.get("modemPreset", "LONG_FAST"),
+        # a new preset also switches from custom values to presets
+        "modem_preset": lora.get("modemPreset", "LONG_FAST") if lora.get("usePreset") else "none (custom values)",
         "hop_limit": lora.get("hopLimit", 0),
     }
     if any(stored[name] != value for name, value in changes.items()):

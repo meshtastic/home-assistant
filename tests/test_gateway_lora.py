@@ -302,11 +302,18 @@ async def test_websocket_lora(
 @pytest.mark.parametrize(
     ("stored", "error"),
     [
-        ({"region": "EU_N_868", "modemPreset": "NARROW_FAST"}, None),
-        ({"modemPreset": "NARROW_FAST"}, "did not store the settings as requested, it now uses region UNSET"),
+        ({"region": "EU_N_868", "usePreset": True, "modemPreset": "NARROW_FAST"}, None),
+        (
+            {"usePreset": True, "modemPreset": "NARROW_FAST"},
+            "did not store the settings as requested, it now uses region UNSET",
+        ),
+        (
+            {"region": "EU_N_868", "usePreset": False, "modemPreset": "NARROW_FAST"},
+            "it now uses region EU_N_868, modem preset none (custom values)",
+        ),
         (None, "did not come back in time to verify it"),
     ],
-    ids=["stored", "dropped", "stays-away"],
+    ids=["stored", "dropped", "custom-values", "stays-away"],
 )
 async def test_first_region_is_verified_after_the_reload(
     hass: HomeAssistant,
