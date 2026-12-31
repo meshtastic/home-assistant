@@ -103,3 +103,7 @@ files = ["custom_components/meshtastic"]
 explicit_package_bases = true
 mypy_path = "$MYPY_CONFIG_FILE_DIR"
 exclude = ["custom_components/meshtastic/aiomeshtastic/protobuf/"]
+
+[[tool.mypy.overrides]]
+module = ["dbus_fast.*"] # bleak depends on it on Linux only
+ignore_missing_imports = true

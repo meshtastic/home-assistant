@@ -8,6 +8,7 @@ from collections import defaultdict
 from typing import Any
 from unittest.mock import AsyncMock
 
+import probatio as vol
 import pytest
 from homeassistant.core import HomeAssistant, ServiceCall
 
@@ -79,3 +80,82 @@ async def test_gateway_selection_with_partial_and_complete_metadata(
     else:
         assert result is services._SERVICE_CANT_HANDLE_RESPONSE
         send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("schema", "data"),
+    [
+        (services.SERVICE_SEND_TEXT_SCHEMA, {"text": "hi"}),
+        (services.SERVICE_SEND_DIRECT_MESSAGE_SCHEMA, {"to": "device", "message": "hi"}),
+        (services.SERVICE_BROADCAST_CHANNEL_MESSAGE_SCHEMA, {"channel": "entity", "message": "hi"}),
+    ],
+)
+@pytest.mark.parametrize(("hop_limit", "ack"), [(0, False), (1, True), (7, True)])
+def test_the_send_actions_accept_a_hop_limit(
+    schema: vol.Schema, data: dict[str, Any], hop_limit: int, *, ack: bool
+) -> None:
+    assert schema({**data, "hop_limit": hop_limit, "ack": ack})["hop_limit"] == hop_limit
+
+
+@pytest.mark.parametrize(
+    ("schema", "data"),
+    [
+        (services.SERVICE_SEND_TEXT_SCHEMA, {"text": "hi", "ack": True}),
+        # acknowledgement defaults to true for these two, so hop_limit 0 alone is already the unsupported pair
+        (services.SERVICE_SEND_DIRECT_MESSAGE_SCHEMA, {"to": "device", "message": "hi"}),
+        (services.SERVICE_BROADCAST_CHANNEL_MESSAGE_SCHEMA, {"channel": "entity", "message": "hi"}),
+    ],
+)
+def test_the_send_actions_refuse_zero_hops_with_an_acknowledgement(schema: vol.Schema, data: dict[str, Any]) -> None:
+    """Firmware fills in the radio's limit for acknowledged packets, so zero hops cannot be honoured with ack."""
+    with pytest.raises(vol.Invalid, match="hop_limit 0 cannot be combined"):
+        schema({**data, "hop_limit": 0})
+
+
+@pytest.mark.parametrize(
+    ("schema", "data"),
+    [
+        (services.SERVICE_SEND_TEXT_SCHEMA, {"text": "hi"}),
+        (services.SERVICE_SEND_DIRECT_MESSAGE_SCHEMA, {"to": "device", "message": "hi"}),
+        (services.SERVICE_BROADCAST_CHANNEL_MESSAGE_SCHEMA, {"channel": "entity", "message": "hi"}),
+    ],
+)
+@pytest.mark.parametrize("hop_limit", [-1, 8])
+def test_the_send_actions_refuse_a_hop_limit_outside_the_firmware_range(
+    schema: vol.Schema, data: dict[str, Any], hop_limit: int
+) -> None:
+    with pytest.raises(vol.Invalid):
+        schema({**data, "hop_limit": hop_limit})
+
+
+@pytest.mark.parametrize(
+    ("schema", "data"),
+    [
+        (services.SERVICE_SEND_TEXT_SCHEMA, {"text": "hi"}),
+        (services.SERVICE_SEND_DIRECT_MESSAGE_SCHEMA, {"to": "device", "message": "hi"}),
+        (services.SERVICE_BROADCAST_CHANNEL_MESSAGE_SCHEMA, {"channel": "entity", "message": "hi"}),
+    ],
+)
+@pytest.mark.parametrize("hop_limit", [-0.5, 7.9, 0.9, True, False])
+def test_the_send_actions_refuse_a_fractional_or_boolean_hop_limit(
+    schema: vol.Schema, data: dict[str, Any], hop_limit: Any
+) -> None:
+    """A fraction or boolean must not silently become a different whole hop limit."""
+    with pytest.raises(vol.Invalid, match="hop_limit must be a whole number"):
+        schema({**data, "hop_limit": hop_limit, "ack": False})
+
+
+@pytest.mark.parametrize(
+    ("schema", "data"),
+    [
+        (services.SERVICE_SEND_TEXT_SCHEMA, {"text": "hi"}),
+        (services.SERVICE_SEND_DIRECT_MESSAGE_SCHEMA, {"to": "device", "message": "hi"}),
+        (services.SERVICE_BROADCAST_CHANNEL_MESSAGE_SCHEMA, {"channel": "entity", "message": "hi"}),
+    ],
+)
+@pytest.mark.parametrize(("hop_limit", "accepted"), [("3", 3), (0, 0), (7, 7), (3.0, 3)])
+def test_the_send_actions_accept_a_whole_hop_limit(
+    schema: vol.Schema, data: dict[str, Any], hop_limit: str | float, accepted: int
+) -> None:
+    """Whole numbers, including integer strings from templates, keep working."""
+    assert schema({**data, "hop_limit": hop_limit, "ack": False})["hop_limit"] == accepted

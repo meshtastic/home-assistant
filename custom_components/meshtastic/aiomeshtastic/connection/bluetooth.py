@@ -31,6 +31,7 @@ _T = TypeVar("_T")
 # GATT status codes a bond can cure: insufficient authentication and insufficient encryption
 _AUTH_ATT_CODES = frozenset({0x05, 0x0F})
 _PAIR_TIMEOUT = 30
+_NOTIFY_TIMEOUT = 30
 
 
 class BluetoothConnectionError(ClientApiConnectionError):
@@ -40,8 +41,9 @@ class BluetoothConnectionError(ClientApiConnectionError):
 class BluetoothPairingRequiredError(BluetoothConnectionError):
     def __init__(self) -> None:
         super().__init__(
-            "The radio requires Bluetooth pairing and pairing did not succeed. Home Assistant cannot enter a PIN: "
-            "pair the radio with the host or Bluetooth proxy first, or set its Bluetooth pairing mode to No PIN"
+            "The radio requires Bluetooth pairing and pairing did not succeed. Enter its fixed PIN in the gateway's "
+            "connection settings for a local Bluetooth adapter, set the PIN up in the Bluetooth proxy, or set the "
+            "radio's Bluetooth pairing mode to No PIN"
         )
 
 
@@ -66,6 +68,12 @@ def _is_auth_error(err: BaseException) -> bool:
     return False
 
 
+def _bluez_device_path(ble_device: Any) -> str | None:
+    """Return the BlueZ object path of a device a local adapter found, None for one behind a Bluetooth Proxy."""
+    details = getattr(ble_device, "details", None)
+    return details.get("path") if isinstance(details, dict) else None
+
+
 class BluetoothConnectionServiceNotFoundError(ClientApiConnectionError):
     def __init__(self) -> None:
         super().__init__("Bluetooth meshtastic service not found")
@@ -83,24 +91,35 @@ class BluetoothConnection(ClientApiConnection):
     BTM_CHARACTERISTIC_FROM_NUM_UUID = "ed9da18c-a800-4f66-a670-aa7547e34453"
     BTM_CHARACTERISTIC_LOG_UUID = "5a3d6e49-06e6-4423-9944-e9de8cdf9547"
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         ble_address: str,
         ble_device_provider: Callable[[], Any | None] | None = None,
         bleak_client_backend: type[BaseBleakClient] | None = None,
         connect_timeout: float = 10.0,
+        *,
+        pin: str | None = None,
+        replace_bond: bool = False,
     ) -> None:
+        """
+        Connect to a radio over Bluetooth.
+
+        The fixed ``pin`` is used when a local BlueZ adapter found the device ``ble_device_provider`` returned; a
+        Bluetooth Proxy supplies its own. ``replace_bond`` makes the first connect pair again with it.
+        """
         super().__init__()
         self._ble_address = ble_address
         self._ble_device_provider = ble_device_provider
         self._bleak_client_backend = bleak_client_backend
         self._connect_timeout = connect_timeout
+        self._pin = pin
+        self._replace_bond = replace_bond
         self._ble_meshtastic_service: BleakGATTService | None = None
         self._ble_from_radio: BleakGATTCharacteristic
         self._ble_to_radio: BleakGATTCharacteristic
         self._ble_from_num: BleakGATTCharacteristic
         self._ble_log: BleakGATTCharacteristic
-        self._write_lock = asyncio.Lock()
+        self._gatt_lock = asyncio.Lock()
         self._last_packet_number = None
         self._force_read_event = asyncio.Event()
         self._pair_lock = asyncio.Lock()
@@ -114,22 +133,24 @@ class BluetoothConnection(ClientApiConnection):
 
     async def _gatt(self, operation: Callable[[], Awaitable[_T]]) -> _T:
         """
-        Run a GATT operation, pairing once and retrying once if the radio demands authentication.
+        Serialize GATT operations, pairing and retrying once if the radio demands authentication.
 
         A radio without a PIN never fails with an authentication error, so it is never asked to pair.
         """
-        try:
-            return await operation()
-        except bleak.BleakError as err:
-            if not _is_auth_error(err):
+        # Some backends and proxies accept only one pending GATT operation per connection.
+        async with self._gatt_lock:
+            try:
+                return await operation()
+            except bleak.BleakError as err:
+                if not _is_auth_error(err):
+                    raise
+                await self._pair_once(err)
+            try:
+                return await operation()
+            except bleak.BleakError as err:
+                if _is_auth_error(err):
+                    raise BluetoothPairingRequiredError from err
                 raise
-            await self._pair_once(err)
-        try:
-            return await operation()
-        except bleak.BleakError as err:
-            if _is_auth_error(err):
-                raise BluetoothPairingRequiredError from err
-            raise
 
     async def _pair_once(self, cause: BaseException) -> None:
         async with self._pair_lock:  # concurrent operations fail together; only the first pairs
@@ -148,12 +169,27 @@ class BluetoothConnection(ClientApiConnection):
             if not self._bleak_client.is_connected:
                 await self._open_client()
 
+    async def _pair_with_pin(self, ble_device: Any) -> None:
+        """
+        Pair before connecting, where a PIN is set and BlueZ has not paired the radio yet.
+
+        ``_gatt`` cannot do it on a local adapter: when the radio demands authentication BlueZ starts to pair by
+        itself, finds no agent to ask, and the operation hangs or fails without naming authentication.
+        """
+        if self._pin is None or (device_path := _bluez_device_path(ble_device)) is None:
+            return
+        from .bluez_pairing import pair_with_pin  # noqa: PLC0415 - needs dbus_fast, installed on Linux only
+
+        await pair_with_pin(device_path, self._pin, replace_bond=self._replace_bond)
+        self._replace_bond = False
+
     async def _open_client(self) -> None:
         if self._ble_device_provider is not None:
             # a device from an earlier connect can name an adapter or proxy that is gone
             ble_device = self._ble_device_provider()
             if ble_device is None:
                 raise BluetoothDeviceNotFoundError(self._ble_address)
+            await self._pair_with_pin(ble_device)
             self._bleak_client = await establish_connection(
                 client_class=BleakClient,
                 device=ble_device,
@@ -258,11 +294,18 @@ class BluetoothConnection(ClientApiConnection):
 
         return continue_active_read, notify_timeout_count
 
-    async def _packet_stream(self) -> AsyncGenerator[mesh_pb2.FromRadio, Any]:
+    async def _stop_notify(self) -> None:
+        # Teardown must also wait for other GATT operations, but must not initiate pairing.
+        # Bound the lock wait too, so a stalled operation cannot block cleanup indefinitely.
+        async with asyncio.timeout(_NOTIFY_TIMEOUT), self._gatt_lock:
+            await self._bleak_client.stop_notify(self._ble_from_num)
+
+    async def _packet_stream(self) -> AsyncGenerator[mesh_pb2.FromRadio, Any]:  # noqa: PLR0915
         if not self.is_connected:
             return
         packet_num_queue: asyncio.Queue[int] = asyncio.Queue()
         force_read_event = self._force_read_event
+        notification_start_attempted = False
 
         def notification_handler(_: BleakGATTCharacteristic, data: bytearray) -> None:
             nums = struct.unpack("<I", data)
@@ -278,24 +321,24 @@ class BluetoothConnection(ClientApiConnection):
         try:
 
             async def start_notify() -> None:
-                await self._gatt(
-                    lambda: asyncio.wait_for(
-                        self._bleak_client.start_notify(self._ble_from_num, notification_handler), timeout=30
-                    )
+                nonlocal notification_start_attempted
+                # Backends can register callbacks before awaiting the native subscription.
+                notification_start_attempted = True
+                await asyncio.wait_for(
+                    self._bleak_client.start_notify(self._ble_from_num, notification_handler), timeout=_NOTIFY_TIMEOUT
                 )
 
-            async def stop_notify() -> None:
-                await asyncio.wait_for(self._bleak_client.stop_notify(self._ble_from_num), timeout=30)
-
             async def restart_notify() -> None:
+                nonlocal notification_start_attempted
                 try:
                     with suppress(Exception):
-                        await stop_notify()
-                    await start_notify()
+                        await self._stop_notify()
+                        notification_start_attempted = False
+                    await self._gatt(start_notify)
                 except Exception:
                     self._logger.debug("Restart notify failed", exc_info=True)
 
-            await start_notify()
+            await self._gatt(start_notify)
 
             notify_timeout_count = 0
             notify_timeout_duration = 300
@@ -335,16 +378,17 @@ class BluetoothConnection(ClientApiConnection):
         except bleak.BleakError as e:
             raise BluetoothConnectionError from e
         finally:
-            with suppress(bleak.BleakError):
-                await self._bleak_client.stop_notify(self._ble_from_num)
+            if notification_start_attempted:
+                with suppress(bleak.BleakError, TimeoutError):
+                    await self._stop_notify()
 
     async def _send_packet(self, data: bytes) -> bool:
         if not self._bleak_client.is_connected:
             raise ClientApiNotConnectedError
 
+        to_radio = mesh_pb2.ToRadio()
         # Check if this packet requires a forced read
         try:
-            to_radio = mesh_pb2.ToRadio()
             to_radio.ParseFromString(data)
             if to_radio.HasField("want_config_id"):
                 self._logger.debug("want_config_id detected, setting force read event.")
@@ -356,13 +400,16 @@ class BluetoothConnection(ClientApiConnection):
 
         async def write() -> None:
             self._require_link(link)
-            await self._bleak_client.write_gatt_char(self._ble_to_radio, data)
-
-        async with self._write_lock:
             try:
-                await self._gatt(write)
-            except bleak.BleakError:
-                self._logger.debug("Failed to send data", exc_info=True)
-                return False
-            else:
-                return True
+                await self._bleak_client.write_gatt_char(self._ble_to_radio, data)
+            except asyncio.CancelledError:
+                self._interrupted_writes.append(to_radio.packet.id)
+                raise
+
+        try:
+            await self._gatt(write)
+        except bleak.BleakError:
+            self._logger.debug("Failed to send data", exc_info=True)
+            return False
+        else:
+            return True
