@@ -2535,7 +2535,7 @@ class MeshInterface:
         """Say about a failed read of what the node stored that the change itself was sent."""
         try:
             yield
-        except MeshInterfaceRequestError as e:
+        except MeshtasticError as e:  # also a connection that ended meanwhile
             msg = f"The node acknowledged the change, but it could not be verified: {e}"
             raise MeshInterfaceRequestError(msg) from e
 

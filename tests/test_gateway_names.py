@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from custom_components.meshtastic.aiomeshtastic.connection.errors import ClientApiNotConnectedError
 from custom_components.meshtastic.aiomeshtastic.errors import MeshInterfaceRequestError
 from custom_components.meshtastic.aiomeshtastic.interface import MeshInterface
 from custom_components.meshtastic.aiomeshtastic.protobuf import admin_pb2, config_pb2, mesh_pb2
@@ -74,6 +75,24 @@ def _interface(radio: Radio) -> MeshInterface:
     interface._node_database[GATEWAY] = {"num": GATEWAY, "user": {"longName": "Home", "hwModel": "HELTEC_V3"}}
     interface.send_admin_message_await_response = radio.send
     return interface
+
+
+async def test_a_connection_lost_during_the_readback_is_reported_as_unverified() -> None:
+    radio = Radio()
+    interface = _interface(radio)
+    send = radio.send
+    is_written = False
+
+    async def lose_the_connection(**kwargs: Any) -> Any:
+        nonlocal is_written
+        if is_written:
+            raise ClientApiNotConnectedError
+        is_written = kwargs["message"].WhichOneof("payload_variant").startswith("set_")
+        return await send(**kwargs)
+
+    interface.send_admin_message_await_response = lose_the_connection
+    with pytest.raises(MeshInterfaceRequestError, match="could not be verified: Not connected"):
+        await interface.write_names(long_name="Roof")
 
 
 @pytest.mark.parametrize("answer", WRONG_ANSWERS, ids=["metadata", "another-config"])
