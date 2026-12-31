@@ -1,0 +1,146 @@
+# SPDX-FileCopyrightText: 2026 Meshtastic Home Assistant contributors
+#
+# SPDX-License-Identifier: MIT
+
+"""A different known key at a peer number does not inherit the old peer's readings."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from custom_components.meshtastic.aiomeshtastic import MeshInterface
+from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2, telemetry_pb2
+
+from .conftest import GATEWAY_NUM, PEER_NUM
+from .test_interface_reboot import FakeRadio, announcement_packet, node_packet, settle
+
+if TYPE_CHECKING:
+    from homeassistant.core import HomeAssistant
+    from pytest_homeassistant.common import MockConfigEntry
+
+OLD_KEY, NEW_KEY = bytes(range(32)), bytes(range(32, 64))
+READINGS = [
+    "position",
+    "deviceMetrics",
+    "environmentMetrics",
+    "localStats",
+    "powerMetrics",
+    "airQualityMetrics",
+    "hostMetrics",
+]
+
+
+def old_peer() -> mesh_pb2.FromRadio:
+    packet = node_packet(PEER_NUM, "Old peer", OLD_KEY)
+    packet.node_info.position.latitude_i, packet.node_info.position.longitude_i = 481_370_000, 115_750_000
+    packet.node_info.device_metrics.battery_level, packet.node_info.device_metrics.voltage = 88, 4.1
+    packet.node_info.snr, packet.node_info.hops_away, packet.node_info.via_mqtt = 9.5, 5, True
+    packet.node_info.last_heard = 1000
+    return packet
+
+
+async def started(radio: FakeRadio) -> MeshInterface:
+    interface = MeshInterface(connection=radio, enable_mqtt_proxy=False)
+    await interface.start()
+    await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+    return interface
+
+
+async def test_a_live_announcement_from_a_replacement_clears_the_old_readings(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    radio = FakeRadio()
+    my_info = mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM))
+    radio.config_stream_packets = [[my_info, node_packet(GATEWAY_NUM, "Gateway"), old_peer()]]
+    with (
+        patch("custom_components.meshtastic.api.AioTcpConnection", return_value=radio),
+        patch("custom_components.meshtastic.fetch_meshtastic_hardware_names", AsyncMock(return_value={})),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        coordinator, interface = entry.runtime_data.coordinator, entry.runtime_data.client._interface
+        for node in (interface._node_database[PEER_NUM], coordinator.data[PEER_NUM]):
+            node.update({name: {"value": 1} for name in READINGS[2:]})
+
+        heard_at = int(time.time())
+        announcement = announcement_packet(PEER_NUM, "Replacement", heard_at, NEW_KEY)
+        announcement.packet.rx_rssi, announcement.packet.rx_snr = -80, 2.5
+        announcement.packet.hop_start, announcement.packet.hop_limit = 3, 1
+        radio.receive(announcement)
+        await settle()
+        await hass.async_block_till_done()
+
+        for node in (interface.nodes()[PEER_NUM], coordinator.data[PEER_NUM]):
+            assert not {*READINGS} & node.keys()
+            assert (node["snr"], node["hopsAway"], node["viaMqtt"], node["lastHeard"]) == (2.5, 2, False, heard_at)
+
+        # empty answers and a coordinator refresh cannot bring the readings back
+        empty_telemetry = telemetry_pb2.Telemetry(device_metrics=telemetry_pb2.DeviceMetrics()).SerializeToString()
+        for portnum, payload in (
+            (portnums_pb2.PortNum.POSITION_APP, mesh_pb2.Position().SerializeToString()),
+            (portnums_pb2.PortNum.TELEMETRY_APP, empty_telemetry),
+        ):
+            empty = mesh_pb2.FromRadio()
+            setattr(empty.packet, "from", PEER_NUM)
+            empty.packet.decoded.portnum, empty.packet.decoded.payload = portnum, payload
+            radio.receive(empty)
+        await settle()
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+
+        node = coordinator.data[PEER_NUM]
+        assert not node.get("position")
+        assert not node.get("deviceMetrics")
+        assert not {*READINGS[2:]} & node.keys()
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@pytest.mark.parametrize("live", [True, False], ids=["full record", "reconnect"])
+async def test_a_replacement_record_keeps_only_the_readings_it_supplies(*, live: bool) -> None:
+    radio = FakeRadio()
+    radio.config_stream_packets = [[old_peer()]]
+    interface = await started(radio)
+    try:
+        interface._node_database[PEER_NUM].update({name: {"value": 1} for name in READINGS[2:]})
+        replacement = node_packet(PEER_NUM, "Replacement", NEW_KEY)
+        replacement.node_info.position.latitude_i = replacement.node_info.position.longitude_i = 0
+        replacement.node_info.device_metrics.battery_level = replacement.node_info.hops_away = 0
+        replacement.node_info.last_heard = 2000
+        if live:
+            radio.receive(replacement)
+            await settle()
+        else:
+            radio.config_stream_packets = [[replacement]]
+            await interface._reconnect_while_running(force=True)
+
+        node = interface.nodes()[PEER_NUM]
+        assert node["position"] == {"latitudeI": 0, "longitudeI": 0}
+        assert node["deviceMetrics"] == {"batteryLevel": 0}
+        assert (node["hopsAway"], node["lastHeard"]) == (0, 2000)
+        assert not {*READINGS[2:], "snr"} & node.keys()
+        assert not node.get("viaMqtt")
+    finally:
+        await interface.stop()
+
+
+@pytest.mark.parametrize("key", [OLD_KEY, None], ids=["same key", "keyless"])
+async def test_a_partial_update_without_a_new_key_keeps_the_readings(key: bytes | None) -> None:
+    radio = FakeRadio()
+    radio.config_stream_packets = [[old_peer()]]
+    interface = await started(radio)
+    try:
+        interface._node_database[PEER_NUM].update({name: {"value": 1} for name in READINGS[2:]})
+        radio.receive(announcement_packet(PEER_NUM, "Renamed", 2000, key))
+        await settle()
+
+        node = interface.nodes()[PEER_NUM]
+        assert {*READINGS} <= node.keys()
+        assert node["deviceMetrics"]["batteryLevel"] == 88
+        assert node["lastHeard"] == 2000
+    finally:
+        await interface.stop()

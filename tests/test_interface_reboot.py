@@ -130,6 +130,19 @@ def timestamp_packet(from_id: int, rx_time: int) -> mesh_pb2.FromRadio:
     return packet
 
 
+def range_test_packet(from_id: int, rx_time: int) -> mesh_pb2.FromRadio:
+    packet = mesh_pb2.FromRadio()
+    mesh_packet = packet.packet
+    mesh_packet.__setattr__("from", from_id)
+    mesh_packet.rx_time = rx_time
+    mesh_packet.hop_start = 5
+    mesh_packet.hop_limit = 2
+    mesh_packet.via_mqtt = True
+    mesh_packet.decoded.portnum = portnums_pb2.PortNum.RANGE_TEST_APP
+    mesh_packet.decoded.payload = b"range test"
+    return packet
+
+
 def telemetry_packet(from_id: int, rx_time: int, battery_level: int = 87) -> mesh_pb2.FromRadio:
     packet = mesh_pb2.FromRadio()
     mesh_packet = packet.packet
@@ -1023,7 +1036,10 @@ async def test_a_keyless_packet_does_not_reown_saved_live_fields() -> None:
         await settle()
         radio.receive(timestamp_packet(0x8888, 123458))
         await settle()
-        assert interface._node_database[0x8888]["lastHeard"] == 123458
+        # Peer B's readings are kept with its saved fields, not published on
+        # Peer A's provisional record while the identity is unconfirmed
+        assert "position" not in interface._node_database[0x8888]
+        assert "lastHeard" not in interface._node_database[0x8888]
 
         await radio.disconnect()
         await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
@@ -1035,6 +1051,91 @@ async def test_a_keyless_packet_does_not_reown_saved_live_fields() -> None:
         assert record["user"]["longName"] == "Peer B"
         assert record["position"]["latitudeI"] == 481_370_000
         assert record["lastHeard"] == 123458
+    finally:
+        await interface.stop()
+
+
+@pytest.mark.parametrize("rx_time", [0, 123458])
+async def test_new_reception_is_not_published_under_a_conflicting_startup_identity(rx_time: int) -> None:
+    """
+    While the saved live owner and the provisional record disagree, reception stays unpublished.
+
+    The keyless packet's hops and MQTT mark are live measurements to keep
+    for recovery, but publishing them on the record the interrupted
+    exchange overwrote would name the wrong peer, and an automation can
+    already have acted before the retry sorts the identity out.
+    """
+    radio = FakeRadio()
+    radio.incomplete_config_requests = 1
+    radio.config_stream_packets = [
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+        ],
+        # the completed retry omits the number entirely
+        [
+            mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=0x1111)),
+            node_packet(0x1111, "Gateway"),
+            node_packet(0x4444, "Peer B"),
+        ],
+    ]
+    interface = MeshInterface(connection=radio, no_nodes=True, enable_mqtt_proxy=False)
+    events = collect_node_updates(interface)
+    await interface.start()
+    try:
+        for _ in range(500):
+            if 0x1111 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        assert not interface._connected_node_ready.is_set()
+
+        # Peer B announces and sends a position live, a later record from
+        # the interrupted exchange overwrites the number with Peer A, and
+        # then a keyless range test packet arrives before completion
+        radio.receive(announcement_packet(0x8888, "Peer B", rx_time=123456, public_key=b"\x02" * 32))
+        for _ in range(500):
+            if 0x8888 in interface._node_database:
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        radio.receive(position_packet(0x8888, 123457))
+        await settle()
+        radio.receive(node_packet(0x8888, "Peer A", public_key=b"\x01" * 32))
+        for _ in range(500):
+            if interface._node_database.get(0x8888, {}).get("user", {}).get("longName") == "Peer A":
+                break
+            await asyncio.sleep(0.01)
+        await settle()
+        events.clear()
+        radio.receive(range_test_packet(0x8888, rx_time))
+        await settle()
+
+        # no event names Peer A with the new reception, and the provisional
+        # record does not hold it either
+        for node_id, info in events:
+            if node_id == 0x8888 and info.get("user", {}).get("longName") == "Peer A":
+                assert info.get("hopsAway") != 3
+                assert info.get("viaMqtt") is not True
+        record = interface._node_database[0x8888]
+        assert record["user"]["longName"] == "Peer A"
+        assert record.get("hopsAway") != 3
+        assert record.get("viaMqtt") is not True
+
+        await radio.disconnect()
+        await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
+        await settle()
+
+        # recovery keeps the measurements with Peer B, the peer that
+        # identified itself live, and every event that carries them names it
+        record = interface._node_database[0x8888]
+        assert record["user"]["longName"] == "Peer B"
+        assert record["position"]["latitudeI"] == 481_370_000
+        assert record["hopsAway"] == 3
+        assert record["viaMqtt"] is True
+        for node_id, info in events:
+            if node_id == 0x8888 and (info.get("hopsAway") == 3 or info.get("viaMqtt") is True):
+                assert info.get("user", {}).get("longName") == "Peer B"
     finally:
         await interface.stop()
 

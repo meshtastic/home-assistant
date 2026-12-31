@@ -252,6 +252,13 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         return True
 
     @staticmethod
+    def _peer_replaced(existing: Mapping[str, Any] | None, incoming: Mapping[str, Any]) -> bool:
+        """Return whether a different known key now stands at the existing peer's number."""
+        old_key = existing.get("user", {}).get("publicKey") if existing else None
+        new_key = incoming.get("user", {}).get("publicKey")
+        return bool(old_key and new_key and old_key != new_key)
+
+    @staticmethod
     def _preserve_last_heard(existing: Mapping[str, Any] | None, incoming: MutableMapping[str, Any]) -> None:
         """
         Keep the newest lastHeard when a snapshot replaces node data.
@@ -266,7 +273,7 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         now = int(time.time())
         if (incoming.get("lastHeard") or 0) > now:
             incoming["lastHeard"] = now
-        if not existing:
+        if not existing or MeshtasticDataUpdateCoordinator._peer_replaced(existing, incoming):
             return
         known = min(existing.get("lastHeard") or 0, now)
         if known > (incoming.get("lastHeard") or 0):
@@ -345,7 +352,12 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
     async def _api_node_updated(self, node_id: int, node_data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
         # a selected node rejoining after a reboot starts from its announcement
         existing = self.data.get(node_id, {})
-        merged = {**existing, **node_data, **self._stored_marks(node_id)}
+        # a replacement peer starts from what it supplied, not the old record
+        merged = {
+            **({} if self._peer_replaced(existing, node_data) else existing),
+            **node_data,
+            **self._stored_marks(node_id),
+        }
         self._preserve_last_heard(existing, merged)
         self._apply_pending_receipt(node_id, merged)
         self._keep_placeholder_user(node_id, merged)
