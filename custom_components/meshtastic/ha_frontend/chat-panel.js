@@ -563,7 +563,8 @@ class MeshtasticChatPanel extends HTMLElement {
     this._messages = new Map(); // `${entryId}|${conversation}` -> message[]
     this._outdated = new Set(); // `${entryId}|${conversation}`, loaded again when opened
     this._partial = new Set(); // the same for those whose newest messages are up to date, but not all older ones
-    this._arrived = null; // ids of the messages received while one is being sent
+    this._subscription = null; // tells the live updates of this subscription from those of an earlier one
+    this._arrived = null; // id -> subscription of the messages received while one is being sent
     this._unconfirmed = new Map(); // `${entryId}|${conversation}` -> the message whose sending lost the connection
     this._reloads = new Map(); // `${entryId}|${conversation}` -> updates received during its latest reload
     this._filter = "";
@@ -642,6 +643,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (this._unsubscribe) {
       this._unsubscribe.then((unsub) => unsub()).catch(() => {});
       this._unsubscribe = null;
+      this._subscription = null;
     }
   }
 
@@ -745,7 +747,9 @@ class MeshtasticChatPanel extends HTMLElement {
 
   _subscribe() {
     if (this._unsubscribe) return;
-    this._unsubscribe = this._hass.connection.subscribeMessage((update) => this._onUpdate(update), {
+    const subscription = {};
+    this._subscription = subscription;
+    this._unsubscribe = this._hass.connection.subscribeMessage((update) => this._onUpdate(update, subscription), {
       type: "meshtastic/chat/subscribe",
     });
     this._unsubscribe.catch(() => {
@@ -753,7 +757,7 @@ class MeshtasticChatPanel extends HTMLElement {
     });
   }
 
-  _onUpdate(update) {
+  _onUpdate(update, subscription) {
     const gateway = this._gateways.find((g) => g.entry_id === update.entry_id);
     if (update.kind === "gateway") {
       const atEnd = this._isAtEnd(8);
@@ -780,7 +784,7 @@ class MeshtasticChatPanel extends HTMLElement {
     }
 
     const message = update.message;
-    if (update.kind === "message") this._arrived?.add(message.id);
+    if (update.kind === "message") this._arrived?.set(message.id, subscription);
     if (gateway && update.kind === "message") {
       const summary = gateway.conversations[update.conversation] || { count: 0 };
       gateway.conversations[update.conversation] = {
@@ -1168,8 +1172,8 @@ class MeshtasticChatPanel extends HTMLElement {
       latest: gateway.conversations[conversation], // tells what was stored while the messages are not loaded
     };
     this._unconfirmed.delete(key);
-    const arrived = new Set();
-    this._arrived = arrived;
+    const received = new Map();
+    this._arrived = received;
     this._updateComposer();
     try {
       const message = await this._hass.callWS({
@@ -1184,7 +1188,10 @@ class MeshtasticChatPanel extends HTMLElement {
       // was sent in. Normally the subscription delivers the message first, and what became of it since is known; this
       // covers a missing subscription.
       const cached = this._messages.get(key);
-      const isMissed = !arrived.has(message.id);
+      const isMissed = !received.has(message.id);
+      // a missed message was stored while the panel was not subscribed: after everything an earlier subscription
+      // brought, and before everything this one did
+      const arrived = new Set([...received.keys()].filter((id) => received.get(id) === this._subscription));
       const sent = { kind: "sent", message, arrived };
       if (isMissed) this._reloads.get(key)?.push(sent);
       const stillOpen = this._entryId === gateway.entry_id && this._conversation === conversation;
