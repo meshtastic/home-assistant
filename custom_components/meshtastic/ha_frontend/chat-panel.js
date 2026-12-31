@@ -1159,7 +1159,14 @@ class MeshtasticChatPanel extends HTMLElement {
     this._sending = true;
     const key = `${gateway.entry_id}|${conversation}`;
     const before = this._messages.get(key);
-    const sending = { key, edit, reply, text: this._composed(text), known: before && new Set(before.map((m) => m.id)) };
+    const sending = {
+      key,
+      edit,
+      reply,
+      text: this._composed(text),
+      known: new Set((before || []).map((m) => m.id)),
+      latest: gateway.conversations[conversation], // tells what was stored while the messages are not loaded
+    };
     this._unconfirmed.delete(key);
     const arrived = new Set();
     this._arrived = arrived;
@@ -1217,9 +1224,13 @@ class MeshtasticChatPanel extends HTMLElement {
   _settleUnconfirmed(key) {
     const lost = this._unconfirmed.get(key);
     const messages = this._messages.get(key);
-    if (!lost?.known || !messages) return;
+    if (!lost || !messages) return;
     // older pages can bring the same text from before: only what is stored after the messages known then counts
-    const later = messages.slice(messages.findLastIndex((m) => lost.known.has(m.id)) + 1);
+    const { known, latest } = lost;
+    const isKnown = (m) => (known.size ? known.has(m.id) : m.ts === latest?.ts && m.text === latest.text);
+    const last = messages.findLastIndex(isKnown);
+    if (last < 0 && !known.size && latest) return;
+    const later = messages.slice(last + 1);
     if (!later.some((m) => m.direction === "out" && m.text === lost.text)) return;
     this._unconfirmed.delete(key);
     this._clearSent(lost);
