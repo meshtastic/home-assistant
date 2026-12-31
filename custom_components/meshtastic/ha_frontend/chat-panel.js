@@ -1648,6 +1648,13 @@ class MeshtasticChatPanel extends HTMLElement {
     if (custom && key) custom.hidden = key.value !== "custom";
   }
 
+  _restoreFocus(form, typing) {
+    const element = typing && this._formField(form, typing.name);
+    if (!element) return;
+    element.focus({ preventScroll: true });
+    if (isSet(typing.caret[0])) element.setSelectionRange(...typing.caret); // not on a select, a checkbox or a number
+  }
+
   _channelFormValues(form) {
     const values = {
       index: Number(form.dataset.index),
@@ -3022,6 +3029,9 @@ class MeshtasticChatPanel extends HTMLElement {
     const draft = previousForm ? this._channelFormDraft(previousForm) : null;
     const previousSettings = el.querySelector("form.settings-form");
     const settingsDraft = previousSettings ? this._settingsFormDraft(previousSettings) : null;
+    const scrolled = el.querySelector(".details-body")?.scrollTop;
+    const active = this.shadowRoot.activeElement;
+    const typing = previousSettings?.contains(active) && active.name ? { name: active.name, caret: [active.selectionStart, active.selectionEnd] } : null;
 
     el.hidden = false;
     el.innerHTML = `
@@ -3041,6 +3051,8 @@ class MeshtasticChatPanel extends HTMLElement {
     if (settingsForm) this._settingsAsRead = this._channelFormDraft(settingsForm).fields;
     if (settingsForm && settingsDraft && previousSettings.dataset.settings === settingsForm.dataset.settings) {
       this._restoreChannelFormDraft(settingsForm, settingsDraft);
+      this._restoreFocus(settingsForm, typing);
+      el.querySelector(".details-body").scrollTop = scrolled;
     }
     const slot = form && details.kind === "new-channel" ? this._formField(form, "index") : null;
     if (slot && slot.value) {
