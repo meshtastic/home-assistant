@@ -103,6 +103,7 @@ SIGNAL_CHAT_UPDATE = f"{DOMAIN}_chat_update"
 
 DATA_CHAT: HassKey[dict[str, MeshtasticChat]] = HassKey(f"{DOMAIN}_chat")
 DATA_CHAT_FINGERPRINT_SECRET: HassKey[asyncio.Task[bytes]] = HassKey(f"{DOMAIN}_chat_fingerprint_secret")
+DATA_CHAT_FINGERPRINT_SECRET_UNSAVED: HassKey[bytes] = HassKey(f"{DOMAIN}_chat_fingerprint_secret_unsaved")
 DATA_CHAT_WEBSOCKET_REGISTERED: HassKey[bool] = HassKey(f"{DOMAIN}_chat_websocket")
 
 CONVERSATION_CHANNEL = "channel"
@@ -180,19 +181,41 @@ class ChannelChangedError(vol.Invalid):
     """The slot of a channel conversation no longer holds the channel that a message was written for."""
 
 
+def _fingerprint_store(hass: HomeAssistant) -> Store[dict[str, str]]:
+    return Store(hass, CHAT_FINGERPRINT_STORAGE_VERSION, CHAT_FINGERPRINT_STORAGE_KEY, private=True)
+
+
+async def _async_save_fingerprint_secret(hass: HomeAssistant, secret: bytes) -> bool:
+    """Save the private value and check that it landed; Store.async_save only logs a failed write."""
+    store = _fingerprint_store(hass)
+    await store.async_save({"secret": secret.hex()})
+    try:
+        data = await store.async_load()
+    except Exception:  # noqa: BLE001  # an unreadable store is retried at the next setup, like a failed write
+        return False
+    return data is not None and data.get("secret") == secret.hex()
+
+
 async def _async_load_fingerprint_secret(hass: HomeAssistant) -> bytes:
-    store: Store[dict[str, str]] = Store(
-        hass, CHAT_FINGERPRINT_STORAGE_VERSION, CHAT_FINGERPRINT_STORAGE_KEY, private=True
-    )
-    if data := await store.async_load():
+    if data := await _fingerprint_store(hass).async_load():
         return bytes.fromhex(data["secret"])
     secret = secrets.token_bytes(32)
-    await store.async_save({"secret": secret.hex()})
+    if not await _async_save_fingerprint_secret(hass, secret):
+        # keep the value that fingerprints are already using and save it at the next setup, so that a
+        # transient write failure does not change the fingerprint of an unchanged channel after a restart
+        hass.data[DATA_CHAT_FINGERPRINT_SECRET_UNSAVED] = secret
+        _LOGGER.warning("Mesh Chat could not save its private fingerprint value; it will retry at the next setup")
     return secret
 
 
 async def _async_fingerprint_secret(hass: HomeAssistant) -> bytes:
     """Return the private value of this installation; gateways that are set up at the same time share one load."""
+    if unsaved := hass.data.get(DATA_CHAT_FINGERPRINT_SECRET_UNSAVED):
+        if await _async_save_fingerprint_secret(hass, unsaved) and (
+            hass.data.get(DATA_CHAT_FINGERPRINT_SECRET_UNSAVED) is unsaved
+        ):
+            del hass.data[DATA_CHAT_FINGERPRINT_SECRET_UNSAVED]
+        return unsaved
     if (task := hass.data.get(DATA_CHAT_FINGERPRINT_SECRET)) is None:
         task = hass.async_create_task(_async_load_fingerprint_secret(hass), "meshtastic chat fingerprint secret")
         hass.data[DATA_CHAT_FINGERPRINT_SECRET] = task
@@ -583,9 +606,18 @@ class MeshtasticChat:
         }
 
     def history(
-        self, conversation: str, before: float | None = None, limit: int = CHAT_HISTORY_PAGE_SIZE
+        self,
+        conversation: str,
+        before: float | None = None,
+        limit: int = CHAT_HISTORY_PAGE_SIZE,
+        *,
+        before_id: str | None = None,
     ) -> list[dict[str, Any]]:
+        """Return the newest messages, or those stored before a message, also when the clock was set back since."""
         messages = self._conversations.get(conversation, [])
+        if before_id is not None:
+            # nothing is older than a message that is not kept any more
+            messages = messages[: next((i for i, m in enumerate(messages) if m["id"] == before_id), 0)]
         if before is not None:
             messages = [m for m in messages if m["ts"] < before]
         return [dict(m) for m in messages[-limit:]]
@@ -1437,6 +1469,7 @@ async def websocket_chat_gateways(
         vol.Required("entry_id"): str,
         vol.Required("conversation"): str,
         vol.Optional("before"): vol.Coerce(float),
+        vol.Optional("before_id"): str,
         vol.Optional("limit", default=CHAT_HISTORY_PAGE_SIZE): vol.All(
             vol.Coerce(int), vol.Range(min=1, max=CHAT_HISTORY_PAGE_SIZE_MAX)
         ),
@@ -1448,7 +1481,10 @@ def websocket_chat_history(
 ) -> None:
     if (chat := _get_chat(hass, connection, msg)) is None:
         return
-    connection.send_result(msg["id"], chat.history(msg["conversation"], msg.get("before"), msg["limit"]))
+    connection.send_result(
+        msg["id"],
+        chat.history(msg["conversation"], msg.get("before"), msg["limit"], before_id=msg.get("before_id")),
+    )
 
 
 @websocket_api.websocket_command(
