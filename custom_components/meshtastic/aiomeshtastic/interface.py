@@ -1719,8 +1719,8 @@ class MeshInterface:
                     ):
                         fields.update(json_format.MessageToDict(parsed.app_payload))
                 await self._apply_mesh_packet_state(parsed, notify=False)
-        contact = self._apply_node_contact(packet)
-        if contact is not None:
+        contact = self._apply_node_contact(packet, live=False)
+        if contact is not None and contact[3]:
             fields.update(contact[1])
         return fields
 
@@ -1862,7 +1862,7 @@ class MeshInterface:
                 announcement = self._parse_mesh_packet(packet)
                 if announcement is not None:
                     owner_key = json_format.MessageToDict(announcement.app_payload).get("user", {}).get("publicKey")
-            sender, updates, is_new = contact
+            sender, updates, is_new, _applied = contact
             self._note_live_node_update(sender, updates, owner_key=owner_key)
             if announcement is not None:
                 await self._apply_mesh_packet_state(announcement, notify=False)
@@ -1883,11 +1883,20 @@ class MeshInterface:
             return None
         return packet.node_info.num
 
-    def _apply_node_contact(self, packet: mesh_pb2.FromRadio) -> tuple[int, dict[str, Any], bool] | None:
+    def _apply_node_contact(
+        self, packet: mesh_pb2.FromRadio, *, live: bool = True
+    ) -> tuple[int, dict[str, Any], bool, bool] | None:
         """
         Update when and how a packet's sender was heard.
 
-        Returns the sender, the fields the packet told and whether that is news: it has a time or changes a value.
+        Returns the sender, the fields the packet told, whether that is news
+        (it has a time or changes a value) and whether the fields are on the
+        record: a live packet carrying no identity of its own does not put
+        its reception on a provisional record whose key disagrees with the
+        saved live owner, so the fields are returned for keeping, not
+        publishing. A staged replay is not live: nothing publishes until
+        the commit's single final notify, by which the completed exchange
+        has named the owner.
         """
         parsed: Packet[Any] = Packet(packet)
         # rx_time is 0 on packets the radio could not timestamp; writing it would
@@ -1908,10 +1917,30 @@ class MeshInterface:
         if not updates:
             return None
         node = self._node_database[parsed.from_id]
+        # While the snapshot is unconfirmed, the record at a number can be
+        # a provisional one a later dump record overwrote, naming a
+        # different peer than the owner captured when live fields were
+        # saved. A packet carrying no identity of its own cannot settle
+        # which peer sent it, so its reception must not be published under
+        # the provisional identity: keep it with the saved live fields for
+        # recovery instead, and let the completed exchange name its owner.
+        # An announcement identifies its sender, so it is not held back:
+        # its own state replaces the record's user before any notify.
+        owner_key = (
+            self._unconfirmed_live_node_keys.get(parsed.from_id) if live and self._config_snapshot_unconfirmed else None
+        )
+        record_key = node.get("user", {}).get("publicKey")
+        if (
+            owner_key
+            and record_key
+            and owner_key != record_key
+            and parsed.port_num != portnums_pb2.PortNum.NODEINFO_APP
+        ):
+            return parsed.from_id, updates, False, False
         is_new = bool(parsed.rx_time) or not updates.items() <= {"viaMqtt": False, **node}.items()
         if is_new:
             node.update(updates)
-        return parsed.from_id, updates, is_new
+        return parsed.from_id, updates, is_new, True
 
     def _contact_of(self, packet: Packet[Any]) -> dict[str, Any]:
         """Return when a packet's sender was heard and, unless it is the gateway itself, how."""

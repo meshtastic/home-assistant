@@ -444,12 +444,25 @@ class MeshtasticChat:
             return f"Meshtastic {user_id[-4:]}", user_id[-4:], user_id
         return node.long_name or user_id, node.short_name or user_id[-4:], node.user_id or user_id
 
+    def _last_in_ts(self, conversation: str) -> float | None:
+        # the panel judges unread from this when it has no loaded history, so it
+        # must follow stored history: a reply keeps it, trimming the last
+        # incoming message out of history clears it
+        messages = self._conversations.get(conversation, [])
+        return max((m["ts"] for m in messages if m["direction"] == "in"), default=None)
+
     def _publish(self, kind: str, conversation: str, message: dict[str, Any]) -> None:
         self._store.async_delay_save(self._data_to_save, CHAT_STORAGE_SAVE_DELAY)
         async_dispatcher_send(
             self.hass,
             SIGNAL_CHAT_UPDATE,
-            {"entry_id": self.entry.entry_id, "kind": kind, "conversation": conversation, "message": dict(message)},
+            {
+                "entry_id": self.entry.entry_id,
+                "kind": kind,
+                "conversation": conversation,
+                "message": dict(message),
+                "last_in_ts": self._last_in_ts(conversation),
+            },
         )
 
     def _append(self, conversation: str, message: dict[str, Any]) -> None:
@@ -585,9 +598,7 @@ class MeshtasticChat:
                 "direction": last["direction"],
                 "from_short": last.get("from_short"),
                 "count": len(messages),
-                # the panel judges unread from this when it has no loaded history,
-                # so a reply must not hide an incoming message still waiting
-                "last_in_ts": max((m["ts"] for m in messages if m["direction"] == "in"), default=None),
+                "last_in_ts": self._last_in_ts(conversation),
             }
         return result
 
