@@ -160,13 +160,14 @@ def test_choices_of_older_firmware() -> None:
     assert regions["US"]["label"] == "United States"
     presets = {preset["value"] for preset in choices["presets"]}
     assert {"LONG_FAST", "LONG_TURBO"} <= presets
-    assert not {"LONG_SLOW", "NARROW_FAST"} & presets
+    assert not {"LONG_SLOW", "VERY_LONG_SLOW", "NARROW_FAST"} & presets
+    assert set(regions["US"]["presets"]) == presets
 
 
 @pytest.mark.parametrize(("is_licensed", "regions"), [(False, ["EU_868"]), (True, ["EU_868", "ITU1_2M"])])
 def test_choices_reported_by_the_node(regions: list[str], *, is_licensed: bool) -> None:
     groups = [
-        mesh_pb2.LoRaPresetGroup(presets=[LoRa.LONG_FAST, LoRa.MEDIUM_FAST], default_preset=LoRa.LONG_FAST),
+        mesh_pb2.LoRaPresetGroup(presets=[LoRa.LONG_FAST, LoRa.LONG_SLOW], default_preset=LoRa.LONG_FAST),
         mesh_pb2.LoRaPresetGroup(presets=[LoRa.TINY_FAST], default_preset=LoRa.TINY_FAST, licensed_only=True),
     ]
     region_groups = [
@@ -176,10 +177,15 @@ def test_choices_reported_by_the_node(regions: list[str], *, is_licensed: bool) 
         mesh_pb2.LoRaRegionPresets(region=LoRa.US, group_index=9),
     ]
     reported = mesh_pb2.LoRaRegionPresetMap(groups=groups, region_groups=region_groups)
-    choices = _client(reported, is_licensed=is_licensed).lora_choices()["regions"]
-    assert [region["value"] for region in choices] == regions
-    assert choices[0]["presets"] == ["LONG_FAST", "MEDIUM_FAST"]
-    assert choices[0]["default_preset"] == "LONG_FAST"
+    choices = _client(reported, is_licensed=is_licensed).lora_choices()
+    assert [region["value"] for region in choices["regions"]] == regions
+    assert choices["regions"][0]["presets"] == ["LONG_FAST", "LONG_SLOW"]
+    assert choices["regions"][0]["default_preset"] == "LONG_FAST"
+    # what the node reports is offered with its label, also LONG_SLOW, which the protobufs mark as deprecated
+    labels = {preset["value"]: preset["label"] for preset in choices["presets"]}
+    assert labels["LONG_SLOW"] == "Long Range - Slow"
+    assert ("TINY_FAST" in labels) is is_licensed
+    assert "MEDIUM_FAST" not in labels
 
 
 async def test_websocket_lora(
@@ -250,3 +256,24 @@ async def test_a_gateway_that_stays_away_does_not_block_later_changes(
     await ws.send_json({"id": 2, **command})
     assert (await asyncio.wait_for(ws.receive_json(), 5))["success"]
     await async_unload_chat(hass, entry)
+
+
+async def test_unloading_ends_changes_still_waiting(hass: HomeAssistant, hass_ws_client: WebSocketGenerator) -> None:
+    client = FakeClient()
+    started = asyncio.Event()
+
+    async def wait_for_the_gateway(*_args: Any, **_kwargs: Any) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    client.async_set_lora = wait_for_the_gateway
+    entry = _make_entry(hass, client)
+    await async_setup_chat(hass, entry)
+    ws = await hass_ws_client(hass)
+    command = {"type": "meshtastic/chat/gateway/lora", "entry_id": entry.entry_id, "hop_limit": 3}
+    await ws.send_json({"id": 1, **command})
+    await ws.send_json({"id": 2, **command})  # waits for the first one
+    await asyncio.wait_for(started.wait(), 5)
+    await async_unload_chat(hass, entry)
+    errors = [(await asyncio.wait_for(ws.receive_json(), 5))["error"]["message"] for _ in range(2)]
+    assert set(errors) == {"The gateway did not answer in time. The change may still have been made."}

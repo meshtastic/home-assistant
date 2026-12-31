@@ -1094,8 +1094,10 @@ class MeshtasticApiClient:
         Return the regions and modem presets that can be chosen on the gateway's node, with their labels.
 
         Since firmware 2.8 the node reports its regions with the presets each allows; regions for licensed operators
-        are left out unless the node is set to licensed operation. Older firmware has the regions up to BR_902 and the
-        presets up to LONG_TURBO, without a rule which go together.
+        are left out unless the node is set to licensed operation. What it reports counts, also a preset the protobufs
+        mark as deprecated, like LONG_SLOW in the firmware's PRESETS_STD. Older firmware has the regions up to
+        BR_902 and the presets up to LONG_TURBO, without a rule which go together; the deprecated ones are not
+        offered there.
         """
         lora = config_pb2.Config.LoRaConfig
         regions = enum_choices(lora.RegionCode.DESCRIPTOR)
@@ -1124,6 +1126,9 @@ class MeshtasticApiClient:
                 if (group := groups.get(lora.RegionCode.Value(region["value"]))) is not None
                 and (is_licensed or not group.licensed_only)
             ]
+            offered = {preset for choice in choices for preset in choice["presets"]}
+            presets = enum_choices(lora.ModemPreset.DESCRIPTOR, with_deprecated=True)
+            presets = [preset for preset in presets if preset["value"] in offered]
         return {"regions": [r for r in choices if r["value"] != "UNSET"], "presets": presets}
 
     async def async_set_lora(

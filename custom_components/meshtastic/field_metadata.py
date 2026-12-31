@@ -108,11 +108,11 @@ def device_role_attributes(role: str | None) -> dict[str, Any]:
     }
 
 
-def enum_choices(enum: EnumDescriptor) -> list[dict[str, Any]]:
-    """Names and labels of the values of an enum that are not deprecated."""
+def enum_choices(enum: EnumDescriptor, *, with_deprecated: bool = False) -> list[dict[str, Any]]:
+    """Names and labels of the values of an enum, without the deprecated ones unless asked for."""
     extension = field_metadata_pb2.enum_value_metadata
     return [
         {"value": value.name, "label": value.GetOptions().Extensions[extension].label}
         for value in enum.values
-        if not value.GetOptions().deprecated
+        if with_deprecated or not value.GetOptions().deprecated
     ]
