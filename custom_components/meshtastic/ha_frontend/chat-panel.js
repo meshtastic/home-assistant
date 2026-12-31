@@ -564,7 +564,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._outdated = new Set(); // `${entryId}|${conversation}`, loaded again when opened
     this._partial = new Set(); // the same for those whose newest messages are up to date, but not all older ones
     this._arrived = null; // ids of the messages received while one is being sent
-    this._unconfirmed = null; // the message whose sending lost the connection before it was answered
+    this._unconfirmed = new Map(); // `${entryId}|${conversation}` -> the message whose sending lost the connection
     this._reloads = new Map(); // `${entryId}|${conversation}` -> updates received during its latest reload
     this._filter = "";
     this._menu = null; // the open choices, as "section:kind"
@@ -1160,7 +1160,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const key = `${gateway.entry_id}|${conversation}`;
     const before = this._messages.get(key);
     const sending = { key, edit, reply, text: this._composed(text), known: before && new Set(before.map((m) => m.id)) };
-    this._unconfirmed = null;
+    this._unconfirmed.delete(key);
     const arrived = new Set();
     this._arrived = arrived;
     this._updateComposer();
@@ -1190,7 +1190,7 @@ class MeshtasticChatPanel extends HTMLElement {
     } catch (err) {
       this._showError(errorText(err));
       if ((err?.error?.code ?? err?.code) === ERR_CONNECTION_LOST) {
-        this._unconfirmed = sending;
+        this._unconfirmed.set(key, sending);
         this._settleUnconfirmed(key);
       }
       if (err && err.code === "channel_changed") this._loadGateways();
@@ -1215,13 +1215,15 @@ class MeshtasticChatPanel extends HTMLElement {
   // Home Assistant can have sent a message although the connection was lost before it said so. Once the message shows up,
   // its text must not stay in the text box as if it still had to be sent.
   _settleUnconfirmed(key) {
-    const lost = this._unconfirmed;
-    if (!lost || lost.key !== key || !lost.known) return;
-    const isSent = (m) => m.direction === "out" && m.text === lost.text && !lost.known.has(m.id);
-    if (!this._messages.get(key)?.some(isSent)) return;
-    this._unconfirmed = null;
+    const lost = this._unconfirmed.get(key);
+    const messages = this._messages.get(key);
+    if (!lost?.known || !messages) return;
+    // older pages can bring the same text from before: only what is stored after the messages known then counts
+    const later = messages.slice(messages.findLastIndex((m) => lost.known.has(m.id)) + 1);
+    if (!later.some((m) => m.direction === "out" && m.text === lost.text)) return;
+    this._unconfirmed.delete(key);
     this._clearSent(lost);
-    this._errorEl.hidden = true;
+    if (key === `${this._entryId}|${this._conversation}`) this._errorEl.hidden = true;
     this._updateComposer();
   }
 
