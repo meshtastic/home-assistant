@@ -62,6 +62,7 @@ const KEY_CHOICES = [
   ["none", "No encryption"],
   ["custom", "Enter a key (base64)"],
 ];
+const KEY_CHOICE_BYTES = { random: 32, random128: 16, default: 1, none: 0 };
 // the emoji of the picker; a message is limited in bytes and these take 3 to 7 of them each
 const EMOJI_GROUPS = [
   ["Smileys", "😀 😃 😄 😁 😆 😅 😂 🤣 🙂 😉 😊 😇 😍 😘 😋 😎 🤔 😐 😴 😢 😭 😡 😱 🥶 🥵"],
@@ -76,6 +77,7 @@ const EMOJI_RECENT_COUNT = 8;
 const EMOJI_DEFAULTS = ["👍", "❤️", "😂", "🙏", "👋", "✅", "🥾", "🔥"];
 const REPLY_SNIPPET_CHARS = 120;
 const PRECISION_BITS = [0, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 32];
+const MAX_PUBLIC_PRECISION_BITS = 15;
 // nodes without a device tracker are shown to ha-map as states under this prefix (they never reach Home Assistant)
 // a position shared with less precision is drawn as a circle of its accuracy around the marker; beyond this radius
 // the circle says little and would zoom the map out to the continent
@@ -1805,13 +1807,49 @@ class MeshtasticChatPanel extends HTMLElement {
     return `<div class="hint" role="status">It is not known yet whether channel ${details.id} was created. You can try again in this slot: nothing is overwritten if it was.</div>`;
   }
 
-  // whether a creation without an answer worked: the slot now holds a channel with the name that was sent. After a
-  // rejection it is somebody else's channel, whatever its name.
-  _isCreatedAfterAll(details) {
-    if (!details || details.kind !== "new-channel" || !details.draft || !details.isUnconfirmed) return false;
-    const channel = this._triedSlotChannel(this._gateway(), details);
-    // a channel without a name is listed under its number
-    return !!channel && channel.name === (details.draft.fields.name.trim() || `Channel ${channel.index}`);
+  // whether a creation without an answer worked: the channel read from the slot has the settings that were sent. After
+  // a rejection it is somebody else's channel, whatever its settings.
+  _isCreatedAfterAll(details, channel) {
+    if (!channel || !details || details.kind !== "new-channel" || !details.draft || !details.isUnconfirmed) return false;
+    const { fields } = details.draft;
+    const name = fields.name.trim();
+    const bits = channel.position_precision_bits || 0;
+    const wantedBits = Number(fields.position_precision);
+    return (
+      channel.index === details.triedSlot &&
+      // the firmware stores the name "Default" as an empty one (Channels::fixupChannel)
+      channel.settings_name === (name === "Default" ? "" : name) &&
+      channel.uplink_enabled === fields.uplink_enabled &&
+      channel.downlink_enabled === fields.downlink_enabled &&
+      // since 2.8 it limits the precision of a public channel (MAX_POSITION_PRECISION_PUBLIC_KEY)
+      (bits === wantedBits || (channel.public && bits === MAX_PUBLIC_PRECISION_BITS && wantedBits > bits)) &&
+      this._hasChosenKey(channel, fields)
+    );
+  }
+
+  // only the length is known of a random key, which the backend chooses
+  _hasChosenKey(channel, fields) {
+    if (fields.key !== "custom") return channel.key_bytes === KEY_CHOICE_BYTES[fields.key];
+    try {
+      const key = atob(fields.custom_key.trim());
+      if (channel.key_bytes !== key.length) return false;
+      const settings = atob(channel.settings_url.split("#")[1].replace(/-/g, "+").replace(/_/g, "/"));
+      // the psk is field 2 of the ChannelSettings in the link, preceded by its length
+      return !key || settings.includes(`\x12${String.fromCharCode(key.length)}${key}`);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // the draft of a new channel is kept until the channel in its slot is read and turns out to be the one it was sent for
+  async _showChannel(index) {
+    const tried = this._details;
+    const opened = this._openDetails("channel", index);
+    const shown = this._details;
+    await opened;
+    if (this._details !== shown || !this._isCreatedAfterAll(tried, shown?.data)) return;
+    this._failedChannels.delete(tried.entryId);
+    this._renderList();
   }
 
   async _disableChannel() {
@@ -2456,11 +2494,7 @@ class MeshtasticChatPanel extends HTMLElement {
       else if (dataset.action === "more-info") this._moreInfo(dataset.entity);
       else if (dataset.action === "open-conversation") this._selectConversation(dataset.conversation);
       else if (dataset.action === "open-node") this._openDetails("node", Number(dataset.node));
-      else if (dataset.action === "open-channel") {
-        // the settings are kept unless the channel in the slot is the one they were sent for
-        if (this._isCreatedAfterAll(this._details)) this._failedChannels.delete(this._details.entryId);
-        this._openDetails("channel", Number(dataset.index));
-      }
+      else if (dataset.action === "open-channel") this._showChannel(Number(dataset.index));
       else if (dataset.action === "open-map") this._openFullMap(Number(dataset.node));
       else if (dataset.action === "copy") this._copyText(dataset.text);
       else if (dataset.action === "disable-channel") this._disableChannel();
