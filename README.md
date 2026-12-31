@@ -29,7 +29,7 @@ Supported Features:
  * Various other service actions (e.g. request metrics, trace route)
  * Bundled meshtastic web client for manual interaction with gateway, opened by Home Assistant admins
  * MQTT client proxy support (forwards messages from radio to MQTT broker, and broker messages for channels with downlink enabled back to the radio; refreshes broker settings and subscriptions when radio configuration changes)
- * TCP proxy zeroconf advertising, off by default
+ * TCP proxy with an optional password and zeroconf advertising, both off by default
  * [Mesh Chat](#mesh-chat): a sidebar chat to read and send messages, with replies, emoji, node and channel details,
    a map of the mesh and optional channel management
  * Nodes with incomplete user metadata remain selectable using their node number as a fallback name.
@@ -84,11 +84,13 @@ On Home Assistant OS, an app running `meshtasticd` can announce its TCP gateway 
 
 App authors can list `meshtastic` under `discovery` in the app's `config.yaml` and [send a discovery message](https://contributors.home-assistant.io/apps/guides/services-discovery/#send-a-discovery-message) when the gateway is ready. Send `{"service":"meshtastic","config":{"port":4403}}` to `POST /discovery`. The port defaults to 4403. The integration uses the app's internal hostname from Supervisor, so no host port mapping is needed.
 
-A Bluetooth connection never starts by pairing. When the radio rejects the first read, write or notification subscription with a GATT authentication or encryption error, the integration asks the Bluetooth backend to pair once and retries that operation once. If pairing fails, or the retry still reports an authentication or encryption error, the connection error names pairing as the cause. Radios without a PIN never see a pairing request. Home Assistant has no screen to enter a PIN, so pairing completes only where the backend already holds the key or the proxy supplies it:
+Bluetooth reads, writes and notification changes run one at a time per connection, avoiding GATT Busy errors caused by overlapping operations during setup and packet reception.
+
+Whether a Bluetooth connection has to pair depends on the radio's pairing mode. Without a PIN entered in Home Assistant, a connection never starts by pairing. When the radio rejects the first read, write or notification subscription with a GATT authentication or encryption error, the integration asks the Bluetooth backend to pair once and retries that operation once. If pairing fails, or the retry still reports an authentication or encryption error, the connection error names pairing as the cause. Radios without a PIN never see a pairing request.
 
 - **No PIN:** works on a local adapter and through a Bluetooth Proxy.
-- **Fixed PIN, local BlueZ adapter:** pairing succeeds only when a BlueZ pairing agent supplies the PIN, or the radio is already bonded with the host (for example with `bluetoothctl`). Home Assistant registers no agent.
-- **Fixed PIN, Bluetooth Proxy:** the integration sends a pairing request to the proxy, which sends no PIN. Pairing completes only when the proxy's ESPHome configuration sets `esp32_ble.io_capability` to `keyboard_only` and answers the radio's passkey request with a `ble_client` for that radio. With the default `io_capability` (`none`) the proxy makes a bond without MITM protection, which the radio rejects with the same authentication error, so it looks as if pairing was never tried. The bond survives Home Assistant restarts and proxy reboots. Each `ble_client` takes one of the proxy's connection slots, so raise `esp32_ble.max_connections` to cover them, and add one per radio, each with its own PIN:
+- **Fixed PIN, local BlueZ adapter:** set the fixed PIN on the radio first, then enter it when adding the gateway, or later with **Reconfigure**, which takes the gateway offline while it pairs. Without the PIN the connection does not come up, unless BlueZ already holds a bond made with it. The integration pairs before it connects, answers the radio's passkey request itself, and leaves the bond to BlueZ, so later connections need no pairing. Entering the PIN always replaces an existing bond: do that after changing the PIN or resetting the radio. A radio that pairs without asking for the PIN is refused, and that bond is removed. The PIN is stored with the entry, never shown again and left out of diagnostics; a **Reconfigure** with the field left empty removes it from the entry. The pairing agent is registered only while pairing and gives the PIN only for this radio; requests for other devices are turned down. When a Bluetooth Proxy hears the radio better than the local adapter, Home Assistant may connect through the proxy, and the next point applies.
+- **Fixed PIN, Bluetooth Proxy:** the PIN entered in Home Assistant is not used. The integration sends a pairing request to the proxy, which sends no PIN. Pairing completes only when the proxy's ESPHome configuration sets `esp32_ble.io_capability` to `keyboard_only` and answers the radio's passkey request with a `ble_client` for that radio. With the default `io_capability` (`none`) the proxy makes a bond without MITM protection, which the radio rejects with the same authentication error, so it looks as if pairing was never tried. The bond survives Home Assistant restarts and proxy reboots. Each `ble_client` takes one of the proxy's connection slots, so raise `esp32_ble.max_connections` to cover them, and add one per radio, each with its own PIN:
 
   ```yaml
   esp32_ble:
@@ -142,6 +144,11 @@ primary channel can get a new key. The entity's attributes, its logbook and the 
 channel after a reload or restart of the integration. When the channel is gone by then and another one has its slot, the
 old entity is removed and the other channel gets its own; automations using the old one need to point at a new one.
 
+Choosing the sending gateway in an action by its Home Assistant device or entity selects that gateway, even when
+another loaded gateway shares its node number after renumbering. A merged device standing for two loaded gateways
+is refused instead of sending through whichever loaded first, and so is the device or entity of a gateway that is
+not loaded, instead of sending through another gateway at the same number.
+
 The integration is classified as `local_push`: Home Assistant is notified as soon as new state is available.
 Polling is only a fallback should the push mechanism stop working.
 
@@ -149,7 +156,7 @@ Polling is only a fallback should the push mechanism stop working.
 Using notification platform and the generated `notify.mesh_*` entities is the recommended way to send messages to the mesh when you don't need control over all the details 
 (which gateway to use, acknowledgements, etc.)
 
-Messages travel as many hops as the gateway radio's own hop limit allows (in its LoRa settings, 3 by default).
+Messages travel as many hops as the gateway radio's own hop limit allows (in its LoRa settings, 3 by default). The `send_text`, `send_direct_message` and `broadcast_channel_message` actions take an optional `hop_limit`, a whole number from 0 to 7, for that one message, for example one more than the hops a message took to arrive; a fractional or boolean value is rejected rather than rounded. Leaving it out uses the radio's limit, and the radio's settings are not changed. A `hop_limit` of 0 reaches direct neighbours only and cannot be combined with requesting an acknowledgement, because the radio fills in its own limit for acknowledged messages.
 
 Depending on your needs, all nodes from the gateway's node database as well as the channels can be made available as notification targets.
 
@@ -167,6 +174,16 @@ for an example on how to use it, see [official documentation](https://www.home-a
 
 For nodes selected as part of the configuration, device triggers and device actions are available.
 Prefer using device actions and triggers in your automation over using (service) actions.
+
+With `ack: true`, the `send_direct_message`, `broadcast_channel_message` and `send_text` actions fail when no
+acknowledgement arrives within 60 seconds or the radio reports an error. A direct message has to be acknowledged by its
+recipient; it is not enough that another node repeated it. The message may have arrived even if the action fails, because
+the acknowledgement can get lost on the way back, so sending it again can make it show up twice. For a channel, the
+acknowledgement means that another node repeated the message. Use `ack: false`, or `continue_on_error: true` on the
+action, if the automation should go on regardless. While [Mesh Chat](#automations-and-other-chats) is enabled, `send_text`
+does not wait for the acknowledgement and the chat shows it instead, except for replies and reactions, which the chat
+does not record.
+Device actions and `notify` entities never fail because of a missing acknowledgement.
 
 #### Triggers
 There are triggers when messages have been sent or have been received.
@@ -562,7 +579,7 @@ checks which devices a release supports using `meshtastic.github.io` or `release
 - A radio serves one phone-API client at a time. The Meshtastic phone apps and other tools can only connect while this integration is not using the radio, unless you enable the [web client](#meshtastic-web-client) or the TCP proxy and connect through it.
 - Messages are sent and received through the gateway radio only. Nodes the gateway does not hear are not reachable.
 - Waypoint geofence enter and exit are evaluated by the device and are not reported as events.
-- The TCP proxy has no authentication and listens on every network interface: anyone who can reach its port controls the gateway. Advertising it over zeroconf is a separate opt-in, off by default; the advertisement goes out on every address Home Assistant announces on, and older versions of this integration do not check the proxy marker, so they may offer an advertised proxy as a new gateway. The advertisement marks the proxy in the short name it advertises ("HA Proxy" before the gateway's short name) so the phone apps can tell it from the radio itself.
+- The TCP proxy listens on every network interface and has no password unless you set one in its options: without it, anyone who can reach its port controls the gateway. With a password (8 to 32 bytes), a client can read and send nothing until it sends it. The proxy asks for it the way firmware in lockdown mode asks for its passphrase: the Android app shows **Enter Passphrase**, remembers the password and sends it again when it reconnects. That prompt is for the proxy, not for the radio: the other fields in the dialog have no effect, and the lockdown mode the app shows applies only to this connection and can only be turned off in the proxy's options. With a password set, the proxy does not pass on lockdown messages of the radio's own; for a radio with lockdown firmware use the web client, or leave the password empty. Clients that cannot send a passphrase, such as the Python CLI, do not work with a password set. The Apple app has the same prompt but has not been tested with the proxy. After three wrong passwords an address has to wait between attempts, up to five minutes. The wait, and a limit of four connections that have not sent the password yet, count per address, so clients behind the same NAT share them. The connection is not encrypted, password included, so do not expose the port to the internet. Advertising it over zeroconf is a separate opt-in, off by default; the advertisement goes out on every address Home Assistant announces on, and older versions of this integration do not check the proxy marker, so they may offer an advertised proxy as a new gateway. The advertisement marks the proxy in the short name it advertises ("HA Proxy" before the gateway's short name) so the phone apps can tell it from the radio itself.
 - A TCP gateway sends nothing when it restarts. When Home Assistant, the web client or a TCP proxy client changes the gateway's settings or asks it to restart, Home Assistant checks the connection a few seconds after the restart is due instead of waiting for its five-minute heartbeat. While the gateway reconnects, Home Assistant skips these checks and heartbeats, including between retries. If reading the settings fails, the next attempt opens a fresh connection.
 
 ## Troubleshooting
@@ -605,7 +622,7 @@ Home Assistant, so the history is the same on every device you open Home Assista
 
 - Channels and nodes are taken from the gateway, so new nodes appear as the gateway hears them.
 - One conversation per channel and per node, with unread markers and search.
-- Favourites and Direct messages each have **Show** (all, heard in the last hour or 24 hours, no hops, with messages) and **Sort** (latest message, recently heard, fewest hops, name).
+- Favourites and Direct messages each have **Show** (all, heard in the last hour or 24 hours, no hops, with messages) and **Sort** (latest message, recently heard, fewest hops, name). Direct messages can also show the ignored nodes, which the list leaves out otherwise.
 - Sent messages show their delivery state: heard by the mesh, acknowledged by the recipient (direct messages),
   no acknowledgement, or failed with the routing error.
 - Messages sent from the chat are also recorded in the logbook next to received ones.
@@ -627,6 +644,7 @@ and to every user once a gateway allows non-administrators (see the options belo
 |---|---|
 | Lock / globe on a channel | encrypted channel / public channel (default key, anyone in range can read it) |
 | Star on a node | favourite on the gateway; favourites have their own section above the other nodes |
+| Red ⊘ on a node | the gateway drops everything it receives from this node (see below) |
 | Blue dot | unread messages in that conversation |
 | Number next to the time | how many messages of that conversation are stored in Home Assistant |
 | `✓` on a sent message | heard by the mesh (a neighbour relayed it) |
@@ -680,8 +698,16 @@ node is probably out of range, offline or asleep), *No response received within 
 
 **Favourites** – the star next to a node (in the list and in the details pane) stores the favourite in the gateway's
 node database, exactly like the Meshtastic apps do, so the gateway's own screen and every client connected to it see it
-too. Favourites have their own section in the list. Setting favourites changes the device, so it is limited to Home Assistant
+too. Each gateway keeps its own favourites and has no star itself. Favourites have their own section in the list. Setting favourites changes the device, so it is limited to Home Assistant
 administrators; reading details and sending requests follow the gateway's "Only administrators" option like the chat.
+
+**Ignoring a node** – administrators can block a node with ⊘ next to the star, like *Ignore* in the Meshtastic apps: in the
+list while pointing at the node, or in the details pane. The gateway then drops everything it receives from that node: its messages no longer reach Home Assistant
+or any app connected to the gateway, and the gateway does not relay them. The gateway also deletes what it knows about
+the node, such as its position and, depending on the firmware, its public key. Messages already stored in Home Assistant
+stay. An ignored node disappears from the list: choose **Show** > *Ignored nodes* above the direct messages to see it, a
+favourite included, and press ⊘ again to stop ignoring it. What it sent in the meantime is not recovered, and direct messages can
+fail until the gateway has heard its public key again.
 
 <p align="center"><img src="docs/mesh-chat/node-list.jpg" width="800" alt="The node list with a Favourites section and the Sort choices open"> </p>
 <p align="center"><img src="docs/mesh-chat/node-list-phone.jpg" width="240" alt="The node list on a phone, with a star on every node"></p>
@@ -708,11 +734,21 @@ channel list gets a **+** to create a channel in a free slot.
 
 - Create: pick the slot, a name of up to 11 characters, the key (a new random AES-256 key by default, AES-128, the
   public default key, none, or a key you paste in base64), MQTT uplink and downlink, and the position precision
-  shared on the channel.
+  shared on the channel. If the reply to a new channel is lost, the form keeps its slot and what you entered. Once the
+  gateway lists a channel in that slot, the form names it and offers to show it instead of creating a second one.
+  While a create or edit form is open, a gateway list that fails to load doesn't close it: the chat keeps the last
+  list and tries again every 10 seconds.
 - Edit: rename, change the key, the MQTT flags or the position precision; disable a secondary channel (the stored
   history stays). Every change is summarised in a confirmation dialog before it is sent, and the gateway applies it
   immediately without a reboot. If the slot holds a different channel by then, nothing is changed and you are asked
   to open the channel again.
+  A change only counts as saved once the gateway reads the slot back with the new
+  settings; if the gateway rejects the write, the change is reported as failed.
+- If the gateway doesn't confirm a change, the channel is read again to see whether it was applied, which can take
+  about 45 seconds. Until the outcome is known, messages for a channel that gets another name or key wait, and they
+  fail if that takes too long. They are not sent if the channel was replaced. The same happens when the gateway
+  confirms a change but doesn't answer the read after it. The channel is read until the gateway answers. After a
+  restart of the gateway, messages on that channel are refused until then.
 - The primary channel can be renamed and its flags changed, but its key and role stay as they are: a wrong primary
   key cuts the gateway off the mesh, so that change is left to the Meshtastic app on the device.
 - Share: the QR code and link contain the channel settings including the key, in the same format the Meshtastic
@@ -758,6 +794,8 @@ own Map panel and automations know as well; the chat map does not need them.
 | Channel management from the chat | off | *Administrators only* or *All chat users* lets those users create, rename, re-key, enable or disable channels on the gateway from the channel details; off keeps channels read-only |
 
 History is kept in `.storage/meshtastic.chat.<entry id>` and removed when the gateway is deleted.
+`.storage/meshtastic.chat_fingerprint` holds a random value of this installation, with which the panel recognizes a
+changed channel without learning its key.
 
 ### Automations and other chats
 

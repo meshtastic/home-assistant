@@ -29,18 +29,24 @@
         }
       },
       "manual_bluetooth": {
-        "description": "Connect Device via Bluetooth.\n**IMPORTANT**: A PIN cannot be entered here. Set the radio to No PIN, or use a fixed PIN that the host or Bluetooth Proxy is already set up to pair with.\n\nPlease be patient, initial setup takes a while when device has a large node db",
+        "description": "Connect Device via Bluetooth.\n**IMPORTANT**: Set the radio's pairing mode to Fixed PIN or No PIN; a random PIN is not supported. Through a Bluetooth Proxy a fixed PIN is set up in the proxy, not here.\n\nPlease be patient, initial setup takes a while when device has a large node db",
         "data": {
-          "bluetooth_address": "Bluetooth Address"
+          "bluetooth_address": "Bluetooth Address",
+          "bluetooth_pin": "Fixed PIN"
         },
         "data_description": {
-          "bluetooth_address": "Device address in form of 00:11:22:33:FF:EE"
+          "bluetooth_address": "Device address in form of 00:11:22:33:FF:EE",
+          "bluetooth_pin": "The radio's six digit fixed PIN, for a local Bluetooth adapter. Leave empty when the radio uses No PIN or is reached through a Bluetooth Proxy."
         }
       },
       "discovery_bluetooth_confirm": {
-        "description": "Connect Device via Bluetooth.\n**IMPORTANT**: A PIN cannot be entered here. Set the radio to No PIN, or use a fixed PIN that the host or Bluetooth Proxy is already set up to pair with.\n\nPlease be patient, initial setup takes a while when device has a large node db",
+        "description": "Connect Device via Bluetooth.\n**IMPORTANT**: Set the radio's pairing mode to Fixed PIN or No PIN; a random PIN is not supported. Through a Bluetooth Proxy a fixed PIN is set up in the proxy, not here.\n\nPlease be patient, initial setup takes a while when device has a large node db",
         "data": {
-          "bluetooth_address": "Bluetooth Address"
+          "bluetooth_address": "Bluetooth Address",
+          "bluetooth_pin": "Fixed PIN"
+        },
+        "data_description": {
+          "bluetooth_pin": "The radio's six digit fixed PIN, for a local Bluetooth adapter. Leave empty when the radio uses No PIN or is reached through a Bluetooth Proxy."
         }
       },
       "manual_serial": {
@@ -80,12 +86,14 @@
         }
       },
       "reconfigure_bluetooth": {
-        "description": "Connect Device via Bluetooth.\n**IMPORTANT**: A PIN cannot be entered here. Set the radio to No PIN, or use a fixed PIN that the host or Bluetooth Proxy is already set up to pair with.",
+        "description": "Connect Device via Bluetooth.\n**IMPORTANT**: Set the radio's pairing mode to Fixed PIN or No PIN; a random PIN is not supported. Through a Bluetooth Proxy a fixed PIN is set up in the proxy, not here.",
         "data": {
-          "bluetooth_address": "Bluetooth Address"
+          "bluetooth_address": "Bluetooth Address",
+          "bluetooth_pin": "Fixed PIN"
         },
         "data_description": {
-          "bluetooth_address": "Device address in form of 00:11:22:33:FF:EE"
+          "bluetooth_address": "Device address in form of 00:11:22:33:FF:EE",
+          "bluetooth_pin": "The radio's six digit fixed PIN, for a local Bluetooth adapter. Leave empty when the radio uses No PIN or is reached through a Bluetooth Proxy. An empty field also removes a PIN entered earlier."
         }
       },
       "reconfigure_serial": {
@@ -126,10 +134,12 @@
         "data": {
           "enable": "Enable TCP Proxy",
           "advertise_zeroconf": "Advertise proxy over zeroconf",
-          "port": "TCP Port"
+          "port": "TCP Port",
+          "password": "Password"
         },
         "data_description": {
-          "advertise_zeroconf": "Off by default. When on, the proxy is advertised over zeroconf like a radio for service discovery. The proxy has no authentication and listens on every network interface, and the advertisement goes out on every address Home Assistant announces on, so anyone who can reach Home Assistant on those networks can use the proxy and control the gateway. Older versions of this integration do not check the proxy marker and may offer an advertised proxy as a new gateway."
+          "advertise_zeroconf": "Off by default. When on, the proxy is advertised over zeroconf like a radio for service discovery. The proxy listens on every network interface, and the advertisement goes out on every address Home Assistant announces on, so without a password anyone who can reach Home Assistant on those networks can use the proxy and control the gateway. Older versions of this integration do not check the proxy marker and may offer an advertised proxy as a new gateway.",
+          "password": "Optional, 8 to 32 bytes. Leave empty for no password. When set, clients must send it before they can use the proxy: the Meshtastic Android app asks for it as a passphrase. That prompt is for this proxy, not for the radio, and the lockdown mode the app then shows applies only to this connection. Clients that cannot send one, such as the Python CLI, are refused. The connection is not encrypted, so use the proxy only on networks you trust or over a VPN."
         }
       },
       "chat": {
@@ -152,12 +162,16 @@
     },
     "error": {
       "cannot_connect": "Unable to connect to the device.",
+      "invalid_pin": "The PIN must be six digits.",
+      "pairing_failed": "The radio did not pair with this PIN. Check that its pairing mode is Fixed PIN and that the PIN is the same.",
       "unknown": "Unknown error occurred.",
       "not_meshtastic_device": "Not a Meshtastic device",
       "invalid_node": "Invalid node",
       "invalid_connection_type": "Invalid connection type",
       "reconfigure_not_possible": "Reconfiguration currently not possible",
-      "port_in_use": "Port already in use"
+      "port_in_use": "Port already in use",
+      "password_length": "The password must be 8 to 32 bytes long",
+      "password_missing": "There is no saved password to keep. Enter a password, or clear the field for none"
     },
     "abort": {
       "already_configured": "Meshtastic device is already configured",
@@ -198,14 +212,16 @@
           },
           "tcp_proxy": {
             "name": "Meshtastic TCP Proxy",
-            "description": "Experimental: You can enable meshtastic tcp proxy if you like to interact with your gateway manually as well.  IMPORTANT SECURITY CONSIDERATION: Meshtastic protocol is unauthenticated, enabling this option gives everybody control over your gateway that can reach your Home Assistant installation. Note that meshtastic devices only allow one single connection, so this integration will pose as a meshtastic device and the tcp client will connect to home assistant rather directly to the device. Connecting directly to the meshtastic device will interrupt the home assistant connection. Using python cli, use 'meshtastic --host homeassistant:port'",
+            "description": "Experimental: You can enable meshtastic tcp proxy if you like to interact with your gateway manually as well.  IMPORTANT SECURITY CONSIDERATION: Meshtastic protocol is unauthenticated, enabling this option without a password gives everybody control over your gateway that can reach your Home Assistant installation. Note that meshtastic devices only allow one single connection, so this integration will pose as a meshtastic device and the tcp client will connect to home assistant rather directly to the device. Connecting directly to the meshtastic device will interrupt the home assistant connection. Using python cli, use 'meshtastic --host homeassistant:port'",
             "data": {
               "enable": "Enable TCP Proxy",
               "advertise_zeroconf": "Advertise proxy over zeroconf",
-              "port": "TCP Port"
+              "port": "TCP Port",
+              "password": "Password"
             },
             "data_description": {
-              "advertise_zeroconf": "Off by default. When on, the proxy is advertised over zeroconf like a radio for service discovery. The proxy has no authentication and listens on every network interface, and the advertisement goes out on every address Home Assistant announces on, so anyone who can reach Home Assistant on those networks can use the proxy and control the gateway. Older versions of this integration do not check the proxy marker and may offer an advertised proxy as a new gateway."
+              "advertise_zeroconf": "Off by default. When on, the proxy is advertised over zeroconf like a radio for service discovery. The proxy listens on every network interface, and the advertisement goes out on every address Home Assistant announces on, so without a password anyone who can reach Home Assistant on those networks can use the proxy and control the gateway. Older versions of this integration do not check the proxy marker and may offer an advertised proxy as a new gateway.",
+              "password": "Optional, 8 to 32 bytes. Leave empty for no password. When set, clients must send it before they can use the proxy: the Meshtastic Android app asks for it as a passphrase. That prompt is for this proxy, not for the radio, and the lockdown mode the app then shows applies only to this connection. Clients that cannot send one, such as the Python CLI, are refused. The connection is not encrypted, so use the proxy only on networks you trust or over a VPN."
             }
           },
           "chat": {
@@ -235,7 +251,10 @@
       "invalid_node": "The node to add is no longer in the radio's node list.",
       "nodes_changed": "The selected nodes changed while this form was open. Check them and submit again.",
       "option_invalid": "Option configuration invalid",
-      "port_in_use": "Port already in use"
+      "port_in_use": "Port already in use",
+      "password_length": "The password must be 8 to 32 bytes long",
+      "password_missing": "There is no saved password to keep. Enter a password, or clear the field for none",
+      "password_changed": "Another form set a proxy password while this one was open. Submit again to keep it, or clear the field to remove it"
     }
   },
   "services": {
@@ -274,6 +293,10 @@
         "is_reaction": {
           "name": "Send as Reaction",
           "description": "Send the message as a reaction (emoji). Requires Reply ID to be set and the message must be a single emoji."
+        },
+        "hop_limit": {
+          "name": "Hop Limit",
+          "description": "How many hops this one message may travel, from 0 to 7. Leave it out to use the gateway radio's own hop limit. The radio's settings are not changed. A hop limit of 0 reaches direct neighbours only and cannot be combined with requesting an acknowledgement."
         }
       }
     },
@@ -300,6 +323,10 @@
         "is_reaction": {
           "name": "Send as Reaction",
           "description": "Send the message as a reaction (emoji). Requires Reply ID to be set and the message must be a single emoji."
+        },
+        "hop_limit": {
+          "name": "Hop Limit",
+          "description": "How many hops this one message may travel, from 0 to 7. Leave it out to use the gateway radio's own hop limit. The radio's settings are not changed. A hop limit of 0 reaches direct neighbours only and cannot be combined with requesting an acknowledgement."
         }
       }
     },
@@ -326,6 +353,10 @@
         "is_reaction": {
           "name": "Send as Reaction",
           "description": "Send the message as a reaction (emoji). Requires Reply ID to be set and the message must be a single emoji."
+        },
+        "hop_limit": {
+          "name": "Hop Limit",
+          "description": "How many hops this one message may travel, from 0 to 7. Leave it out to use the gateway radio's own hop limit. The radio's settings are not changed. A hop limit of 0 reaches direct neighbours only and cannot be combined with requesting an acknowledgement."
         }
       }
     },
@@ -790,6 +821,9 @@
     "direct_message_to_self": {
       "message": "Can't send direct message to oneself"
     },
+    "direct_message_choose_sender": {
+      "message": "More than one gateway can send this direct message. Select the device as it appears under the gateway to send from"
+    },
     "service_call_failed": {
       "message": "Unhandled exception while handling service call"
     },
@@ -804,6 +838,12 @@
     },
     "channel_send_failed": {
       "message": "Could not send to channel"
+    },
+    "message_not_sent": {
+      "message": "The radio did not take the message in time"
+    },
+    "not_acknowledged": {
+      "message": "Message not acknowledged: {error}"
     },
     "no_telemetry_response": {
       "message": "No response for {telemetry_type}"
