@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import hashlib
 import math
 import secrets
@@ -61,6 +62,7 @@ from .const import (
     CHAT_MAX_TEXT_BYTES,
     CHAT_POSITION_PRECISION_FULL,
     CHAT_REPLY_PREVIEW_CHARS,
+    CHAT_SETTINGS_TIMEOUT,
     CHAT_STORAGE_SAVE_DELAY,
     CHAT_STORAGE_VERSION,
     CHAT_TARGETS_TIMEOUT,
@@ -87,7 +89,7 @@ from .entity import GatewayChannelEntity, GatewayDirectMessageEntity
 from .field_metadata import node_role
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import AsyncIterator, Mapping
 
     from homeassistant.auth.models import User
     from homeassistant.config_entries import ConfigEntry
@@ -359,9 +361,33 @@ class MeshtasticChat:
         self._unsubscribe: CALLBACK_TYPE | None = None
         self._unsubscribe_coordinator: CALLBACK_TYPE | None = None
         self._gateway_available = True
+        self._link_generation = 0
         self._pending: set[asyncio.Task] = set()
         # held while a channel is checked and written, so a change cannot pass the check of one still being written
         self.channel_lock = asyncio.Lock()
+        self._settings_lock = asyncio.Lock()
+        self._settings_limits: set[asyncio.Timeout] = set()
+
+    @contextlib.asynccontextmanager
+    async def settings_change(self) -> AsyncIterator[None]:
+        """
+        Change the gateway's settings one request at a time, giving up on a gateway that does not come back.
+
+        Unloading the entry gives up too, as the answer cannot arrive over the connection it closes.
+        """
+        try:
+            async with asyncio.timeout(CHAT_SETTINGS_TIMEOUT) as limit:
+                self._settings_limits.add(limit)
+                try:
+                    async with self._settings_lock:
+                        yield
+                finally:
+                    self._settings_limits.discard(limit)
+        except TimeoutError as e:
+            if not limit.expired():
+                raise
+            msg = "The gateway did not answer in time. The change may still have been made."
+            raise TimeoutError(msg) from e
 
     @property
     def requires_admin(self) -> bool:
@@ -411,6 +437,7 @@ class MeshtasticChat:
                         message["status"] = MessageStatus.NO_ACK
         self._unsubscribe = self.hass.bus.async_listen(EVENT_MESHTASTIC_API_TEXT_MESSAGE, self._on_text_message)
         self._gateway_available = self.gateway_available
+        self._link_generation = self.entry.runtime_data.coordinator.link_generation
         self._unsubscribe_coordinator = self.entry.runtime_data.coordinator.async_add_listener(
             self._on_coordinator_update
         )
@@ -422,6 +449,9 @@ class MeshtasticChat:
         if self._unsubscribe_coordinator:
             self._unsubscribe_coordinator()
             self._unsubscribe_coordinator = None
+        for limit in self._settings_limits:
+            if not limit.expired():
+                limit.reschedule(self.hass.loop.time())
         for task in list(self._pending):
             task.cancel()
         if self._pending:
@@ -472,10 +502,16 @@ class MeshtasticChat:
 
     @callback
     def _on_coordinator_update(self) -> None:
-        """Tell open panels when the gateway goes or returns; most coordinator updates are node data."""
-        if self.gateway_available == self._gateway_available:
+        """
+        Tell open panels when the gateway goes or returns; most coordinator updates are node data.
+
+        It also returns from a restart that was too short to count as unavailable, possibly with other settings.
+        """
+        link_generation = self.entry.runtime_data.coordinator.link_generation
+        if (self.gateway_available, link_generation) == (self._gateway_available, self._link_generation):
             return
         self._gateway_available = self.gateway_available
+        self._link_generation = link_generation
         self.publish_gateway()
 
     @callback
@@ -751,6 +787,7 @@ class MeshtasticChat:
         local_config = await client.async_get_node_local_config()
         module_config = await client.async_get_node_module_config()
         lora = local_config.get("lora", {})
+        position = local_config.get("position", {})
         mqtt = module_config.get("mqtt", {})
         channels = [c for c in await client.async_get_channels() if c.get("role") != CHAT_CHANNEL_ROLE_DISABLED]
         return {
@@ -761,6 +798,9 @@ class MeshtasticChat:
             "modem_preset": lora.get("modemPreset"),
             "hop_limit": lora.get("hopLimit"),
             "tx_power": lora.get("txPower"),
+            "position_broadcast_secs": position.get("positionBroadcastSecs"),
+            "position_smart_broadcast": bool(position.get("positionBroadcastSmartEnabled", False)),
+            "position_fixed": bool(position.get("fixedPosition", False)),
             "tx_enabled": lora.get("txEnabled", True),
             "mqtt_enabled": bool(mqtt.get("enabled", False)),
             "channels": len(channels),
@@ -838,6 +878,24 @@ class MeshtasticChat:
             msg = f"Unknown node {node_id}"
             raise vol.Invalid(msg)
         await client.async_set_ignored(node_id, ignored=ignored)
+
+    async def async_set_position(self, *, user: User | None = None, **changes: Any) -> None:
+        """Change position settings of the connected node; one left out stays."""
+        changes = {name: value for name, value in changes.items() if value is not None}
+        coordinates = {"latitude", "longitude"} & changes.keys()
+        if changes.get("fixed_position"):
+            if len(coordinates) != 2:  # noqa: PLR2004
+                msg = "A fixed position needs a latitude and a longitude"
+                raise vol.Invalid(msg)
+        elif coordinates or "altitude" in changes:
+            msg = "Coordinates can only be set as a fixed position"
+            raise vol.Invalid(msg)
+        if not changes:
+            msg = "No setting to change"
+            raise vol.Invalid(msg)
+        await self.entry.runtime_data.client.async_set_position(**changes)
+        # the coordinates stay out of the log
+        _LOGGER.info("Position settings changed by %s: %s", user.name if user else "unknown", ", ".join(changes))
 
     def node_activity(self, node_id: int) -> dict[str, Any]:
         """Count the stored messages from a node, in its direct messages and on the channels."""
@@ -1333,6 +1391,7 @@ def _async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_chat_channel)
     websocket_api.async_register_command(hass, websocket_chat_channel_set)
     websocket_api.async_register_command(hass, websocket_chat_map)
+    websocket_api.async_register_command(hass, websocket_chat_gateway_position)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "meshtastic/chat/gateways"})
@@ -1369,6 +1428,7 @@ async def websocket_chat_gateways(
                 "prefix": chat.prefix_for(connection.user),
                 "can_clear": connection.user.is_admin,
                 "can_favorite": connection.user.is_admin,
+                "can_edit_settings": connection.user.is_admin,
                 "can_ignore": connection.user.is_admin,
                 "can_manage_channels": chat.can_manage_channels(connection.user),
                 "conversations": chat.summaries(),
@@ -1675,3 +1735,42 @@ async def websocket_chat_map(
         connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
         return
     connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "meshtastic/chat/gateway/position",
+        vol.Required("entry_id"): str,
+        vol.Optional("broadcast_secs"): vol.All(vol.Coerce(int), vol.Range(min=0, max=2**32 - 1)),
+        vol.Optional("smart_broadcast"): bool,
+        vol.Optional("fixed_position"): bool,
+        vol.Optional("latitude"): vol.All(vol.Coerce(float), vol.Range(min=-90, max=90)),
+        vol.Optional("longitude"): vol.All(vol.Coerce(float), vol.Range(min=-180, max=180)),
+        vol.Optional("altitude"): vol.All(vol.Coerce(int), vol.Range(min=-(2**31), max=2**31 - 1)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_chat_gateway_position(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    if (chat := _get_chat(hass, connection, msg)) is None:
+        return
+    try:
+        async with chat.settings_change():
+            await chat.async_set_position(
+                broadcast_secs=msg.get("broadcast_secs"),
+                smart_broadcast=msg.get("smart_broadcast"),
+                fixed_position=msg.get("fixed_position"),
+                latitude=msg.get("latitude"),
+                longitude=msg.get("longitude"),
+                altitude=msg.get("altitude"),
+                user=connection.user,
+            )
+    except vol.Invalid as e:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
+        return
+    except _REQUEST_ERRORS as e:
+        connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
+        return
+    connection.send_result(msg["id"])
