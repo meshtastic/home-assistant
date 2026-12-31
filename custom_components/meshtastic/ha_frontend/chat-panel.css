@@ -251,9 +251,8 @@ button { font: inherit; color: inherit; }
 .ignore-mark[role=button]:hover, .ignore-mark[role=button]:focus-visible { opacity: 1; background: var(--secondary-background-color); outline: none; }
 .item:hover .star, .item:focus-within .star, .item:hover .ignore-mark, .item:focus-within .ignore-mark, .star.large { opacity: 1; }
 .star.large, .star.large[role=button] { --mdc-icon-size: 24px; padding: 8px; margin: 0; }
-/* a touch screen has no hover to reveal the star, and needs more than the icon to hit; there is little room next to the
-   name, so a node is ignored from its details there */
-@media (hover: none) { .star { opacity: 0.7; } .star.on { opacity: 1; } .item .ignore-mark:not(.on) { display: none; } }
+/* a touch screen has no hover to reveal the marks, and needs more than the icon to hit */
+@media (hover: none) { .star, .ignore-mark { opacity: 0.7; } .star.on, .ignore-mark.on { opacity: 1; } }
 @media (pointer: coarse) { .item .star[role=button], .item .ignore-mark[role=button] { --mdc-icon-size: 20px; padding: 8px; margin: -8px -4px; } }
 
 .avatar {
