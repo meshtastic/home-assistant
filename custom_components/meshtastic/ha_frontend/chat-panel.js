@@ -440,7 +440,7 @@ const GATEWAY_SETTINGS = {
         .join("")}`,
     read: (field, { gateway_info: { role, roles } }) => {
       const { value } = field("role");
-      if (value === role) return { lines: [] };
+      if (value === String(role ?? "")) return { lines: [] }; // a role unknown here is a number
       const label = (name) => roles.find((choice) => choice.value === name)?.role_label || prettyEnum(name);
       return {
         values: { role: value },

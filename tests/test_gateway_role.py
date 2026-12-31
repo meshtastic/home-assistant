@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from custom_components.meshtastic.aiomeshtastic.connection.errors import ClientApiNotConnectedError
 from custom_components.meshtastic.aiomeshtastic.errors import MeshInterfaceRequestError
 from custom_components.meshtastic.aiomeshtastic.interface import MeshInterface
 from custom_components.meshtastic.aiomeshtastic.protobuf import admin_pb2, config_pb2, mesh_pb2
@@ -77,6 +78,46 @@ def _interface(radio: Radio) -> MeshInterface:
     interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY)
     interface.send_admin_message_await_response = radio.send
     return interface
+
+
+async def test_a_connection_lost_during_the_readback_is_reported_as_unverified() -> None:
+    radio = Radio()
+    interface = _interface(radio)
+    send = radio.send
+    is_written = False
+
+    async def lose_the_connection(**kwargs: Any) -> Any:
+        nonlocal is_written
+        if is_written:
+            raise ClientApiNotConnectedError
+        is_written = kwargs["message"].WhichOneof("payload_variant").startswith("set_")
+        return await send(**kwargs)
+
+    interface.send_admin_message_await_response = lose_the_connection
+    with pytest.raises(MeshInterfaceRequestError, match="could not be verified: Not connected"):
+        await interface.write_role(Role.CLIENT_MUTE)
+
+
+async def test_the_timezone_written_at_startup_does_not_undo_a_role() -> None:
+    radio = Radio()
+    radio.config.device.tzdef = ""
+    interface = _interface(radio)
+    write = interface.write_device_config
+    is_read = asyncio.Event()
+
+    async def write_later(*args: Any, **kwargs: Any) -> None:
+        is_read.set()
+        for _ in range(20):  # long enough for a change that does not wait
+            await asyncio.sleep(0)
+        await write(*args, **kwargs)
+
+    interface.write_device_config = write_later  # type: ignore[method-assign]
+    timezone = asyncio.create_task(interface.write_timezone_if_unset("America/Chicago"))
+    await asyncio.wait_for(is_read.wait(), 5)
+    await interface.write_role(Role.CLIENT_MUTE)
+    assert await timezone
+    assert radio.config.device.role == Role.CLIENT_MUTE
+    assert radio.config.device.tzdef == "CST6CDT,M3.2.0,M11.1.0"
 
 
 @pytest.mark.parametrize("answer", WRONG_ANSWERS, ids=["metadata", "another-config"])

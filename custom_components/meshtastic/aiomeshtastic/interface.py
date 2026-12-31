@@ -343,6 +343,8 @@ class MeshInterface:
         self.no_proto = no_proto
 
         self._connected_node_config_lock = asyncio.Lock()
+        # held from reading the whole device config until it is written back, so one change cannot undo another
+        self._device_config_lock = asyncio.Lock()
         self._connected_node_info: mesh_pb2.MyNodeInfo | None = None
         self._connected_node_metadata: mesh_pb2.DeviceMetadata | None = None
         self._connected_node_channels: list[channel_pb2.Channel] | None = None
@@ -2459,17 +2461,18 @@ class MeshInterface:
 
     async def write_timezone_if_unset(self, zone: str, node: int | None = None) -> bool:
         # a zone already on the radio is the user's choice, and writing the device config restarts the radio
-        device_config = await self.request_device_config(node=node)
-        if device_config.tzdef:
-            return False
+        async with self._device_config_lock:
+            device_config = await self.request_device_config(node=node)
+            if device_config.tzdef:
+                return False
 
-        tz_string = await asyncio.get_running_loop().run_in_executor(None, posix_tz_string, zone)
-        if tz_string is None:
-            return False
+            tz_string = await asyncio.get_running_loop().run_in_executor(None, posix_tz_string, zone)
+            if tz_string is None:
+                return False
 
-        device_config.tzdef = tz_string
-        await self.write_device_config(device_config, node=node)
-        return True
+            device_config.tzdef = tz_string
+            await self.write_device_config(device_config, node=node)
+            return True
 
     async def request_connection_status(
         self,
@@ -2535,7 +2538,7 @@ class MeshInterface:
         """Say about a failed read of what the node stored that the change itself was sent."""
         try:
             yield
-        except MeshInterfaceRequestError as e:
+        except MeshtasticError as e:  # also a connection that ended meanwhile
             msg = f"The node acknowledged the change, but it could not be verified: {e}"
             raise MeshInterfaceRequestError(msg) from e
 
@@ -2567,11 +2570,12 @@ class MeshInterface:
         """
         config_type = admin_pb2.AdminMessage.ConfigType.DEVICE_CONFIG
         config = config_pb2.Config()
-        config.device.CopyFrom((await self._request_own_config(config_type, "device")).device)
-        config.device.role = role
-        await self._write_own(admin_pb2.AdminMessage(set_config=config))
-        with self._verifying():
-            stored = (await self._request_own_config(config_type, "device")).device
+        async with self._device_config_lock:
+            config.device.CopyFrom((await self._request_own_config(config_type, "device")).device)
+            config.device.role = role
+            await self._write_own(admin_pb2.AdminMessage(set_config=config))
+            with self._verifying():
+                stored = (await self._request_own_config(config_type, "device")).device
         assert self._connected_node_info is not None  # noqa: S101  # the node just answered
         node_id = self._connected_node_info.my_node_num
         # the node does not announce the change to its own client, so mirror it in the local node database
