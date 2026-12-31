@@ -573,6 +573,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._loadsStarted = 0;
     this._loadShown = 0;
     this._linkChanges = new Map();
+    this._summaryChanges = new Map(); // `${entryId}|${conversation}` -> { load, summary } received during a gateway load
     this._ignoring = new Set(); // `${entryId}|${num}` while the gateway confirms that it ignores the node, or no longer does
     this._messagesHtml = null;
     this._unsubscribe = null;
@@ -700,6 +701,26 @@ class MeshtasticChatPanel extends HTMLElement {
           gateway.targets_loaded = false;
         }
       }
+      // a message or clear received while this load was in flight is newer than a summary
+      // captured before it (one gateway's summary is read while another's targets load),
+      // so it stands over the response; a load started after it already holds it
+      for (const [key, change] of this._summaryChanges) {
+        if (load > change.load) {
+          this._summaryChanges.delete(key);
+          continue;
+        }
+        const gateway = gateways.find((g) => g.entry_id === change.entryId);
+        if (!gateway) continue;
+        if (change.summary) {
+          gateway.conversations[change.conversation] = {
+            ...change.summary,
+            count: Math.min(change.summary.count, gateway.history_size ?? Infinity),
+          };
+        } else {
+          delete gateway.conversations[change.conversation];
+        }
+        if (load === change.load) this._summaryChanges.delete(key);
+      }
       this._gateways = gateways;
       this._loadError = null;
       window.clearTimeout(this._retryTimer);
@@ -772,19 +793,26 @@ class MeshtasticChatPanel extends HTMLElement {
       this._outdated.delete(key);
       this._partial.delete(key);
       if (gateway) delete gateway.conversations[update.conversation];
+      this._summaryChanges.set(key, {
+        entryId: update.entry_id,
+        conversation: update.conversation,
+        load: this._loadsStarted,
+        summary: null,
+      });
       this._render({ keepScroll: true });
       return;
     }
 
     const message = update.message;
-    if (gateway && update.kind === "message") {
-      const summary = gateway.conversations[update.conversation] || { count: 0 };
-      gateway.conversations[update.conversation] = {
+    if (update.kind === "message") {
+      const summary =
+        (gateway && gateway.conversations[update.conversation]) || this._summaryChanges.get(key)?.summary || { count: 0 };
+      const next = {
         ts: message.ts,
         text: message.text,
         direction: message.direction,
         from_short: message.from_short,
-        count: Math.min(summary.count + 1, gateway.history_size ?? Infinity),
+        count: Math.min(summary.count + 1, gateway?.history_size ?? Infinity),
         // the gateway reports the latest incoming message still in stored
         // history, so trimming it out clears the unread dot without a reload
         last_in_ts: Object.hasOwn(update, "last_in_ts")
@@ -793,7 +821,14 @@ class MeshtasticChatPanel extends HTMLElement {
             ? message.ts
             : summary.last_in_ts || null,
       };
-      if (!this._conversationInfo(gateway, update.conversation)) {
+      if (gateway) gateway.conversations[update.conversation] = next;
+      this._summaryChanges.set(key, {
+        entryId: update.entry_id,
+        conversation: update.conversation,
+        load: this._loadsStarted,
+        summary: next,
+      });
+      if (gateway && !this._conversationInfo(gateway, update.conversation)) {
         // message from a node the gateway did not know when the list was loaded
         this._loadGateways();
       }
