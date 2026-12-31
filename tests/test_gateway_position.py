@@ -225,3 +225,24 @@ async def test_a_gateway_that_stays_away_does_not_block_later_changes(
     await ws.send_json({"id": 2, **command})
     assert (await asyncio.wait_for(ws.receive_json(), 5))["success"]
     await async_unload_chat(hass, entry)
+
+
+async def test_unloading_ends_changes_still_waiting(hass: HomeAssistant, hass_ws_client: WebSocketGenerator) -> None:
+    client = FakeClient()
+    started = asyncio.Event()
+
+    async def wait_for_the_gateway(*_args: Any, **_kwargs: Any) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    client.async_set_position = wait_for_the_gateway
+    entry = _make_entry(hass, client)
+    await async_setup_chat(hass, entry)
+    ws = await hass_ws_client(hass)
+    command = {"type": "meshtastic/chat/gateway/position", "entry_id": entry.entry_id, "broadcast_secs": 3600}
+    await ws.send_json({"id": 1, **command})
+    await ws.send_json({"id": 2, **command})  # waits for the first one
+    await asyncio.wait_for(started.wait(), 5)
+    await async_unload_chat(hass, entry)
+    errors = [(await asyncio.wait_for(ws.receive_json(), 5))["error"]["message"] for _ in range(2)]
+    assert set(errors) == {"The gateway did not answer in time. The change may still have been made."}

@@ -474,7 +474,11 @@ const GATEWAY_SETTINGS = {
       }
       const isRestarting = lines.length > 0;
       const fixed = field("fixed_position").checked;
-      if (fixed) {
+      // coordinates left alone stay as they are, also when the node has a fixed position but reports none
+      const isLeftAlone = ["latitude", "longitude", "altitude"].map(field).every((input) => input.value === input.defaultValue);
+      if (fixed && g.position_fixed && isLeftAlone) {
+        // nothing to send
+      } else if (fixed) {
         const [latitude, longitude] = ["latitude", "longitude"].map((name) => (field(name).value.trim() ? Number(field(name).value) : NaN));
         if (!(Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180)) {
           return { error: "Enter a latitude from -90 to 90 and a longitude from -180 to 180" };
