@@ -142,7 +142,8 @@ async def test_an_unexpected_answer_does_not_verify_the_change(
     assert "could not be verified" in str(raised.value.__cause__)
     assert radio.writes == writes
     assert radio.config.position.gps_update_interval == 120
-    assert interface.nodes()[GATEWAY]["position"] == {"latitudeI": 1, "longitudeI": 2}
+    known = {} if "fixed_position" in change else {"latitudeI": 1, "longitudeI": 2}
+    assert interface.nodes()[GATEWAY]["position"] == known
 
 
 @pytest.mark.parametrize("failure", ["acknowledgement", "readback"])
@@ -161,6 +162,8 @@ async def test_an_unclear_fixed_position_is_read_again(change: dict[str, Any], f
     assert ("No acknowledgement" if radio.is_ack_lost else "could not be verified") in str(raised.value.__cause__)
     # the node does not restart for this change, so it would not report the new state by itself
     assert interface._connected_node_local_config.position.fixed_position is change["fixed_position"]
+    # which coordinates it has is not known then, neither the old nor the new ones
+    assert interface.nodes()[GATEWAY]["position"] == {}
 
 
 async def test_interval_keeps_the_rest_of_the_config() -> None:

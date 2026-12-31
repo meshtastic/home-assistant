@@ -428,6 +428,9 @@ const intervalLabel = (secs) => {
   const [size, unit] = secs % 3600 === 0 ? [3600, "hour"] : secs % 60 === 0 ? [60, "minute"] : [1, "second"];
   return `${secs / size} ${unit}${secs === size ? "" : "s"}`;
 };
+// what the node sends on a channel with a lower position precision is rounded, also to its own client
+// (PositionModule::allocPositionPacket), and must not replace the exact position the node has
+const isRounded = (position) => !!position?.precision_bits && position.precision_bits < 32;
 // the mesh carries coordinates with seven decimals
 const coordinate = (degrees) => Number(Number(degrees).toFixed(7));
 
@@ -453,8 +456,9 @@ const GATEWAY_SETTINGS = {
         <p class="hint">Also sends the position when the node has moved. Needs a GPS, or a phone that shares its location with the node.</p>
         <label class="check"><input type="checkbox" name="fixed_position" ${g.position_fixed ? "checked" : ""}> Fixed position</label>
         <fieldset class="fixed-only" ${g.position_fixed ? "" : "disabled"}>
-        ${input("latitude", "Latitude", position ? coordinate(position.latitude) : null, 'min="-90" max="90" step="any"')}
-        ${input("longitude", "Longitude", position ? coordinate(position.longitude) : null, 'min="-180" max="180" step="any"')}
+        ${isRounded(position) ? '<p class="hint">Only a rounded position of the node is known here. To change it, enter the exact coordinates.</p>' : ""}
+        ${input("latitude", "Latitude", position && !isRounded(position) ? coordinate(position.latitude) : null, 'min="-90" max="90" step="any"')}
+        ${input("longitude", "Longitude", position && !isRounded(position) ? coordinate(position.longitude) : null, 'min="-180" max="180" step="any"')}
         ${input("altitude", "Altitude (m)", position?.altitude, 'step="1"')}
         <div class="actions">
           <button type="button" class="chip-button" data-action="home-location"><ha-icon icon="mdi:home-map-marker"></ha-icon>Use the location of Home Assistant</button>
@@ -490,6 +494,7 @@ const GATEWAY_SETTINGS = {
         const isSame =
           g.position_fixed &&
           position &&
+          !isRounded(position) &&
           coordinate(latitude) === coordinate(position.latitude) &&
           coordinate(longitude) === coordinate(position.longitude) &&
           altitude === (position.altitude ?? null);
@@ -1714,11 +1719,17 @@ class MeshtasticChatPanel extends HTMLElement {
     if (fixed) form.querySelector(".fixed-only").disabled = !fixed.checked;
   }
 
+  // finds a field or a button again after the form was drawn anew
+  _formSelector({ name, type, dataset }) {
+    if (name) return `[name="${name}"]`;
+    return dataset.action ? `[data-action="${dataset.action}"]` : `[type="${type}"]`;
+  }
+
   _restoreFocus(form, typing) {
-    const element = typing && this._formField(form, typing.name);
+    const element = typing && form.querySelector(typing.selector);
     if (!element) return;
     element.focus({ preventScroll: true });
-    if (isSet(typing.caret[0])) element.setSelectionRange(...typing.caret); // not on a select, a checkbox or a number
+    if (isSet(typing.caret[0])) element.setSelectionRange(...typing.caret); // not on a select, a checkbox, a number or a button
   }
 
   _channelFormValues(form) {
@@ -3099,7 +3110,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const settingsDraft = previousSettings ? this._settingsFormDraft(previousSettings) : null;
     const scrolled = el.querySelector(".details-body")?.scrollTop;
     const active = this.shadowRoot.activeElement;
-    const typing = previousSettings?.contains(active) && active.name ? { name: active.name, caret: [active.selectionStart, active.selectionEnd] } : null;
+    const typing = previousSettings?.contains(active) ? { selector: this._formSelector(active), caret: [active.selectionStart, active.selectionEnd] } : null;
 
     el.hidden = false;
     el.innerHTML = `
