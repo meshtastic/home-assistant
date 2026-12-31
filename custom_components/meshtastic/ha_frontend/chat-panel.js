@@ -1751,7 +1751,8 @@ class MeshtasticChatPanel extends HTMLElement {
   _isCreatedAfterAll(details) {
     if (!details || details.kind !== "new-channel" || !details.draft || !details.isUnconfirmed) return false;
     const channel = this._triedSlotChannel(this._gateway(), details);
-    return !!channel && channel.name === details.draft.fields.name.trim();
+    // a channel without a name is listed under its number
+    return !!channel && channel.name === (details.draft.fields.name.trim() || `Channel ${channel.index}`);
   }
 
   async _disableChannel() {
@@ -1791,7 +1792,6 @@ class MeshtasticChatPanel extends HTMLElement {
       // the slot can hold another channel by now; the gateway only applies the change to the one shown here
       result = await this._hass.callWS({ ...message, expected_url: details.data.settings_url ?? null });
     } catch (err) {
-      details.busy = null;
       if (details.kind === "new-channel") {
         if (err?.code === "invalid_format") {
           details.isUnconfirmed = false;
@@ -1800,6 +1800,7 @@ class MeshtasticChatPanel extends HTMLElement {
           details.isUnconfirmed = true;
         }
       }
+      details.busy = null; // only now, so a retry cannot succeed before this failure is noted
       const isShown = this._details === details;
       if (details.kind === "new-channel") this._failedChannels.set(details.entryId, details);
       if (isShown) this._renderDetails();
