@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import base64
 import time
 from collections.abc import Collection, Mapping
 from copy import deepcopy
@@ -11,12 +12,14 @@ from datetime import timedelta
 from functools import wraps
 from typing import TYPE_CHECKING, Any, cast
 
+from google.protobuf.message import DecodeError
 from homeassistant.core import callback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .aiomeshtastic.interface import ConnectionState
 from .aiomeshtastic.packet import node_info_defaults
+from .aiomeshtastic.protobuf import mesh_pb2
 from .api import (
     ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID,
     ATTR_EVENT_MESHTASTIC_API_DATA,
@@ -123,10 +126,11 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         # are replaced wholesale when they change, and holding the object here
         # keeps the identity check honest.
         self._selected_node_nums_cache: tuple[Mapping[str, Any], frozenset[int]] | None = None
-        # receipt evidence for selected nodes with no entry yet: the generic
-        # packet event lands before the typed event that recreates the node,
-        # and its rxTime must survive until then instead of being dropped
-        self._pending_receipts: dict[int, int] = {}
+        # receipt evidence for selected nodes with no entry yet, or whose
+        # announcement names a replacement the staged commit has not
+        # published yet: the generic packet event lands first, and its
+        # receipt must survive, under the announcing key, until then
+        self._pending_receipts: dict[int, tuple[int, str | None]] = {}
         self._remove_event_listeners = []
         self._remove_event_listeners.append(
             hass.bus.async_listen(EVENT_MESHTASTIC_API_NODE_UPDATED, self._api_node_updated)
@@ -279,11 +283,50 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         if known > (incoming.get("lastHeard") or 0):
             incoming["lastHeard"] = known
 
-    def _apply_pending_receipt(self, node_id: int, node: MutableMapping[str, Any]) -> None:
+    def _retain_pending_receipt(self, node_id: int, heard_at: int, public_key: str | None = None) -> None:
+        """Retain receipt evidence until the entry it belongs to is published."""
+        pending = self._pending_receipts.get(node_id)
+        if pending is None or heard_at > pending[0]:
+            self._pending_receipts[node_id] = (heard_at, public_key)
+
+    def _apply_pending_receipt(
+        self, node_id: int, node: MutableMapping[str, Any], *, authoritative: bool = False
+    ) -> None:
         """Fold retained receipt evidence into a node entry a typed event just created or updated."""
-        pending = self._pending_receipts.pop(node_id, None)
-        if pending is not None and pending > (node.get("lastHeard") or 0):
-            node["lastHeard"] = pending
+        pending = self._pending_receipts.get(node_id)
+        if pending is None:
+            return
+        heard_at, public_key = pending
+        node_key = node.get("user", {}).get("publicKey")
+        if public_key and node_key != public_key:
+            # the receipt belongs to the announcing peer, not to whoever
+            # currently stands at its number: a refresh still showing the
+            # old peer keeps it for the commit, while a node update naming
+            # a different known key settles that the announcer lost the
+            # number and its receipt goes with it
+            if authoritative and node_key:
+                self._pending_receipts.pop(node_id, None)
+            return
+        self._pending_receipts.pop(node_id, None)
+        if heard_at > (node.get("lastHeard") or 0):
+            node["lastHeard"] = heard_at
+
+    @staticmethod
+    def _announcement_public_key(data: Mapping[str, Any]) -> str | None:
+        """Return the public key a generic packet event's announcement carries, if any."""
+        decoded = data.get("decoded") or {}
+        if decoded.get("portnum") not in ("NODEINFO_APP", 4):
+            return None
+        payload = decoded.get("payload")
+        try:
+            if isinstance(payload, str):
+                payload = base64.b64decode(payload, validate=True)
+            if not isinstance(payload, bytes):
+                return None
+            public_key = mesh_pb2.User.FromString(payload).public_key
+        except (DecodeError, ValueError):
+            return None
+        return base64.b64encode(public_key).decode() if public_key else None
 
     def _keep_placeholder_user(self, node_id: int, node: MutableMapping[str, Any]) -> None:
         """Keep a made-up user recognizable: its event leaves out the hwModel UNSET that tells it from a real one."""
@@ -324,15 +367,22 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             # the gateway could not timestamp this packet (rx_time=0), so
             # receipt itself is the evidence the node was heard now
             heard_at = None
-        if node_id not in self.data:
+        announcement_key = self._announcement_public_key(data)
+        if node_id not in self.data or (
+            announcement_key and self._peer_replaced(self.data[node_id], {"user": {"publicKey": announcement_key}})
+        ):
             # a selected node that has not rejoined yet has no entry to freshen,
             # and a bare packet must not create a node holding nothing but a
             # lastHeard; retain the receipt instead, so the announcement (or
             # telemetry/position) that recreates it carries its freshness with
-            # it rather than landing with no lastHeard for the tracker to judge
+            # it rather than landing with no lastHeard for the tracker to judge.
+            # The same holds when the announcement names a replacement peer:
+            # during a staged exchange this event lands while the old peer
+            # still stands at the number, and touching its entry would give
+            # the replacement's receipt to the peer being discarded, then
+            # lose it when the commit publishes the replacement without one
             heard_value = min(heard_at or int(time.time()), int(time.time()))
-            if heard_value > self._pending_receipts.get(node_id, 0):
-                self._pending_receipts[node_id] = heard_value
+            self._retain_pending_receipt(node_id, heard_value, announcement_key)
             return
         # a busy mesh delivers packets constantly; freshness only needs
         # minute-level resolution against a two-hour deadline, and every touch
@@ -359,7 +409,7 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             **self._stored_marks(node_id),
         }
         self._preserve_last_heard(existing, merged)
-        self._apply_pending_receipt(node_id, merged)
+        self._apply_pending_receipt(node_id, merged, authoritative=True)
         self._keep_placeholder_user(node_id, merged)
         if self.data.get(node_id) != merged:
             data = deepcopy(self.data)
@@ -485,8 +535,8 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
 
             filter_node_nums = self._selected_node_nums()
             self._pending_receipts = {
-                node_num: heard_at
-                for node_num, heard_at in self._pending_receipts.items()
+                node_num: receipt
+                for node_num, receipt in self._pending_receipts.items()
                 if node_num in filter_node_nums
             }
             data: NodeData = {

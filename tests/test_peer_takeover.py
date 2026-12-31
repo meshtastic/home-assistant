@@ -7,14 +7,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import time
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from google.protobuf import json_format
 
 from custom_components.meshtastic.aiomeshtastic import MeshInterface
 from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2, telemetry_pb2
+from custom_components.meshtastic.api import EVENT_MESHTASTIC_API_NODE_UPDATED, EVENT_MESHTASTIC_API_PACKET
 
 from .conftest import GATEWAY_NUM, PEER_NUM
 from .test_interface_reboot import FakeRadio, announcement_packet, node_packet, settle
@@ -32,6 +35,10 @@ READINGS = [
     "powerMetrics",
     "airQualityMetrics",
     "hostMetrics",
+    "healthMetrics",
+    "trafficManagementStats",
+    "soilWaterMetrics",
+    "time",
 ]
 
 
@@ -144,3 +151,59 @@ async def test_a_partial_update_without_a_new_key_keeps_the_readings(key: bytes 
         assert node["lastHeard"] == 2000
     finally:
         await interface.stop()
+
+
+async def test_a_staged_replacement_announcement_keeps_its_own_receipt(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    """A zero-rxTime announcement during a staged exchange is heard under its own key."""
+    radio = FakeRadio()
+    my_info = mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM))
+    radio.config_stream_packets = [[my_info, node_packet(GATEWAY_NUM, "Gateway"), old_peer()]]
+    with (
+        patch("custom_components.meshtastic.api.AioTcpConnection", return_value=radio),
+        patch("custom_components.meshtastic.fetch_meshtastic_hardware_names", AsyncMock(return_value={})),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        coordinator = entry.runtime_data.coordinator
+        assert coordinator.data[PEER_NUM]["lastHeard"] == 1000
+
+        # the staged exchange delivers the packet event at once, while the
+        # announcement itself is not published until the commit
+        before = int(time.time())
+        announcement = announcement_packet(PEER_NUM, "Replacement", 0, NEW_KEY)
+        hass.bus.async_fire(
+            EVENT_MESHTASTIC_API_PACKET,
+            {
+                "config_entry_id": entry.entry_id,
+                "node": PEER_NUM,
+                "data": json_format.MessageToDict(announcement.packet),
+            },
+        )
+        await hass.async_block_till_done()
+        # the receipt is the replacement's, so the old peer is not freshened
+        assert coordinator.data[PEER_NUM]["lastHeard"] == 1000
+
+        # the commit publishes the replacement with no lastHeard of its own
+        hass.bus.async_fire(
+            EVENT_MESHTASTIC_API_NODE_UPDATED,
+            {
+                "config_entry_id": entry.entry_id,
+                "node": PEER_NUM,
+                "data": {
+                    "num": PEER_NUM,
+                    "user": {
+                        "id": f"!{PEER_NUM:08x}",
+                        "longName": "Replacement",
+                        "publicKey": base64.b64encode(NEW_KEY).decode(),
+                    },
+                },
+            },
+        )
+        await hass.async_block_till_done()
+
+        node = coordinator.data[PEER_NUM]
+        assert node["user"]["longName"] == "Replacement"
+        assert before <= node["lastHeard"] <= int(time.time())
+        assert await hass.config_entries.async_unload(entry.entry_id)
