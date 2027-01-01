@@ -2046,18 +2046,18 @@ class MeshtasticChatPanel extends HTMLElement {
     return this._narrow && this._mapView ? this._mapErrorEl : this._listErrorEl;
   }
 
-  // the pane with the error can be hidden before the time of the error is up. Details that are rendered again drop their
-  // own error, but not one that was moved there.
-  _moveError() {
+  // The pane with the error can be hidden before the time of the error is up. Details that are rendered again drop their
+  // own error, but not one that was moved there. When nobody did anything, as after a reconnect, they keep both.
+  _moveError({ keepError = false } = {}) {
     const error = this._shownError;
-    if (!error || error.el.hidden || (!error.el.isConnected && !error.isMoved)) return;
+    if (!error || error.el.hidden || (!error.el.isConnected && !error.isMoved && !keepError)) return;
     const target = this._errorTarget();
     if (target === error.el) return;
     target.textContent = error.el.textContent;
     target.hidden = false;
+    if (error.el.isConnected) error.isMoved = true; // it comes from another pane, not from the same one drawn again
     error.el.hidden = true;
     error.el = target;
-    error.isMoved = true;
   }
 
   // keep the text box of each conversation apart, so a message can't end up in another one
@@ -2635,7 +2635,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._renderGatewaySelect();
     this._renderList();
     this._renderThread({ keepScroll });
-    this._renderDetails();
+    this._renderDetails({ keepError: true });
   }
 
   _renderGatewaySelect() {
@@ -3071,7 +3071,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
   // ---------- details pane ----------
 
-  _renderDetails() {
+  _renderDetails({ keepError = false } = {}) {
     const el = this._detailsEl;
     if (!el) return;
     const details = this._details;
@@ -3152,8 +3152,9 @@ class MeshtasticChatPanel extends HTMLElement {
       <div class="error" role="alert" hidden></div>
       <div class="details-body">${body}</div>
     `;
+    const isOwnError = !!this._shownError && this._shownError.el === this._detailsErrorEl;
     this._detailsErrorEl = el.querySelector(".error");
-    this._moveError();
+    this._moveError({ keepError: keepError && isOwnError });
     const form = el.querySelector("form.channel-form");
     if (form && draft && draft.index === form.dataset.index) this._restoreChannelFormDraft(form, draft);
     const settingsForm = el.querySelector("form.settings-form");
@@ -3286,9 +3287,7 @@ class MeshtasticChatPanel extends HTMLElement {
       return;
     }
     if (this._details !== details || details.outdated) return;
-    const error = this._detailsErrorEl && !this._detailsErrorEl.hidden ? this._detailsErrorEl.textContent : null;
-    this._renderDetails();
-    if (error) this._showError(error);
+    this._renderDetails({ keepError: true });
   }
 
   _nodeDetailsBody(node, details) {
