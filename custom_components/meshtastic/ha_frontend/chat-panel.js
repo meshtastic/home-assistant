@@ -1452,6 +1452,7 @@ class MeshtasticChatPanel extends HTMLElement {
       busy: null,
       results: {},
     };
+    this._detailsErrorEl = null;
     this._applyLayout();
     this._renderDetails();
     const name = this._detailsEl.querySelector("input[name=name]");
@@ -1902,6 +1903,7 @@ class MeshtasticChatPanel extends HTMLElement {
       details.results = previous.results;
     }
     this._details = details;
+    this._detailsErrorEl = null;
     this._applyLayout();
     this._renderDetails();
     this._renderList();
@@ -1921,6 +1923,7 @@ class MeshtasticChatPanel extends HTMLElement {
   _closeDetails({ render = true } = {}) {
     if (!this._details) return;
     this._details = null;
+    this._detailsErrorEl = null;
     this._unmountMap();
     if (render) {
       this._applyLayout();
@@ -1967,20 +1970,39 @@ class MeshtasticChatPanel extends HTMLElement {
   }
 
   _showError(message) {
-    // without the conversation there is the list, except on phones while the map is open
-    const other = this._narrow && this._mapView ? this._mapErrorEl : this._listErrorEl;
-    const main = this._isThreadVisible() ? this._errorEl : other;
-    const target = this._details && this._detailsErrorEl ? this._detailsErrorEl : main;
-    // the timer below only hides the last one
-    for (const el of [this._errorEl, this._listErrorEl, this._mapErrorEl, this._detailsErrorEl]) if (el) el.hidden = true;
-    target.textContent = message;
-    target.hidden = false;
+    if (this._shownError) this._shownError.el.hidden = true;
+    // one for each call, so an error can be told from a later one with the same text
+    const error = { el: this._errorTarget() };
+    this._shownError = error;
+    error.el.textContent = message;
+    error.el.hidden = false;
     window.clearTimeout(this._errorTimer);
     this._errorTimer = window.setTimeout(() => {
-      target.hidden = true;
+      error.el.hidden = true;
     }, 8000);
-    this._shownError = { el: target }; // one for each call, so an error can be told from a later one with the same text
-    return this._shownError;
+    return error;
+  }
+
+  // the error line of a pane that is visible now
+  _errorTarget() {
+    if (this._details && this._detailsErrorEl) return this._detailsErrorEl;
+    if (this._isThreadVisible()) return this._errorEl;
+    // without the conversation there is the list, except on phones while the map is open
+    return this._narrow && this._mapView ? this._mapErrorEl : this._listErrorEl;
+  }
+
+  // the pane with the error can be hidden before the time of the error is up. Details that are rendered again drop their
+  // own error, but not one that was moved there.
+  _moveError() {
+    const error = this._shownError;
+    if (!error || error.el.hidden || (!error.el.isConnected && !error.isMoved)) return;
+    const target = this._errorTarget();
+    if (target === error.el) return;
+    target.textContent = error.el.textContent;
+    target.hidden = false;
+    error.el.hidden = true;
+    error.el = target;
+    error.isMoved = true;
   }
 
   // keep the text box of each conversation apart, so a message can't end up in another one
@@ -2547,6 +2569,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._layoutEl.classList.toggle("show-thread", !!this._showThread);
     this._layoutEl.classList.toggle("show-details", !!this._details);
     this._layoutEl.classList.toggle("show-map", !!this._mapView);
+    this._moveError();
     this._autoGrow();
   }
 
@@ -3068,6 +3091,7 @@ class MeshtasticChatPanel extends HTMLElement {
       <div class="details-body">${body}</div>
     `;
     this._detailsErrorEl = el.querySelector(".error");
+    this._moveError();
     const form = el.querySelector("form.channel-form");
     if (form && draft && draft.index === form.dataset.index) this._restoreChannelFormDraft(form, draft);
     const slot = form && details.kind === "new-channel" ? this._formField(form, "index") : null;

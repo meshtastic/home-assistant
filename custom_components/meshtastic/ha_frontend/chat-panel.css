@@ -660,7 +660,6 @@ a.chip-button { text-decoration: none; color: inherit; }
 .layout.narrow.show-map.show-details .fullmap { display: none; }
 /* outside the map, which is rendered again while it is open */
 .map-error { position: absolute; left: 0; right: 0; bottom: 16px; z-index: 2; }
-.layout:not(.narrow) .map-error, .layout.show-thread:not(.show-map) .map-error { display: none; }
 
 .map-probe { position: absolute; left: -9999px; top: 0; width: 200px; height: 100px; visibility: hidden; }
 
