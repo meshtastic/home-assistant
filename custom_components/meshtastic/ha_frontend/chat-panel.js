@@ -1967,11 +1967,12 @@ class MeshtasticChatPanel extends HTMLElement {
   }
 
   _showError(message) {
-    // the list stands alone on phones and next to the map, where the conversation is hidden
-    const main = this._isThreadVisible() ? this._errorEl : this._listErrorEl;
+    // without the conversation there is the list, except on phones while the map is open
+    const other = this._narrow && this._mapView ? this._mapErrorEl : this._listErrorEl;
+    const main = this._isThreadVisible() ? this._errorEl : other;
     const target = this._details && this._detailsErrorEl ? this._detailsErrorEl : main;
     // the timer below only hides the last one
-    for (const el of [this._errorEl, this._listErrorEl, this._detailsErrorEl]) if (el) el.hidden = true;
+    for (const el of [this._errorEl, this._listErrorEl, this._mapErrorEl, this._detailsErrorEl]) if (el) el.hidden = true;
     target.textContent = message;
     target.hidden = false;
     window.clearTimeout(this._errorTimer);
@@ -2281,6 +2282,7 @@ class MeshtasticChatPanel extends HTMLElement {
         </main>
         <section class="fullmap" aria-label="Map of the mesh" hidden></section>
         <aside class="details" aria-label="Details" hidden></aside>
+        <div class="error map-error" role="alert" hidden></div>
       </div>
       <div class="tooltip" role="tooltip" hidden></div>
     `;
@@ -2296,6 +2298,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._messagesEl = root.querySelector(".messages");
     this._errorEl = root.querySelector(".thread .error");
     this._listErrorEl = root.querySelector(".sidebar .error");
+    this._mapErrorEl = root.querySelector(".map-error");
     this._detailsEl = root.querySelector(".details");
     this._fullMapEl = root.querySelector(".fullmap");
     this._detailsErrorEl = null;
