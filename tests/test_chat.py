@@ -255,6 +255,11 @@ class FakeClient:
     async def async_get_node_local_config(self) -> dict[str, Any]:
         return {"lora": {"region": "EU_868", "modemPreset": "LONG_FAST", "hopLimit": self.hop_limit}}
 
+    max_long_name_bytes = 39
+
+    def get_own_node(self) -> dict[str, Any]:
+        return {}
+
     async def async_get_node_module_config(self) -> dict[str, Any]:
         return {"mqtt": {"enabled": True, "address": "mqtt.example.org"}, "storeForward": {"enabled": False}}
 
@@ -305,7 +310,9 @@ def _make_entry(hass: HomeAssistant, client: FakeClient, **chat_options: Any) ->
     entry.add_to_hass(hass)
     entry.runtime_data = SimpleNamespace(
         client=client,
-        coordinator=SimpleNamespace(gateway_available=True, async_add_listener=lambda _listener: lambda: None),
+        coordinator=SimpleNamespace(
+            gateway_available=True, link_generation=0, async_add_listener=lambda _listener: lambda: None
+        ),
         gateway_node={"num": GATEWAY, "user": {"id": "!00004904", "longName": "Home Gateway", "shortName": "4904"}},
     )
     return entry
@@ -1661,6 +1668,8 @@ async def test_gateway_details_and_map(hass: HomeAssistant, chat_setup: ChatSetu
     assert details["is_gateway"] is True
     assert details["gateway_info"] == {
         "firmware_version": "2.7.26.abcdef",
+        "long_name_max_bytes": 39,
+        "short_name_max_bytes": 4,
         "hw_model": "HELTEC_V3",
         "role": "CLIENT",
         "region": "EU_868",
@@ -1846,6 +1855,26 @@ async def test_older_messages_are_found_after_the_clock_was_set_back(
     assert await page(before_id="trimmed") == []
     # a panel from before this asks by time
     assert await page(before=101) == ["m3"]
+    await async_unload_chat(hass, entry)
+
+
+async def test_panels_hear_of_a_restart_too_short_to_be_unavailable(hass: HomeAssistant) -> None:
+    """The node can have other settings afterwards, which an open panel has to read again."""
+    entry = _make_entry(hass, FakeClient())
+    chat = await async_setup_chat(hass, entry)
+    updates: list[dict[str, Any]] = []
+    unsubscribe = async_dispatcher_connect(hass, SIGNAL_CHAT_UPDATE, updates.append)
+
+    chat._on_coordinator_update()  # node data only
+    await hass.async_block_till_done()
+    assert updates == []
+
+    entry.runtime_data.coordinator.link_generation += 1
+    chat._on_coordinator_update()
+    chat._on_coordinator_update()
+    await hass.async_block_till_done()
+    assert updates == [{"entry_id": entry.entry_id, "kind": "gateway", "available": True}]
+    unsubscribe()
     await async_unload_chat(hass, entry)
 
 
