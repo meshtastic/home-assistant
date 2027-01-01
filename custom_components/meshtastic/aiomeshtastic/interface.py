@@ -16,7 +16,16 @@ import random
 import time
 import zoneinfo
 from collections import Counter, defaultdict, deque
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Mapping, MutableMapping
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+    MutableMapping,
+)
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -197,6 +206,7 @@ _REBOOT_CONFIG_TIMEOUT_S = 60.0
 _CONFIG_EXCHANGE_TIMEOUT_S = 60.0
 _CHANNEL_READ_TIMEOUT_S = 15.0
 _CHANNEL_READ_RETRY_S = 5.0
+_UNEXPECTED_ANSWER = "The node answered with something else than the settings asked for"
 _MAX_PUBLIC_POSITION_PRECISION = 15
 _DEFAULT_PSK = bytes.fromhex("d4f1bb3a20290759f0bcffabcf4e6901")
 # a processing loop that died restarts after this long
@@ -768,6 +778,18 @@ class MeshInterface:
 
     def nodes(self) -> Mapping[int, Mapping[str, Any]]:
         return MappingProxyType(self._node_database)
+
+    def peer_reading_owners(self) -> Mapping[int, str]:
+        """
+        Return the last known key that supplied each peer's retained readings.
+
+        A keyless update removes publicKey from the record but keeps the
+        readings, so the owner is carried apart from the advertised
+        record: a consumer whose first sight of the peer is that keyless
+        record still learns whose readings they are, without the removed
+        key being put back into the record.
+        """
+        return dict(self._peer_reading_owners)
 
     def connected_node(self) -> Mapping[str, Any] | None:
         if not self._connected_node_ready.is_set():
@@ -2584,6 +2606,69 @@ class MeshInterface:
         admin_message.set_config.CopyFrom(config)
 
         await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
+
+    async def _request_own(self, message: admin_pb2.AdminMessage, response: str) -> admin_pb2.AdminMessage:
+        """Ask the own node for a setting. A connection that ended, or another response than this one, is an error."""
+        answer = await self.send_admin_message_await_response(node=None, message=message)
+        if answer is None:
+            msg = "The connection ended before the node answered"
+            raise MeshInterfaceRequestError(msg)
+        reply = answer.app_payload
+        # an absent response reads as an empty one, and written back it would reset every setting it holds
+        if not isinstance(reply, admin_pb2.AdminMessage) or not reply.HasField(response):  # type: ignore[arg-type]
+            raise MeshInterfaceRequestError(_UNEXPECTED_ANSWER)
+        return reply
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _verifying() -> Iterator[None]:
+        """Say about a failed read of what the node stored that the change itself was sent."""
+        try:
+            yield
+        except MeshtasticError as e:  # also a connection that ended meanwhile
+            msg = f"The node acknowledged the change, but it could not be verified: {e}"
+            raise MeshInterfaceRequestError(msg) from e
+
+    async def _write_own(self, message: admin_pb2.AdminMessage) -> None:
+        """Send a change to the own node; an acknowledgement alone does not prove that it was stored."""
+        answer = await self.send_admin_message_await_response(node=None, message=message, expect_response=False)
+        if answer is None:
+            msg = "The connection ended before the change was acknowledged"
+            raise MeshInterfaceRequestError(msg)
+
+    def max_long_name_bytes(self) -> int:
+        """Bytes of a long name the own node keeps: 24 since firmware 2.8 (``clampLongName``), 39 before."""
+        return 24 if self._firmware_limits_precision() else 39
+
+    async def write_names(self, *, long_name: str | None = None, short_name: str | None = None) -> None:
+        """
+        Rename the own node; a name left out stays.
+
+        ``AdminModule::handleSetOwner`` also takes over the licensed and unmessagable flags of the message, so the
+        change starts from the user the node has now. It is read back, as the firmware can shorten a name. The node
+        restarts a few seconds after a change (``saveChanges``).
+        """
+        request = admin_pb2.AdminMessage(get_owner_request=True)
+        user = mesh_pb2.User()
+        user.CopyFrom((await self._request_own(request, "get_owner_response")).get_owner_response)
+        if long_name is not None:
+            user.long_name = long_name
+        if short_name is not None:
+            user.short_name = short_name
+        await self._write_own(admin_pb2.AdminMessage(set_owner=user))
+        with self._verifying():
+            stored = (await self._request_own(request, "get_owner_response")).get_owner_response
+        assert self._connected_node_info is not None  # noqa: S101  # the node just answered
+        node_id = self._connected_node_info.my_node_num
+        # the node does not announce the change to its own client, so mirror it in the local node database
+        # the flags the message also sets are absent from the stored user while they are off
+        flags = ("isLicensed", "isUnmessagable")
+        user_now = self._node_database.get(node_id, {}).get("user", {})
+        known = {name: value for name, value in user_now.items() if name not in flags}
+        await self._node_database_update(node_id, user={**known, **json_format.MessageToDict(stored)})
+        if (stored.long_name, stored.short_name) != (user.long_name, user.short_name):
+            msg = f'The node did not store the names as requested, it is now "{stored.long_name}" ({stored.short_name})'
+            raise MeshInterfaceRequestError(msg)
 
     async def _write_remote_channel(
         self, channel: channel_pb2.Channel, node: int, admin_message: admin_pb2.AdminMessage

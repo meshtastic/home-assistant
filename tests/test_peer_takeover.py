@@ -9,15 +9,17 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from google.protobuf import json_format
+from homeassistant.helpers import entity_registry as er
 
 from custom_components.meshtastic.aiomeshtastic import MeshInterface
 from custom_components.meshtastic.aiomeshtastic.protobuf import mesh_pb2, portnums_pb2, telemetry_pb2
 from custom_components.meshtastic.api import EVENT_MESHTASTIC_API_NODE_UPDATED, EVENT_MESHTASTIC_API_PACKET
+from custom_components.meshtastic.const import DOMAIN
 
 from .conftest import GATEWAY_NUM, PEER_NUM
 from .test_interface_reboot import FakeRadio, announcement_packet, node_packet, position_packet, settle
@@ -393,4 +395,89 @@ async def test_staged_announcements_in_the_same_second_keep_receipts_per_key(
         node = coordinator.data[PEER_NUM]
         assert node["user"]["longName"] == final_name
         assert node["lastHeard"] == heard_at
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+def _entity_state(hass: HomeAssistant, domain: str, unique_id: str) -> Any:
+    entity_id = er.async_get(hass).async_get_entity_id(domain, DOMAIN, unique_id)
+    assert entity_id is not None, unique_id
+    state = hass.states.get(entity_id)
+    assert state is not None, entity_id
+    return state
+
+
+@pytest.mark.parametrize("scenario", ["startup", "reconnect"])
+@pytest.mark.parametrize("full_record", [False, True], ids=["announcement", "full record"])
+@pytest.mark.parametrize("final_key", [NEW_KEY, OLD_KEY], ids=["replacement", "same key"])
+async def test_coordinator_learns_the_reading_owner_when_the_last_update_omits_the_key(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    *,
+    scenario: str,
+    full_record: bool,
+    final_key: bytes,
+) -> None:
+    """
+    The coordinator's first sight of a peer can be a keyless record.
+
+    The interface still knows who supplied the retained readings; that
+    owner must reach the coordinator on initial setup and on reconnect,
+    without the removed key reappearing in the advertised record, so a
+    replacement does not inherit the readings until the next refresh.
+    """
+    radio = FakeRadio()
+    my_info = mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM))
+    gateway = node_packet(GATEWAY_NUM, "Gateway")
+    # A loads with its key and readings, then its last update before the
+    # coordinator refresh omits the key and keeps the readings
+    peer_stream = [old_peer(), announcement_packet(PEER_NUM, "Old peer", 2000)]
+    if scenario == "startup":
+        radio.config_stream_packets = [[my_info, gateway, *peer_stream]]
+    else:
+        radio.config_stream_packets = [[my_info, gateway]]
+    with (
+        patch("custom_components.meshtastic.api.AioTcpConnection", return_value=radio),
+        patch("custom_components.meshtastic.fetch_meshtastic_hardware_names", AsyncMock(return_value={})),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        coordinator = entry.runtime_data.coordinator
+        if scenario == "reconnect":
+            radio.config_stream_packets = [[my_info, gateway, *peer_stream]]
+            await entry.runtime_data.client._interface._reconnect_while_running(force=True)
+            await settle()
+            await hass.async_block_till_done()
+
+        node = coordinator.data[PEER_NUM]
+        assert "publicKey" not in node["user"]
+        assert node["deviceMetrics"] == {"batteryLevel": 88, "voltage": 4.1}
+        assert node["position"]["latitudeI"] == 481_370_000
+
+        heard_at = int(time.time())
+        if full_record:
+            final = node_packet(PEER_NUM, "Final peer", final_key)
+            final.node_info.last_heard = heard_at
+        else:
+            final = announcement_packet(PEER_NUM, "Final peer", heard_at, final_key)
+        radio.receive(final)
+        await settle()
+        await hass.async_block_till_done()
+
+        # checked immediately, before any manual refresh
+        node = coordinator.data[PEER_NUM]
+        assert node["user"]["publicKey"] == base64.b64encode(final_key).decode()
+        tracker = _entity_state(hass, "device_tracker", f"{entry.entry_id}_device_tracker_{PEER_NUM}_node_position")
+        battery = _entity_state(hass, "sensor", f"{entry.entry_id}_sensor_{PEER_NUM}_device_battery_level")
+        voltage = _entity_state(hass, "sensor", f"{entry.entry_id}_sensor_{PEER_NUM}_device_voltage")
+        if final_key == NEW_KEY:
+            assert not {*READINGS} & node.keys()
+            assert tracker.attributes.get("latitude") is None
+            assert battery.state in ("unknown", "unavailable")
+            assert voltage.state in ("unknown", "unavailable")
+        else:
+            assert node["deviceMetrics"] == {"batteryLevel": 88, "voltage": 4.1}
+            assert node["position"]["latitudeI"] == 481_370_000
+            assert tracker.attributes["latitude"] == pytest.approx(48.137)
+            assert battery.state == "88"
+            assert voltage.state == "4.1"
         assert await hass.config_entries.async_unload(entry.entry_id)

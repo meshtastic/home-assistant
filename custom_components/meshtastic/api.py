@@ -387,6 +387,10 @@ class MeshtasticApiClient:
         """Return one node of ``get_nodes_view`` without going through the others; empty if the node is not known."""
         return MappingProxyType(self._interface.nodes().get(node_id, {}))
 
+    def get_peer_reading_owners(self) -> Mapping[int, str]:
+        """Return the last known key that supplied each peer's retained readings, by node number."""
+        return self._interface.peer_reading_owners()
+
     def _sender_names(self, node_id: int | None) -> tuple[str | None, str | None]:
         """
         Return the sender's (short name, long name) from the node DB, for message events.
@@ -1078,6 +1082,17 @@ class MeshtasticApiClient:
         """Let the gateway ignore a node, or stop ignoring it."""
         try:
             await self._interface.set_ignored_node(node, ignored=ignored)
+        except MeshtasticError as e:
+            raise self._request_failed(e) from e
+
+    @property
+    def max_long_name_bytes(self) -> int:
+        return self._interface.max_long_name_bytes()
+
+    async def async_set_names(self, *, long_name: str | None = None, short_name: str | None = None) -> None:
+        """Rename the gateway's node; a name left out stays."""
+        try:
+            await self._interface.write_names(long_name=long_name, short_name=short_name)
         except MeshtasticError as e:
             raise self._request_failed(e) from e
 

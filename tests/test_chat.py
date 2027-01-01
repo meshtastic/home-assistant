@@ -15,8 +15,10 @@ import probatio as vol
 import pytest
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import storage
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.storage import Store
+from homeassistant.util.file import WriteError
 from pytest_homeassistant.common import MockConfigEntry, async_capture_events
 
 from custom_components.meshtastic.aiomeshtastic.connection import ClientApiConnection
@@ -38,6 +40,7 @@ from custom_components.meshtastic.api import (
 from custom_components.meshtastic.chat import (
     DATA_CHAT,
     DATA_CHAT_FINGERPRINT_SECRET,
+    DATA_CHAT_FINGERPRINT_SECRET_UNSAVED,
     SIGNAL_CHAT_UPDATE,
     MeshtasticChat,
     MessageStatus,
@@ -249,8 +252,16 @@ class FakeClient:
             },
         }
 
+    def get_peer_reading_owners(self) -> dict[int, str]:
+        return {ANNA: "abc"}
+
     async def async_get_node_local_config(self) -> dict[str, Any]:
         return {"lora": {"region": "EU_868", "modemPreset": "LONG_FAST", "hopLimit": self.hop_limit}}
+
+    max_long_name_bytes = 39
+
+    def get_own_node(self) -> dict[str, Any]:
+        return {}
 
     async def async_get_node_module_config(self) -> dict[str, Any]:
         return {"mqtt": {"enabled": True, "address": "mqtt.example.org"}, "storeForward": {"enabled": False}}
@@ -302,7 +313,9 @@ def _make_entry(hass: HomeAssistant, client: FakeClient, **chat_options: Any) ->
     entry.add_to_hass(hass)
     entry.runtime_data = SimpleNamespace(
         client=client,
-        coordinator=SimpleNamespace(gateway_available=True, async_add_listener=lambda _listener: lambda: None),
+        coordinator=SimpleNamespace(
+            gateway_available=True, link_generation=0, async_add_listener=lambda _listener: lambda: None
+        ),
         gateway_node={"num": GATEWAY, "user": {"id": "!00004904", "longName": "Home Gateway", "shortName": "4904"}},
     )
     return entry
@@ -1330,6 +1343,43 @@ async def test_fingerprints_use_a_private_value_of_the_installation(
     await async_unload_chat(hass, entry)
 
 
+async def test_a_failed_first_fingerprint_write_is_retried_on_reload(
+    hass: HomeAssistant, hass_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient first-write failure must not change an unchanged channel's fingerprint after a restart."""
+    entry = _make_entry(hass, FakeClient())
+
+    async def fingerprints() -> list[str]:
+        chat = await async_setup_chat(hass, entry)
+        return [channel["fingerprint"] for channel in (await chat.async_targets())["channels"]]
+
+    original_write = storage._FileStoreIO.async_write
+
+    async def failing_write(self: storage._FileStoreIO, mode: str, json_data: str | bytes) -> None:
+        if self._key == CHAT_FINGERPRINT_STORAGE_KEY:
+            msg = "disk"
+            raise WriteError(msg)
+        await original_write(self, mode, json_data)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(storage._FileStoreIO, "async_write", failing_write)
+        first = await fingerprints()
+        assert CHAT_FINGERPRINT_STORAGE_KEY not in hass_storage
+
+        await async_unload_chat(hass, entry)  # still failing: the same value is kept, not a new one
+        assert await fingerprints() == first
+        assert CHAT_FINGERPRINT_STORAGE_KEY not in hass_storage
+
+    await async_unload_chat(hass, entry)  # storage has recovered; reloading the gateway retries the save
+    assert await fingerprints() == first
+    assert hass_storage[CHAT_FINGERPRINT_STORAGE_KEY]["data"]["secret"]
+    assert DATA_CHAT_FINGERPRINT_SECRET_UNSAVED not in hass.data
+
+    del hass.data[DATA_CHAT_FINGERPRINT_SECRET]  # as after a restart
+    assert await fingerprints() == first
+    await async_unload_chat(hass, entry)
+
+
 async def test_gateways_set_up_together_share_the_private_value(
     hass: HomeAssistant, hass_storage: dict[str, Any]
 ) -> None:
@@ -1621,6 +1671,8 @@ async def test_gateway_details_and_map(hass: HomeAssistant, chat_setup: ChatSetu
     assert details["is_gateway"] is True
     assert details["gateway_info"] == {
         "firmware_version": "2.7.26.abcdef",
+        "long_name_max_bytes": 39,
+        "short_name_max_bytes": 4,
         "hw_model": "HELTEC_V3",
         "role": "CLIENT",
         "region": "EU_868",
@@ -1776,6 +1828,57 @@ async def test_a_requested_hop_limit_is_used_for_that_message_only(requested: in
 
     await interface.send_text_message("hi again")
     assert sent[-1].hop_limit == 3
+
+
+async def test_older_messages_are_found_after_the_clock_was_set_back(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    entry = _make_entry(hass, FakeClient())
+    chat = await async_setup_chat(hass, entry)
+    times = [500, 501, 502, 100, 101]
+    chat._conversations["channel:1"] = [{"id": f"m{i}", "ts": ts, "text": str(i)} for i, ts in enumerate(times)]
+    ws = await hass_ws_client(hass)
+
+    async def page(**which: Any) -> list[str]:
+        await ws.send_json_auto_id(
+            {
+                "type": "meshtastic/chat/history",
+                "entry_id": entry.entry_id,
+                "conversation": "channel:1",
+                "limit": 2,
+                **which,
+            }
+        )
+        return [m["id"] for m in (await ws.receive_json())["result"]]
+
+    assert await page() == ["m3", "m4"]
+    assert await page(before_id="m3") == ["m1", "m2"]
+    assert await page(before_id="m1") == ["m0"]
+    assert await page(before_id="m0") == []
+    assert await page(before_id="trimmed") == []
+    # a panel from before this asks by time
+    assert await page(before=101) == ["m3"]
+    await async_unload_chat(hass, entry)
+
+
+async def test_panels_hear_of_a_restart_too_short_to_be_unavailable(hass: HomeAssistant) -> None:
+    """The node can have other settings afterwards, which an open panel has to read again."""
+    entry = _make_entry(hass, FakeClient())
+    chat = await async_setup_chat(hass, entry)
+    updates: list[dict[str, Any]] = []
+    unsubscribe = async_dispatcher_connect(hass, SIGNAL_CHAT_UPDATE, updates.append)
+
+    chat._on_coordinator_update()  # node data only
+    await hass.async_block_till_done()
+    assert updates == []
+
+    entry.runtime_data.coordinator.link_generation += 1
+    chat._on_coordinator_update()
+    chat._on_coordinator_update()
+    await hass.async_block_till_done()
+    assert updates == [{"entry_id": entry.entry_id, "kind": "gateway", "available": True}]
+    unsubscribe()
+    await async_unload_chat(hass, entry)
 
 
 async def test_reply_is_sent_with_the_packet_id_and_kept_with_the_quote(

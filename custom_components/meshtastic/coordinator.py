@@ -163,12 +163,19 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         """Whether the gateway link is up, or down for less than the grace period."""
         return not self._link_lost
 
+    @property
+    def link_generation(self) -> int:
+        """How often the gateway came back, also from an outage shorter than the grace period such as a restart."""
+        return self._link_generation
+
     @callback
     def async_connection_state_changed(self, state: ConnectionState) -> None:
         if state == ConnectionState.CONNECTED:
             was_down = self._link_down
             self._link_down = False
             self._cancel_link_grace_timer()
+            if was_down:
+                self._link_generation += 1
             if self._link_lost:
                 self._link_lost = False
                 self.async_update_listeners()
@@ -176,7 +183,6 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
                 # a restart after a radio reboot clears and rebuilds the node DB even when it answers
                 # inside the grace period, so the pre-drop data is stale either way; refresh it in one
                 # go instead of waiting for the hourly poll (events for nodes it does not hold are dropped)
-                self._link_generation += 1
                 self.hass.async_create_background_task(
                     self._async_recover_gateway(self._link_generation), name="meshtastic gateway recover"
                 )
@@ -577,10 +583,21 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
                 for node_num, node_info in node_infos.items()
                 if node_num in filter_node_nums
             }
+            # carry the interface's known reading owners in with the
+            # records: on initial setup and on reconnect the last update
+            # before this refresh can omit the key, so the advertised
+            # record alone would leave the retained readings ownerless
+            # for a replacement to inherit. The interface's owner wins;
+            # where it knows none, an owner learned earlier stands, and
+            # the removed key is never put back into the record
+            interface_owners = self.config_entry.runtime_data.client.get_peer_reading_owners()
             for node_num, node_info in data.items():
                 self._preserve_last_heard(node_num, (self.data or {}).get(node_num), node_info)
                 self._apply_pending_receipt(node_num, node_info)
-                self._note_reading_owner(node_num, node_info)
+                if owner := interface_owners.get(node_num):
+                    self._peer_reading_owners[node_num] = owner
+                else:
+                    self._note_reading_owner(node_num, node_info)
         except MeshtasticApiClientError as exception:
             raise UpdateFailed(exception) from exception
 
