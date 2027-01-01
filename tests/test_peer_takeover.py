@@ -481,3 +481,51 @@ async def test_coordinator_learns_the_reading_owner_when_the_last_update_omits_t
             assert battery.state == "88"
             assert voltage.state == "4.1"
         assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_a_keyless_final_record_for_a_replacement_does_not_inherit_the_old_peer(
+    hass: HomeAssistant, entry: MockConfigEntry
+) -> None:
+    """
+    A replacement's final record can omit its key.
+
+    A reconnect replay applies B's keyed record, then a keyless update
+    for B, while the coordinator still holds A. The interface clears
+    A's readings and records B as owner, but publishes a keyless
+    record; the coordinator must use that owner for the merge and for
+    lastHeard, not treat B as A.
+    """
+    radio = FakeRadio()
+    my_info = mesh_pb2.FromRadio(my_info=mesh_pb2.MyNodeInfo(my_node_num=GATEWAY_NUM))
+    gateway = node_packet(GATEWAY_NUM, "Gateway")
+    old = old_peer()
+    old.node_info.last_heard = int(time.time())
+    radio.config_stream_packets = [[my_info, gateway, old]]
+    with (
+        patch("custom_components.meshtastic.api.AioTcpConnection", return_value=radio),
+        patch("custom_components.meshtastic.fetch_meshtastic_hardware_names", AsyncMock(return_value={})),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        coordinator = entry.runtime_data.coordinator
+        assert coordinator.data[PEER_NUM]["deviceMetrics"] == {"batteryLevel": 88, "voltage": 4.1}
+        old_heard = coordinator.data[PEER_NUM]["lastHeard"]
+
+        replacement = node_packet(PEER_NUM, "New peer", NEW_KEY)
+        replacement.node_info.last_heard = 2000
+        radio.config_stream_packets = [[my_info, gateway, replacement, announcement_packet(PEER_NUM, "New peer", 2000)]]
+        await entry.runtime_data.client._interface._reconnect_while_running(force=True)
+        await settle()
+        await hass.async_block_till_done()
+
+        node = coordinator.data[PEER_NUM]
+        assert "publicKey" not in node["user"]
+        assert not {*READINGS} & node.keys()
+        assert node.get("snr") is None
+        assert node["lastHeard"] == 2000
+        assert node["lastHeard"] < old_heard
+        tracker = _entity_state(hass, "device_tracker", f"{entry.entry_id}_device_tracker_{PEER_NUM}_node_position")
+        battery = _entity_state(hass, "sensor", f"{entry.entry_id}_sensor_{PEER_NUM}_device_battery_level")
+        assert tracker.attributes.get("latitude") is None
+        assert battery.state in ("unknown", "unavailable")
+        assert await hass.config_entries.async_unload(entry.entry_id)

@@ -270,28 +270,45 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         data[node_id]["lastHeard"] = heard_at
         return True
 
-    def _peer_replaced(self, node_id: int, existing: Mapping[str, Any] | None, incoming: Mapping[str, Any]) -> bool:
+    def _interface_reading_owner(self, node_id: int) -> str | None:
+        """Return the interface's known owner for the node's retained readings, if any."""
+        client = self.config_entry.runtime_data.client if self.config_entry else None
+        return client.get_peer_reading_owners().get(node_id) if client else None
+
+    def _peer_replaced(
+        self,
+        node_id: int,
+        existing: Mapping[str, Any] | None,
+        incoming: Mapping[str, Any],
+        incoming_key: str | None = None,
+    ) -> bool:
         """
         Return whether a different known key now stands at the existing peer's number.
 
         The existing peer is the retained readings' last known owner, not
         only the advertised key, so a keyless update in between does not
-        make its readings ownerless for the replacement to inherit.
+        make its readings ownerless for the replacement to inherit. The
+        incoming peer is likewise its interface-known owner when its
+        final record omits the key, falling back to the advertised key.
         """
         old_key = self._peer_reading_owners.get(node_id) or (
             existing.get("user", {}).get("publicKey") if existing else None
         )
-        new_key = incoming.get("user", {}).get("publicKey")
+        new_key = incoming_key or incoming.get("user", {}).get("publicKey")
         return bool(old_key and new_key and old_key != new_key)
 
-    def _note_reading_owner(self, node_id: int, node: Mapping[str, Any]) -> None:
-        """Record a known advertised key as its readings' owner; a keyless record leaves the owner standing."""
-        key = node.get("user", {}).get("publicKey")
+    def _note_reading_owner(self, node_id: int, node: Mapping[str, Any], owner: str | None = None) -> None:
+        """Record a known owner key; a keyless record with no known owner leaves the owner standing."""
+        key = owner or node.get("user", {}).get("publicKey")
         if key:
             self._peer_reading_owners[node_id] = key
 
     def _preserve_last_heard(
-        self, node_id: int, existing: Mapping[str, Any] | None, incoming: MutableMapping[str, Any]
+        self,
+        node_id: int,
+        existing: Mapping[str, Any] | None,
+        incoming: MutableMapping[str, Any],
+        incoming_key: str | None = None,
     ) -> None:
         """
         Keep the newest lastHeard when a snapshot replaces node data.
@@ -306,7 +323,7 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         now = int(time.time())
         if (incoming.get("lastHeard") or 0) > now:
             incoming["lastHeard"] = now
-        if not existing or self._peer_replaced(node_id, existing, incoming):
+        if not existing or self._peer_replaced(node_id, existing, incoming, incoming_key):
             return
         known = min(existing.get("lastHeard") or 0, now)
         if known > (incoming.get("lastHeard") or 0):
@@ -439,14 +456,18 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
     async def _api_node_updated(self, node_id: int, node_data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
         # a selected node rejoining after a reboot starts from its announcement
         existing = self.data.get(node_id, {})
+        # the interface knows who owns the retained readings even when
+        # the replacement's final record omits its key; that owner, not
+        # only the advertised key, decides whether this is a replacement
+        owner = self._interface_reading_owner(node_id)
         # a replacement peer starts from what it supplied, not the old record
         merged = {
-            **({} if self._peer_replaced(node_id, existing, node_data) else existing),
+            **({} if self._peer_replaced(node_id, existing, node_data, owner) else existing),
             **node_data,
             **self._stored_marks(node_id),
         }
-        self._preserve_last_heard(node_id, existing, merged)
-        self._note_reading_owner(node_id, merged)
+        self._preserve_last_heard(node_id, existing, merged, owner)
+        self._note_reading_owner(node_id, merged, owner)
         self._apply_pending_receipt(node_id, merged, authoritative=True)
         self._keep_placeholder_user(node_id, merged)
         if self.data.get(node_id) != merged:
@@ -550,8 +571,9 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         if node_id is None or node_id not in self.data:
             return
 
-        self._preserve_last_heard(node_id, self.data[node_id], event_data)
-        self._note_reading_owner(node_id, event_data)
+        owner = self._interface_reading_owner(node_id)
+        self._preserve_last_heard(node_id, self.data[node_id], event_data, owner)
+        self._note_reading_owner(node_id, event_data, owner)
         if self.data[node_id] != event_data:
             data = deepcopy(self.data)
             data[node_id] = event_data
@@ -592,12 +614,10 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             # the removed key is never put back into the record
             interface_owners = self.config_entry.runtime_data.client.get_peer_reading_owners()
             for node_num, node_info in data.items():
-                self._preserve_last_heard(node_num, (self.data or {}).get(node_num), node_info)
+                owner = interface_owners.get(node_num)
+                self._preserve_last_heard(node_num, (self.data or {}).get(node_num), node_info, owner)
                 self._apply_pending_receipt(node_num, node_info)
-                if owner := interface_owners.get(node_num):
-                    self._peer_reading_owners[node_num] = owner
-                else:
-                    self._note_reading_owner(node_num, node_info)
+                self._note_reading_owner(node_num, node_info, owner)
         except MeshtasticApiClientError as exception:
             raise UpdateFailed(exception) from exception
 
