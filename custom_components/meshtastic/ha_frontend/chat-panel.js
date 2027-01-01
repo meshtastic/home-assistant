@@ -1058,8 +1058,11 @@ class MeshtasticChatPanel extends HTMLElement {
   }
 
   _isThreadVisible() {
-    if (this._mapView || !this.isConnected) return false;
-    return !this._narrow || (this._showThread && !this._details);
+    return this.isConnected && this._isThreadInLayout();
+  }
+
+  _isThreadInLayout() {
+    return !this._mapView && (!this._narrow || (this._showThread && !this._details));
   }
 
   _language() {
@@ -2038,10 +2041,10 @@ class MeshtasticChatPanel extends HTMLElement {
     return error;
   }
 
-  // the error line of a pane that is visible now
+  // the error line of a pane that is visible now, or once the panel is shown again
   _errorTarget() {
     if (this._details && this._detailsErrorEl) return this._detailsErrorEl;
-    if (this._isThreadVisible()) return this._errorEl;
+    if (this._isThreadInLayout()) return this._errorEl;
     // without the conversation there is the list, except on phones while the map is open
     return this._narrow && this._mapView ? this._mapErrorEl : this._listErrorEl;
   }
@@ -2050,12 +2053,14 @@ class MeshtasticChatPanel extends HTMLElement {
   // own error, but not one that was moved there. When nobody did anything, as after a reconnect, they keep both.
   _moveError({ keepError = false } = {}) {
     const error = this._shownError;
-    if (!error || error.el.hidden || (!error.el.isConnected && !error.isMoved && !keepError)) return;
+    if (!error || error.el.hidden) return;
+    const isInPanel = this.shadowRoot.contains(error.el); // not when its details were drawn again
+    if (!isInPanel && !error.isMoved && !keepError) return;
     const target = this._errorTarget();
     if (target === error.el) return;
     target.textContent = error.el.textContent;
     target.hidden = false;
-    if (error.el.isConnected) error.isMoved = true; // it comes from another pane, not from the same one drawn again
+    if (isInPanel) error.isMoved = true; // it comes from another pane
     error.el.hidden = true;
     error.el = target;
   }
