@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import hashlib
 import math
 import secrets
@@ -61,6 +62,7 @@ from .const import (
     CHAT_MAX_TEXT_BYTES,
     CHAT_POSITION_PRECISION_FULL,
     CHAT_REPLY_PREVIEW_CHARS,
+    CHAT_SETTINGS_TIMEOUT,
     CHAT_STORAGE_SAVE_DELAY,
     CHAT_STORAGE_VERSION,
     CHAT_TARGETS_TIMEOUT,
@@ -87,7 +89,7 @@ from .entity import GatewayChannelEntity, GatewayDirectMessageEntity
 from .field_metadata import node_role
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import AsyncIterator, Mapping
 
     from homeassistant.auth.models import User
     from homeassistant.config_entries import ConfigEntry
@@ -284,6 +286,7 @@ def _position_summary(position: Mapping[str, Any], origin: Mapping[str, Any]) ->
 
 NODE_REQUEST_TELEMETRY = "telemetry"
 NODE_REQUEST_POSITION = "position"
+CHAT_SHORT_NAME_MAX_BYTES = 4  # User.short_name, max_size:5 with its terminator
 NODE_REQUEST_TRACEROUTE = "traceroute"
 NODE_REQUESTS = (NODE_REQUEST_TELEMETRY, NODE_REQUEST_POSITION, NODE_REQUEST_TRACEROUTE)
 
@@ -358,10 +361,35 @@ class MeshtasticChat:
         )
         self._unsubscribe: CALLBACK_TYPE | None = None
         self._unsubscribe_coordinator: CALLBACK_TYPE | None = None
+        self._gateway_user: Mapping[str, Any] = {}
         self._gateway_available = True
+        self._link_generation = 0
         self._pending: set[asyncio.Task] = set()
         # held while a channel is checked and written, so a change cannot pass the check of one still being written
         self.channel_lock = asyncio.Lock()
+        self._settings_lock = asyncio.Lock()
+        self._settings_limits: set[asyncio.Timeout] = set()
+
+    @contextlib.asynccontextmanager
+    async def settings_change(self) -> AsyncIterator[None]:
+        """
+        Change the gateway's settings one request at a time, giving up on a gateway that does not come back.
+
+        Unloading the entry gives up too, as the answer cannot arrive over the connection it closes.
+        """
+        try:
+            async with asyncio.timeout(CHAT_SETTINGS_TIMEOUT) as limit:
+                self._settings_limits.add(limit)
+                try:
+                    async with self._settings_lock:
+                        yield
+                finally:
+                    self._settings_limits.discard(limit)
+        except TimeoutError as e:
+            if not limit.expired():
+                raise
+            msg = "The gateway did not answer in time. The change may still have been made."
+            raise TimeoutError(msg) from e
 
     @property
     def requires_admin(self) -> bool:
@@ -391,6 +419,12 @@ class MeshtasticChat:
     def gateway_node(self) -> Mapping[str, Any]:
         return self.entry.runtime_data.gateway_node or {}
 
+    def gateway_user(self) -> Mapping[str, Any]:
+        """Return the names of the connected node, while it restarts the last known ones instead of those from setup."""
+        if user := self.entry.runtime_data.client.get_own_node().get("user"):
+            self._gateway_user = user
+        return self._gateway_user or self.gateway_node.get("user", {})
+
     @property
     def gateway_id(self) -> int | None:
         return self.gateway_node.get("num")
@@ -411,6 +445,7 @@ class MeshtasticChat:
                         message["status"] = MessageStatus.NO_ACK
         self._unsubscribe = self.hass.bus.async_listen(EVENT_MESHTASTIC_API_TEXT_MESSAGE, self._on_text_message)
         self._gateway_available = self.gateway_available
+        self._link_generation = self.entry.runtime_data.coordinator.link_generation
         self._unsubscribe_coordinator = self.entry.runtime_data.coordinator.async_add_listener(
             self._on_coordinator_update
         )
@@ -422,6 +457,9 @@ class MeshtasticChat:
         if self._unsubscribe_coordinator:
             self._unsubscribe_coordinator()
             self._unsubscribe_coordinator = None
+        for limit in self._settings_limits:
+            if not limit.expired():
+                limit.reschedule(self.hass.loop.time())
         for task in list(self._pending):
             task.cancel()
         if self._pending:
@@ -472,10 +510,16 @@ class MeshtasticChat:
 
     @callback
     def _on_coordinator_update(self) -> None:
-        """Tell open panels when the gateway goes or returns; most coordinator updates are node data."""
-        if self.gateway_available == self._gateway_available:
+        """
+        Tell open panels when the gateway goes or returns; most coordinator updates are node data.
+
+        It also returns from a restart that was too short to count as unavailable, possibly with other settings.
+        """
+        link_generation = self.entry.runtime_data.coordinator.link_generation
+        if (self.gateway_available, link_generation) == (self._gateway_available, self._link_generation):
             return
         self._gateway_available = self.gateway_available
+        self._link_generation = link_generation
         self.publish_gateway()
 
     @callback
@@ -755,6 +799,8 @@ class MeshtasticChat:
         channels = [c for c in await client.async_get_channels() if c.get("role") != CHAT_CHANNEL_ROLE_DISABLED]
         return {
             "firmware_version": metadata.get("firmwareVersion"),
+            "long_name_max_bytes": client.max_long_name_bytes,
+            "short_name_max_bytes": CHAT_SHORT_NAME_MAX_BYTES,
             "hw_model": metadata.get("hwModel"),
             "role": metadata.get("role") or local_config.get("device", {}).get("role"),
             "region": lora.get("region"),
@@ -838,6 +884,29 @@ class MeshtasticChat:
             msg = f"Unknown node {node_id}"
             raise vol.Invalid(msg)
         await client.async_set_ignored(node_id, ignored=ignored)
+
+    async def async_set_names(
+        self, *, long_name: str | None = None, short_name: str | None = None, user: User | None = None
+    ) -> None:
+        """Rename the connected node, within the limits its firmware keeps."""
+        client = self.entry.runtime_data.client
+        names: dict[str, str] = {}
+        for field, name, limit in (
+            ("long_name", long_name, client.max_long_name_bytes),
+            ("short_name", short_name, CHAT_SHORT_NAME_MAX_BYTES),
+        ):
+            if name is None:
+                continue
+            names[field] = name.strip()
+            if not 0 < len(names[field].encode("utf-8")) <= limit:
+                msg = f"The {field.replace('_', ' ')} must have 1 to {limit} bytes"
+                raise vol.Invalid(msg)
+        if not names:
+            msg = "No name to change"
+            raise vol.Invalid(msg)
+        await client.async_set_names(**names)
+        self.gateway_user()  # the node restarts now, remember the new names for that time
+        _LOGGER.info("Node names changed by %s: %s", user.name if user else "unknown", names)
 
     def node_activity(self, node_id: int) -> dict[str, Any]:
         """Count the stored messages from a node, in its direct messages and on the channels."""
@@ -1333,6 +1402,7 @@ def _async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_chat_channel)
     websocket_api.async_register_command(hass, websocket_chat_channel_set)
     websocket_api.async_register_command(hass, websocket_chat_map)
+    websocket_api.async_register_command(hass, websocket_chat_gateway_names)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "meshtastic/chat/gateways"})
@@ -1352,7 +1422,7 @@ async def websocket_chat_gateways(
             targets_loaded = False
         if entry_id not in hass.data[DATA_CHAT]:
             continue
-        user = chat.gateway_node.get("user", {})
+        user = chat.gateway_user()
         result.append(
             {
                 "entry_id": entry_id,
@@ -1370,6 +1440,7 @@ async def websocket_chat_gateways(
                 "can_clear": connection.user.is_admin,
                 "can_favorite": connection.user.is_admin,
                 "can_ignore": connection.user.is_admin,
+                "can_edit_settings": connection.user.is_admin,
                 "can_manage_channels": chat.can_manage_channels(connection.user),
                 "conversations": chat.summaries(),
                 "history_size": chat.history_size,
@@ -1675,3 +1746,34 @@ async def websocket_chat_map(
         connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
         return
     connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "meshtastic/chat/gateway/names",
+        vol.Required("entry_id"): str,
+        vol.Optional("long_name"): vol.All(str, vol.Length(max=100)),
+        vol.Optional("short_name"): vol.All(str, vol.Length(max=100)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_chat_gateway_names(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    if (chat := _get_chat(hass, connection, msg)) is None:
+        return
+    try:
+        async with chat.settings_change():
+            await chat.async_set_names(
+                long_name=msg.get("long_name"),
+                short_name=msg.get("short_name"),
+                user=connection.user,
+            )
+    except vol.Invalid as e:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
+        return
+    except _REQUEST_ERRORS as e:
+        connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
+        return
+    connection.send_result(msg["id"])

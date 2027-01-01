@@ -484,6 +484,7 @@ textarea {
 }
 .details-title { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .details .error { margin: 8px 16px 0; }
+.details .settings-form .error { margin: 8px 0 0; }
 .details-body { flex: 1; overflow-y: auto; padding: 0 16px 24px; }
 .details h3 {
   margin: 20px 0 6px;
@@ -617,10 +618,11 @@ button.author:focus-visible { outline: 2px solid var(--primary-color); border-ra
   --mdc-icon-size: 18px;
 }
 .h2-action:hover { background: var(--secondary-background-color); }
-.channel-form { display: flex; flex-direction: column; gap: 10px; }
-.channel-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--secondary-text-color); }
-.channel-form label.check { flex-direction: row; align-items: center; gap: 8px; color: var(--primary-text-color); font-size: 14px; }
-.channel-form input[type=text], .channel-form input:not([type]), .channel-form select {
+.edit-form, .edit-form fieldset { display: flex; flex-direction: column; gap: 10px; }
+.edit-form fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.edit-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--secondary-text-color); }
+.edit-form label.check { flex-direction: row; align-items: center; gap: 8px; color: var(--primary-text-color); font-size: 14px; }
+.edit-form input[type=text], .edit-form input:not([type]), .edit-form select {
   padding: 8px 10px;
   border-radius: 8px;
   border: 1px solid var(--divider-color);
@@ -630,8 +632,8 @@ button.author:focus-visible { outline: 2px solid var(--primary-color); border-ra
   font-size: 14px;
   min-width: 0;
 }
-.channel-form input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--primary-color); }
-.channel-form .actions { margin-top: 4px; }
+.edit-form input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--primary-color); }
+.edit-form .actions { margin-top: 4px; }
 .chip-button.danger { color: var(--error-color, #db4437); }
 a.chip-button { text-decoration: none; color: inherit; }
 .qr { width: 180px; max-width: 100%; margin: 8px auto; padding: 8px; background: #fff; border-radius: 8px; }
