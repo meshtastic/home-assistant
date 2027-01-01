@@ -565,6 +565,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._partial = new Set(); // the same for those whose newest messages are up to date, but not all older ones
     this._subscription = null; // tells the live updates of this subscription from those of an earlier one
     this._arrived = null; // id -> subscription of the messages received while one is being sent
+    this._shownError = null; // what the last _showError returned
     this._unconfirmed = new Map(); // `${entryId}|${conversation}` -> the message whose sending lost the connection
     this._reloads = new Map(); // `${entryId}|${conversation}` -> updates received during its latest reload
     this._filter = "";
@@ -1202,9 +1203,9 @@ class MeshtasticChatPanel extends HTMLElement {
       if (cached && stillOpen) this._renderMessages({ stickToBottom: true });
       this._clearSent(sending);
     } catch (err) {
-      this._showError(errorText(err));
+      const error = this._showError(errorText(err));
       if ((err?.error?.code ?? err?.code) === ERR_CONNECTION_LOST) {
-        this._unconfirmed.set(key, { ...sending, error: errorText(err) });
+        this._unconfirmed.set(key, { ...sending, error });
         this._settleUnconfirmed(key);
       }
       if (err && err.code === "channel_changed") this._loadGateways();
@@ -1243,8 +1244,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!later.some((m) => m.direction === "out" && m.text === lost.text && (m.sent_by ?? null) === user)) return;
     this._unconfirmed.delete(key);
     this._clearSent(lost);
-    // an error of something else stays
-    for (const el of [this._errorEl, this._listErrorEl, this._detailsErrorEl]) if (el?.textContent === lost.error) el.hidden = true;
+    if (this._shownError === lost.error) lost.error.el.hidden = true; // an error of something else stays
     this._updateComposer();
   }
 
@@ -1978,6 +1978,8 @@ class MeshtasticChatPanel extends HTMLElement {
     this._errorTimer = window.setTimeout(() => {
       target.hidden = true;
     }, 8000);
+    this._shownError = { el: target }; // one for each call, so an error can be told from a later one with the same text
+    return this._shownError;
   }
 
   // keep the text box of each conversation apart, so a message can't end up in another one
