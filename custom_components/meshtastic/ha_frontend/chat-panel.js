@@ -1204,7 +1204,7 @@ class MeshtasticChatPanel extends HTMLElement {
     } catch (err) {
       this._showError(errorText(err));
       if ((err?.error?.code ?? err?.code) === ERR_CONNECTION_LOST) {
-        this._unconfirmed.set(key, sending);
+        this._unconfirmed.set(key, { ...sending, error: errorText(err) });
         this._settleUnconfirmed(key);
       }
       if (err && err.code === "channel_changed") this._loadGateways();
@@ -1243,7 +1243,8 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!later.some((m) => m.direction === "out" && m.text === lost.text && (m.sent_by ?? null) === user)) return;
     this._unconfirmed.delete(key);
     this._clearSent(lost);
-    if (key === `${this._entryId}|${this._conversation}`) this._errorEl.hidden = this._listErrorEl.hidden = true;
+    // an error of something else stays
+    for (const el of [this._errorEl, this._listErrorEl, this._detailsErrorEl]) if (el?.textContent === lost.error) el.hidden = true;
     this._updateComposer();
   }
 
