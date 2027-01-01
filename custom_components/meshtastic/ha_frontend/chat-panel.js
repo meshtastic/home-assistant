@@ -63,6 +63,8 @@ const KEY_CHOICES = [
   ["custom", "Enter a key (base64)"],
 ];
 const KEY_CHOICE_BYTES = { random: 32, random128: 16, default: 1, none: 0 };
+// the key that the firmware uses for the one-byte key 1 (defaultpsk)
+const DEFAULT_KEY = "\xd4\xf1\xbb\x3a\x20\x29\x07\x59\xf0\xbc\xff\xab\xcf\x4e\x69\x01";
 // the emoji of the picker; a message is limited in bytes and these take 3 to 7 of them each
 const EMOJI_GROUPS = [
   ["Smileys", "😀 😃 😄 😁 😆 😅 😂 🤣 🙂 😉 😊 😇 😍 😘 😋 😎 🤔 😐 😴 😢 😭 😡 😱 🥶 🥵"],
@@ -1822,17 +1824,33 @@ class MeshtasticChatPanel extends HTMLElement {
       channel.uplink_enabled === fields.uplink_enabled &&
       channel.downlink_enabled === fields.downlink_enabled &&
       // since 2.8 it limits the precision of a public channel (MAX_POSITION_PRECISION_PUBLIC_KEY)
-      (bits === wantedBits || (channel.public && bits === MAX_PUBLIC_PRECISION_BITS && wantedBits > bits)) &&
+      (bits === wantedBits ||
+        ((channel.public || this._isPublicKey(fields)) && bits === MAX_PUBLIC_PRECISION_BITS && wantedBits > bits)) &&
       this._hasChosenKey(channel, fields)
     );
+  }
+
+  // whether a custom key is one that anyone has: none, a one-byte key, or the default key whatever its last byte
+  // (Channels::usesPublicKey)
+  _isPublicKey(fields) {
+    if (fields.key !== "custom") return false;
+    try {
+      const key = atob(fields.custom_key.trim());
+      return key.length <= 1 || (key.length === DEFAULT_KEY.length && key.slice(0, -1) === DEFAULT_KEY.slice(0, -1));
+    } catch (e) {
+      return false;
+    }
   }
 
   // only the length is known of a random key, which the backend chooses
   _hasChosenKey(channel, fields) {
     if (fields.key !== "custom") return channel.key_bytes === KEY_CHOICE_BYTES[fields.key];
     try {
-      const key = atob(fields.custom_key.trim());
-      if (channel.key_bytes !== key.length) return false;
+      const chosen = atob(fields.custom_key.trim());
+      // the firmware stores the full default key as its one-byte index (Channels::fixupChannel)
+      const keys = [DEFAULT_KEY, "\x01"].includes(chosen) ? [DEFAULT_KEY, "\x01"] : [chosen];
+      const key = keys.find(({ length }) => length === channel.key_bytes);
+      if (key === undefined) return false;
       const settings = atob(channel.settings_url.split("#")[1].replace(/-/g, "+").replace(/_/g, "/"));
       // the psk is field 2 of the ChannelSettings in the link, preceded by its length
       return !key || settings.includes(`\x12${String.fromCharCode(key.length)}${key}`);
