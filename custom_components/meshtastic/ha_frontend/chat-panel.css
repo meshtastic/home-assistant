@@ -175,6 +175,7 @@ button { font: inherit; color: inherit; }
   font: inherit;
 }
 .conversations { flex: 1; overflow-y: auto; padding-bottom: 12px; }
+.sidebar .error { margin-top: 8px; }
 .conversations h2 {
   font-variant-numeric: tabular-nums;
   padding-top: 12px;

@@ -1243,7 +1243,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!later.some((m) => m.direction === "out" && m.text === lost.text && (m.sent_by ?? null) === user)) return;
     this._unconfirmed.delete(key);
     this._clearSent(lost);
-    if (key === `${this._entryId}|${this._conversation}`) this._errorEl.hidden = true;
+    if (key === `${this._entryId}|${this._conversation}`) this._errorEl.hidden = this._listErrorEl.hidden = true;
     this._updateComposer();
   }
 
@@ -1966,7 +1966,11 @@ class MeshtasticChatPanel extends HTMLElement {
   }
 
   _showError(message) {
-    const target = this._details && this._detailsErrorEl ? this._detailsErrorEl : this._errorEl;
+    // the list stands alone on phones and next to the map, where the conversation is hidden
+    const main = this._isThreadVisible() ? this._errorEl : this._listErrorEl;
+    const target = this._details && this._detailsErrorEl ? this._detailsErrorEl : main;
+    // the timer below only hides the last one
+    for (const el of [this._errorEl, this._listErrorEl, this._detailsErrorEl]) if (el) el.hidden = true;
     target.textContent = message;
     target.hidden = false;
     window.clearTimeout(this._errorTimer);
@@ -2230,6 +2234,7 @@ class MeshtasticChatPanel extends HTMLElement {
             <input type="search" placeholder="Search channels and nodes" aria-label="Search channels and nodes" />
           </div>
           <nav class="conversations" aria-label="Conversations"></nav>
+          <div class="error" role="alert" hidden></div>
         </aside>
         <main class="thread">
           <header class="thread-header"></header>
@@ -2286,7 +2291,8 @@ class MeshtasticChatPanel extends HTMLElement {
     this._listEl = root.querySelector(".conversations");
     this._headerEl = root.querySelector(".thread-header");
     this._messagesEl = root.querySelector(".messages");
-    this._errorEl = root.querySelector(".error");
+    this._errorEl = root.querySelector(".thread .error");
+    this._listErrorEl = root.querySelector(".sidebar .error");
     this._detailsEl = root.querySelector(".details");
     this._fullMapEl = root.querySelector(".fullmap");
     this._detailsErrorEl = null;
