@@ -86,7 +86,7 @@ from .const import (
     MeshtasticDomainMessageLogEventData,
 )
 from .entity import GatewayChannelEntity, GatewayDirectMessageEntity
-from .field_metadata import node_role
+from .field_metadata import device_role_attributes, device_roles, node_role
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Mapping
@@ -762,7 +762,8 @@ class MeshtasticChat:
             "num": node_id,
             **_user_fields(node_id, user),
             "hw_model": user.get("hwModel"),
-            "role": node_role(user),
+            # one role for both sections: the config is what the node confirmed, its database entry can be older
+            "role": (gateway_info or {}).get("role") or node_role(user),
             "is_licensed": bool(user.get("isLicensed", False)),
             "has_public_key": bool(user.get("publicKey")),
             # the firmware reports its own node as a favorite to every client (PhoneAPI.cpp), nobody chose it
@@ -802,7 +803,9 @@ class MeshtasticChat:
             "long_name_max_bytes": client.max_long_name_bytes,
             "short_name_max_bytes": CHAT_SHORT_NAME_MAX_BYTES,
             "hw_model": metadata.get("hwModel"),
-            "role": metadata.get("role") or local_config.get("device", {}).get("role"),
+            # the metadata is from the connect, the config also has a change made since
+            "role": local_config.get("device", {}).get("role") or metadata.get("role"),
+            "roles": [{"value": role, **device_role_attributes(role)} for role in device_roles()],
             "region": lora.get("region"),
             "modem_preset": lora.get("modemPreset"),
             "hop_limit": lora.get("hopLimit"),
@@ -907,6 +910,14 @@ class MeshtasticChat:
         await client.async_set_names(**names)
         self.gateway_user()  # the node restarts now, remember the new names for that time
         _LOGGER.info("Node names changed by %s: %s", user.name if user else "unknown", names)
+
+    async def async_set_role(self, role: str, *, user: User | None = None) -> None:
+        """Change the role of the connected node, which restarts it."""
+        if role not in device_roles():
+            msg = f"The role {role} can't be chosen"
+            raise vol.Invalid(msg)
+        await self.entry.runtime_data.client.async_set_role(role)
+        _LOGGER.info("Role of the node changed to %s by %s", role, user.name if user else "unknown")
 
     def node_activity(self, node_id: int) -> dict[str, Any]:
         """Count the stored messages from a node, in its direct messages and on the channels."""
@@ -1403,6 +1414,7 @@ def _async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, websocket_chat_channel_set)
     websocket_api.async_register_command(hass, websocket_chat_map)
     websocket_api.async_register_command(hass, websocket_chat_gateway_names)
+    websocket_api.async_register_command(hass, websocket_chat_gateway_role)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "meshtastic/chat/gateways"})
@@ -1768,6 +1780,35 @@ async def websocket_chat_gateway_names(
             await chat.async_set_names(
                 long_name=msg.get("long_name"),
                 short_name=msg.get("short_name"),
+                user=connection.user,
+            )
+    except vol.Invalid as e:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(e))
+        return
+    except _REQUEST_ERRORS as e:
+        connection.send_error(msg["id"], websocket_api.ERR_UNKNOWN_ERROR, _error_text(e))
+        return
+    connection.send_result(msg["id"])
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "meshtastic/chat/gateway/role",
+        vol.Required("entry_id"): str,
+        vol.Required("role"): str,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def websocket_chat_gateway_role(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    if (chat := _get_chat(hass, connection, msg)) is None:
+        return
+    try:
+        async with chat.settings_change():
+            await chat.async_set_role(
+                msg["role"],
                 user=connection.user,
             )
     except vol.Invalid as e:
