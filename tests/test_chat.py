@@ -253,6 +253,9 @@ class FakeClient:
             },
         }
 
+    def get_peer_reading_owners(self) -> dict[int, str]:
+        return {ANNA: "abc"}
+
     async def async_get_node_local_config(self) -> dict[str, Any]:
         return {"lora": {"region": "EU_868", "modemPreset": "LONG_FAST", "hopLimit": self.hop_limit}}
 

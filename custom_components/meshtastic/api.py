@@ -395,6 +395,10 @@ class MeshtasticApiClient:
         """Return one node of ``get_nodes_view`` without going through the others; empty if the node is not known."""
         return MappingProxyType(self._interface.nodes().get(node_id, {}))
 
+    def get_peer_reading_owners(self) -> Mapping[int, str]:
+        """Return the last known key that supplied each peer's retained readings, by node number."""
+        return self._interface.peer_reading_owners()
+
     def _sender_names(self, node_id: int | None) -> tuple[str | None, str | None]:
         """
         Return the sender's (short name, long name) from the node DB, for message events.
