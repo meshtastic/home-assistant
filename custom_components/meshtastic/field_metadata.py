@@ -106,3 +106,9 @@ def device_role_attributes(role: str | None) -> dict[str, Any]:
     return {
         f"role_{key}": text for key, text in (("label", metadata.label), ("description", metadata.description)) if text
     }
+
+
+@cache
+def device_roles() -> tuple[str, ...]:
+    """Enum names of the roles a node can be given; the firmware replaces the deprecated ones."""
+    return tuple(value.name for value in _ROLE_ENUM.values if not value.GetOptions().deprecated)
