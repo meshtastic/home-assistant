@@ -175,6 +175,7 @@ button { font: inherit; color: inherit; }
   font: inherit;
 }
 .conversations { flex: 1; overflow-y: auto; padding-bottom: 12px; }
+.sidebar .error { margin-top: 8px; }
 .conversations h2 {
   font-variant-numeric: tabular-nums;
   padding-top: 12px;
@@ -251,9 +252,8 @@ button { font: inherit; color: inherit; }
 .ignore-mark[role=button]:hover, .ignore-mark[role=button]:focus-visible { opacity: 1; background: var(--secondary-background-color); outline: none; }
 .item:hover .star, .item:focus-within .star, .item:hover .ignore-mark, .item:focus-within .ignore-mark, .star.large { opacity: 1; }
 .star.large, .star.large[role=button] { --mdc-icon-size: 24px; padding: 8px; margin: 0; }
-/* a touch screen has no hover to reveal the star, and needs more than the icon to hit; there is little room next to the
-   name, so a node is ignored from its details there */
-@media (hover: none) { .star { opacity: 0.7; } .star.on { opacity: 1; } .item .ignore-mark:not(.on) { display: none; } }
+/* a touch screen has no hover to reveal the marks, and needs more than the icon to hit */
+@media (hover: none) { .star, .ignore-mark { opacity: 0.7; } .star.on, .ignore-mark.on { opacity: 1; } }
 @media (pointer: coarse) { .item .star[role=button], .item .ignore-mark[role=button] { --mdc-icon-size: 20px; padding: 8px; margin: -8px -4px; } }
 
 .avatar {
@@ -484,6 +484,7 @@ textarea {
 }
 .details-title { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .details .error { margin: 8px 16px 0; }
+.details .settings-form .error { margin: 8px 0 0; }
 .details-body { flex: 1; overflow-y: auto; padding: 0 16px 24px; }
 .details h3 {
   margin: 20px 0 6px;
@@ -617,10 +618,11 @@ button.author:focus-visible { outline: 2px solid var(--primary-color); border-ra
   --mdc-icon-size: 18px;
 }
 .h2-action:hover { background: var(--secondary-background-color); }
-.channel-form { display: flex; flex-direction: column; gap: 10px; }
-.channel-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--secondary-text-color); }
-.channel-form label.check { flex-direction: row; align-items: center; gap: 8px; color: var(--primary-text-color); font-size: 14px; }
-.channel-form input[type=text], .channel-form input:not([type]), .channel-form select {
+.edit-form, .edit-form fieldset { display: flex; flex-direction: column; gap: 10px; }
+.edit-form fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
+.edit-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; color: var(--secondary-text-color); }
+.edit-form label.check { flex-direction: row; align-items: center; gap: 8px; color: var(--primary-text-color); font-size: 14px; }
+.edit-form input[type=text], .edit-form input:not([type]), .edit-form select {
   padding: 8px 10px;
   border-radius: 8px;
   border: 1px solid var(--divider-color);
@@ -630,8 +632,8 @@ button.author:focus-visible { outline: 2px solid var(--primary-color); border-ra
   font-size: 14px;
   min-width: 0;
 }
-.channel-form input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--primary-color); }
-.channel-form .actions { margin-top: 4px; }
+.edit-form input[type=checkbox] { width: 18px; height: 18px; accent-color: var(--primary-color); }
+.edit-form .actions { margin-top: 4px; }
 .chip-button.danger { color: var(--error-color, #db4437); }
 a.chip-button { text-decoration: none; color: inherit; }
 .qr { width: 180px; max-width: 100%; margin: 8px auto; padding: 8px; background: #fff; border-radius: 8px; }
@@ -657,6 +659,8 @@ a.chip-button { text-decoration: none; color: inherit; }
 .layout.narrow.show-map .sidebar { display: none; }
 .layout.narrow.show-map .fullmap { display: block; }
 .layout.narrow.show-map.show-details .fullmap { display: none; }
+/* outside the map, which is rendered again while it is open */
+.map-error { position: absolute; left: 0; right: 0; bottom: 16px; z-index: 2; }
 
 .map-probe { position: absolute; left: -9999px; top: 0; width: 200px; height: 100px; visibility: hidden; }
 

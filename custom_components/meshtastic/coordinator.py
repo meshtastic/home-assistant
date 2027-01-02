@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import base64
 import time
 from collections.abc import Collection, Mapping
 from copy import deepcopy
@@ -11,12 +12,14 @@ from datetime import timedelta
 from functools import wraps
 from typing import TYPE_CHECKING, Any, cast
 
+from google.protobuf.message import DecodeError
 from homeassistant.core import callback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .aiomeshtastic.interface import ConnectionState
 from .aiomeshtastic.packet import node_info_defaults
+from .aiomeshtastic.protobuf import mesh_pb2
 from .api import (
     ATTR_EVENT_MESHTASTIC_API_CONFIG_ENTRY_ID,
     ATTR_EVENT_MESHTASTIC_API_DATA,
@@ -123,10 +126,20 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         # are replaced wholesale when they change, and holding the object here
         # keeps the identity check honest.
         self._selected_node_nums_cache: tuple[Mapping[str, Any], frozenset[int]] | None = None
-        # receipt evidence for selected nodes with no entry yet: the generic
-        # packet event lands before the typed event that recreates the node,
-        # and its rxTime must survive until then instead of being dropped
-        self._pending_receipts: dict[int, int] = {}
+        # receipt evidence for selected nodes with no entry yet, or whose
+        # announcement names a replacement the staged commit has not
+        # published yet: the generic packet event lands first, and its
+        # receipt must survive, under the announcing key, until then.
+        # Several peers can announce at one number during the staged
+        # window, so each key keeps its own receipt; a keyless packet's
+        # receipt is kept apart under None
+        self._pending_receipts: dict[int, dict[str | None, int]] = {}
+        # the last known key that owned each peer's retained readings,
+        # tracked apart from the advertised key: a keyless update removes
+        # publicKey but keeps the readings, and a different key claiming
+        # the number afterwards must not merge them back in. The removed
+        # key itself is never restored to the record
+        self._peer_reading_owners: dict[int, str] = {}
         self._remove_event_listeners = []
         self._remove_event_listeners.append(
             hass.bus.async_listen(EVENT_MESHTASTIC_API_NODE_UPDATED, self._api_node_updated)
@@ -150,12 +163,19 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         """Whether the gateway link is up, or down for less than the grace period."""
         return not self._link_lost
 
+    @property
+    def link_generation(self) -> int:
+        """How often the gateway came back, also from an outage shorter than the grace period such as a restart."""
+        return self._link_generation
+
     @callback
     def async_connection_state_changed(self, state: ConnectionState) -> None:
         if state == ConnectionState.CONNECTED:
             was_down = self._link_down
             self._link_down = False
             self._cancel_link_grace_timer()
+            if was_down:
+                self._link_generation += 1
             if self._link_lost:
                 self._link_lost = False
                 self.async_update_listeners()
@@ -163,7 +183,6 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
                 # a restart after a radio reboot clears and rebuilds the node DB even when it answers
                 # inside the grace period, so the pre-drop data is stale either way; refresh it in one
                 # go instead of waiting for the hourly poll (events for nodes it does not hold are dropped)
-                self._link_generation += 1
                 self.hass.async_create_background_task(
                     self._async_recover_gateway(self._link_generation), name="meshtastic gateway recover"
                 )
@@ -251,8 +270,46 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         data[node_id]["lastHeard"] = heard_at
         return True
 
-    @staticmethod
-    def _preserve_last_heard(existing: Mapping[str, Any] | None, incoming: MutableMapping[str, Any]) -> None:
+    def _interface_reading_owner(self, node_id: int) -> str | None:
+        """Return the interface's known owner for the node's retained readings, if any."""
+        client = self.config_entry.runtime_data.client if self.config_entry else None
+        return client.get_peer_reading_owners().get(node_id) if client else None
+
+    def _peer_replaced(
+        self,
+        node_id: int,
+        existing: Mapping[str, Any] | None,
+        incoming: Mapping[str, Any],
+        incoming_key: str | None = None,
+    ) -> bool:
+        """
+        Return whether a different known key now stands at the existing peer's number.
+
+        The existing peer is the retained readings' last known owner, not
+        only the advertised key, so a keyless update in between does not
+        make its readings ownerless for the replacement to inherit. The
+        incoming peer is likewise its interface-known owner when its
+        final record omits the key, falling back to the advertised key.
+        """
+        old_key = self._peer_reading_owners.get(node_id) or (
+            existing.get("user", {}).get("publicKey") if existing else None
+        )
+        new_key = incoming_key or incoming.get("user", {}).get("publicKey")
+        return bool(old_key and new_key and old_key != new_key)
+
+    def _note_reading_owner(self, node_id: int, node: Mapping[str, Any], owner: str | None = None) -> None:
+        """Record a known owner key; a keyless record with no known owner leaves the owner standing."""
+        key = owner or node.get("user", {}).get("publicKey")
+        if key:
+            self._peer_reading_owners[node_id] = key
+
+    def _preserve_last_heard(
+        self,
+        node_id: int,
+        existing: Mapping[str, Any] | None,
+        incoming: MutableMapping[str, Any],
+        incoming_key: str | None = None,
+    ) -> None:
         """
         Keep the newest lastHeard when a snapshot replaces node data.
 
@@ -266,17 +323,63 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         now = int(time.time())
         if (incoming.get("lastHeard") or 0) > now:
             incoming["lastHeard"] = now
-        if not existing:
+        if not existing or self._peer_replaced(node_id, existing, incoming, incoming_key):
             return
         known = min(existing.get("lastHeard") or 0, now)
         if known > (incoming.get("lastHeard") or 0):
             incoming["lastHeard"] = known
 
-    def _apply_pending_receipt(self, node_id: int, node: MutableMapping[str, Any]) -> None:
+    def _retain_pending_receipt(self, node_id: int, heard_at: int, public_key: str | None = None) -> None:
+        """Retain receipt evidence until the entry it belongs to is published."""
+        receipts = self._pending_receipts.setdefault(node_id, {})
+        if heard_at > receipts.get(public_key, -1):
+            receipts[public_key] = heard_at
+
+    def _apply_pending_receipt(
+        self, node_id: int, node: MutableMapping[str, Any], *, authoritative: bool = False
+    ) -> None:
         """Fold retained receipt evidence into a node entry a typed event just created or updated."""
-        pending = self._pending_receipts.pop(node_id, None)
-        if pending is not None and pending > (node.get("lastHeard") or 0):
-            node["lastHeard"] = pending
+        receipts = self._pending_receipts.get(node_id)
+        if not receipts:
+            return
+        node_key = node.get("user", {}).get("publicKey")
+        heard: list[int] = []
+        # a keyless packet's receipt names no peer, so it folds into
+        # whoever stands at the number, as it did before receipts were
+        # kept per key
+        if None in receipts:
+            heard.append(receipts.pop(None))
+        if node_key:
+            if node_key in receipts:
+                heard.append(receipts.pop(node_key))
+            if authoritative:
+                # a node update naming a known key settles who owns the
+                # number: receipts under other keys belong to announcers
+                # that lost it, and go with them. A refresh still showing
+                # the old peer is not that settlement, so it keeps them
+                # for the commit that publishes the final peer
+                receipts.clear()
+        if not receipts:
+            self._pending_receipts.pop(node_id, None)
+        if heard and max(heard) > (node.get("lastHeard") or 0):
+            node["lastHeard"] = max(heard)
+
+    @staticmethod
+    def _announcement_public_key(data: Mapping[str, Any]) -> str | None:
+        """Return the public key a generic packet event's announcement carries, if any."""
+        decoded = data.get("decoded") or {}
+        if decoded.get("portnum") not in ("NODEINFO_APP", 4):
+            return None
+        payload = decoded.get("payload")
+        try:
+            if isinstance(payload, str):
+                payload = base64.b64decode(payload, validate=True)
+            if not isinstance(payload, bytes):
+                return None
+            public_key = mesh_pb2.User.FromString(payload).public_key
+        except (DecodeError, ValueError):
+            return None
+        return base64.b64encode(public_key).decode() if public_key else None
 
     def _keep_placeholder_user(self, node_id: int, node: MutableMapping[str, Any]) -> None:
         """Keep a made-up user recognizable: its event leaves out the hwModel UNSET that tells it from a real one."""
@@ -317,15 +420,23 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
             # the gateway could not timestamp this packet (rx_time=0), so
             # receipt itself is the evidence the node was heard now
             heard_at = None
-        if node_id not in self.data:
+        announcement_key = self._announcement_public_key(data)
+        if node_id not in self.data or (
+            announcement_key
+            and self._peer_replaced(node_id, self.data[node_id], {"user": {"publicKey": announcement_key}})
+        ):
             # a selected node that has not rejoined yet has no entry to freshen,
             # and a bare packet must not create a node holding nothing but a
             # lastHeard; retain the receipt instead, so the announcement (or
             # telemetry/position) that recreates it carries its freshness with
-            # it rather than landing with no lastHeard for the tracker to judge
+            # it rather than landing with no lastHeard for the tracker to judge.
+            # The same holds when the announcement names a replacement peer:
+            # during a staged exchange this event lands while the old peer
+            # still stands at the number, and touching its entry would give
+            # the replacement's receipt to the peer being discarded, then
+            # lose it when the commit publishes the replacement without one
             heard_value = min(heard_at or int(time.time()), int(time.time()))
-            if heard_value > self._pending_receipts.get(node_id, 0):
-                self._pending_receipts[node_id] = heard_value
+            self._retain_pending_receipt(node_id, heard_value, announcement_key)
             return
         # a busy mesh delivers packets constantly; freshness only needs
         # minute-level resolution against a two-hour deadline, and every touch
@@ -345,9 +456,19 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
     async def _api_node_updated(self, node_id: int, node_data: Mapping[str, Any], **kwargs) -> None:  # noqa: ANN003, ARG002
         # a selected node rejoining after a reboot starts from its announcement
         existing = self.data.get(node_id, {})
-        merged = {**existing, **node_data, **self._stored_marks(node_id)}
-        self._preserve_last_heard(existing, merged)
-        self._apply_pending_receipt(node_id, merged)
+        # the interface knows who owns the retained readings even when
+        # the replacement's final record omits its key; that owner, not
+        # only the advertised key, decides whether this is a replacement
+        owner = self._interface_reading_owner(node_id)
+        # a replacement peer starts from what it supplied, not the old record
+        merged = {
+            **({} if self._peer_replaced(node_id, existing, node_data, owner) else existing),
+            **node_data,
+            **self._stored_marks(node_id),
+        }
+        self._preserve_last_heard(node_id, existing, merged, owner)
+        self._note_reading_owner(node_id, merged, owner)
+        self._apply_pending_receipt(node_id, merged, authoritative=True)
         self._keep_placeholder_user(node_id, merged)
         if self.data.get(node_id) != merged:
             data = deepcopy(self.data)
@@ -450,7 +571,9 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
         if node_id is None or node_id not in self.data:
             return
 
-        self._preserve_last_heard(self.data[node_id], event_data)
+        owner = self._interface_reading_owner(node_id)
+        self._preserve_last_heard(node_id, self.data[node_id], event_data, owner)
+        self._note_reading_owner(node_id, event_data, owner)
         if self.data[node_id] != event_data:
             data = deepcopy(self.data)
             data[node_id] = event_data
@@ -473,8 +596,8 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
 
             filter_node_nums = self._selected_node_nums()
             self._pending_receipts = {
-                node_num: heard_at
-                for node_num, heard_at in self._pending_receipts.items()
+                node_num: receipt
+                for node_num, receipt in self._pending_receipts.items()
                 if node_num in filter_node_nums
             }
             data: NodeData = {
@@ -482,9 +605,19 @@ class MeshtasticDataUpdateCoordinator(DataUpdateCoordinator[NodeData]):
                 for node_num, node_info in node_infos.items()
                 if node_num in filter_node_nums
             }
+            # carry the interface's known reading owners in with the
+            # records: on initial setup and on reconnect the last update
+            # before this refresh can omit the key, so the advertised
+            # record alone would leave the retained readings ownerless
+            # for a replacement to inherit. The interface's owner wins;
+            # where it knows none, an owner learned earlier stands, and
+            # the removed key is never put back into the record
+            interface_owners = self.config_entry.runtime_data.client.get_peer_reading_owners()
             for node_num, node_info in data.items():
-                self._preserve_last_heard((self.data or {}).get(node_num), node_info)
+                owner = interface_owners.get(node_num)
+                self._preserve_last_heard(node_num, (self.data or {}).get(node_num), node_info, owner)
                 self._apply_pending_receipt(node_num, node_info)
+                self._note_reading_owner(node_num, node_info, owner)
         except MeshtasticApiClientError as exception:
             raise UpdateFailed(exception) from exception
 

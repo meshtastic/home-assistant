@@ -16,7 +16,16 @@ import random
 import time
 import zoneinfo
 from collections import Counter, defaultdict, deque
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine, Mapping, MutableMapping
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterator,
+    Mapping,
+    MutableMapping,
+)
 from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
@@ -98,6 +107,25 @@ class _MqttDownlinkQueue(asyncio.Queue):
 # preset names firmware does not derive by title-casing the enum (DisplayFormatters::getModemPresetDisplayName)
 _MQTT_PRESET_CHANNEL_IDS = {"LONG_MODERATE": "LongMod"}
 
+# readings a peer supplied, as opposed to its identity and marks
+_PEER_READING_FIELDS = {
+    "position",
+    "deviceMetrics",
+    "environmentMetrics",
+    "localStats",
+    "powerMetrics",
+    "airQualityMetrics",
+    "hostMetrics",
+    "healthMetrics",
+    "trafficManagementStats",
+    "soilWaterMetrics",
+    "time",
+    "snr",
+    "hopsAway",
+    "viaMqtt",
+    "lastHeard",
+}
+
 
 class MeshInterfaceError(MeshtasticError):
     def __init__(self, message: str) -> None:
@@ -178,6 +206,7 @@ _REBOOT_CONFIG_TIMEOUT_S = 60.0
 _CONFIG_EXCHANGE_TIMEOUT_S = 60.0
 _CHANNEL_READ_TIMEOUT_S = 15.0
 _CHANNEL_READ_RETRY_S = 5.0
+_UNEXPECTED_ANSWER = "The node answered with something else than the settings asked for"
 _MAX_PUBLIC_POSITION_PRECISION = 15
 _DEFAULT_PSK = bytes.fromhex("d4f1bb3a20290759f0bcffabcf4e6901")
 # a processing loop that died restarts after this long
@@ -333,6 +362,8 @@ class MeshInterface:
         self.no_proto = no_proto
 
         self._connected_node_config_lock = asyncio.Lock()
+        # held from reading the whole device config until it is written back, so one change cannot undo another
+        self._device_config_lock = asyncio.Lock()
         self._connected_node_info: mesh_pb2.MyNodeInfo | None = None
         self._connected_node_metadata: mesh_pb2.DeviceMetadata | None = None
         self._connected_node_channels: list[channel_pb2.Channel] | None = None
@@ -388,6 +419,12 @@ class MeshInterface:
         self._response_timeout = 60.0 if response_timeout is None else response_timeout.total_seconds()
 
         self._node_database: dict[int, dict[str, Any]] = {}
+        # the last known key that owned each peer's retained readings,
+        # tracked apart from the advertised key: a keyless update removes
+        # publicKey from the record but keeps the readings, and they do
+        # not become ownerless for a different key to inherit. The removed
+        # key itself is never restored to the record
+        self._peer_reading_owners: dict[int, str] = {}
         # set while a startup exchange rebuilds the snapshot _start_config
         # cleared: the packet loop applies its records live, so until that
         # exchange completes the node database and gateway fields are an
@@ -743,6 +780,18 @@ class MeshInterface:
 
     def nodes(self) -> Mapping[int, Mapping[str, Any]]:
         return MappingProxyType(self._node_database)
+
+    def peer_reading_owners(self) -> Mapping[int, str]:
+        """
+        Return the last known key that supplied each peer's retained readings.
+
+        A keyless update removes publicKey from the record but keeps the
+        readings, so the owner is carried apart from the advertised
+        record: a consumer whose first sight of the peer is that keyless
+        record still learns whose readings they are, without the removed
+        key being put back into the record.
+        """
+        return dict(self._peer_reading_owners)
 
     def connected_node(self) -> Mapping[str, Any] | None:
         if not self._connected_node_ready.is_set():
@@ -1439,6 +1488,7 @@ class MeshInterface:
                     # pending exchange fails so get_config does not retry
                     # against the refused radio
                     self._node_database = {}
+                    self._peer_reading_owners.clear()
                     await self._refuse_gateway_identity()
                     continue
                 await self._process_connected_node_packets(from_radio)
@@ -1514,18 +1564,20 @@ class MeshInterface:
         elif packet.port_num == portnums_pb2.PortNum.POSITION_APP:
             updates = {"position": json_format.MessageToDict(packet.app_payload)}
         elif packet.port_num == portnums_pb2.PortNum.NODEINFO_APP:
-            updates = json_format.MessageToDict(packet.app_payload)
+            # the announcement's own reception is its sender's fresh contact,
+            # so a replacement keeps that and clears what it did not supply
+            updates = {**self._contact_of(packet), **json_format.MessageToDict(packet.app_payload)}
         else:
             return
 
         if node_id in self._node_database:
+            self._clear_replaced_peer_readings(node_id, self._node_database[node_id], updates)
             if notify:
                 await self._node_database_update(node_id, **updates)
             else:
                 self._node_database[node_id].update(**updates)
         elif packet.port_num == portnums_pb2.PortNum.NODEINFO_APP:
             # an announcement is the one packet that creates a node on its own
-            updates = {**self._contact_of(packet), **updates}
             self._create_db_node(node_id, updates)
             if notify:
                 await self._notify_node_update(node_id)
@@ -1630,6 +1682,7 @@ class MeshInterface:
         self._connected_node_channels = []
         self._connected_node_queue_status = None
         self._node_database = {}
+        self._peer_reading_owners.clear()
 
     def _note_live_node_update(self, node_id: int, updates: Mapping[str, Any], *, owner_key: str | None = None) -> None:
         # only while unconfirmed: a confirmed snapshot is merged into, not
@@ -1653,7 +1706,11 @@ class MeshInterface:
         user = updates.get("user")
         owner_key = owner_key or (user.get("publicKey") if isinstance(user, Mapping) else None)
         if not owner_key and node_id not in self._unconfirmed_live_node_keys:
-            owner_key = self._node_database.get(node_id, {}).get("user", {}).get("publicKey")
+            # a keyless record still has a reading owner when an earlier
+            # known key supplied what it retains
+            owner_key = self._peer_reading_owners.get(node_id) or self._node_database.get(node_id, {}).get(
+                "user", {}
+            ).get("publicKey")
         if owner_key:
             if self._unconfirmed_live_node_keys.get(node_id) not in (None, owner_key):
                 self._unconfirmed_live_nodes[node_id] = {"num": node_id}
@@ -1714,6 +1771,20 @@ class MeshInterface:
             fields.update(contact[1])
         return fields
 
+    def _note_restored_reading_owner(
+        self, node_id: int, fields: Mapping[str, Any], existing: Mapping[str, Any]
+    ) -> None:
+        # restored readings keep the owner captured when they were saved,
+        # even when the restored record itself is keyless; a known key the
+        # replay established at the number stands
+        restored_key = self._unconfirmed_live_node_keys.get(node_id)
+        fields_user = fields.get("user")
+        if not restored_key and isinstance(fields_user, Mapping):
+            restored_key = fields_user.get("publicKey")
+        existing_key = existing.get("user", {}).get("publicKey")
+        if restored_key and existing_key in (None, restored_key):
+            self._peer_reading_owners[node_id] = restored_key
+
     async def _commit_staged_reconnect_packets(self, staged: list[mesh_pb2.FromRadio]) -> None:
         # Apply the completed exchange in arrival order, then notify once per
         # node that is new or actually changed, with its final record. Known
@@ -1770,8 +1841,11 @@ class MeshInterface:
         before: dict[int, dict[str, Any] | None] = {}
         # fields the replay itself set on a kept peer, so the merge below
         # only fills what the completed exchange did not report: a staged
-        # value wins over the saved live one, exactly as it did when it
-        # overwrote the restored row
+        # value still on the final record wins over the saved live one,
+        # exactly as it did when it overwrote the restored row. A staged
+        # replacement's reading that a later announcement from the saved
+        # owner cleaned off the record is no longer reported, though, so
+        # the saved owner's own reading fills the gap it left
         staged_fields: dict[int, set[str]] = {}
         for packet in staged:
             touched = self._node_touched_by(packet)
@@ -1784,21 +1858,22 @@ class MeshInterface:
         for node_id, fields in kept_live_nodes.items():
             existing = self._node_database.get(node_id)
             if existing is None:
-                self._node_database[node_id] = copy.deepcopy(fields)
-                continue
-            for name, value in fields.items():
-                if name not in staged_fields.get(node_id, set()):
-                    existing[name] = copy.deepcopy(value)
-            # a record the replay created for a node_info with no user of
-            # its own holds only the presumptive placeholder: when neither
-            # the exchange nor the live traffic reported a user, it is not
-            # a value either of them set, so it does not survive the merge
-            if (
-                "user" not in staged_fields.get(node_id, set())
-                and "user" not in fields
-                and existing.get("user") == self._presumptive_user(node_id)
-            ):
-                del existing["user"]
+                existing = self._node_database[node_id] = copy.deepcopy(fields)
+            else:
+                for name, value in fields.items():
+                    if name not in staged_fields.get(node_id, set()) or name not in existing:
+                        existing[name] = copy.deepcopy(value)
+                # a record the replay created for a node_info with no user of
+                # its own holds only the presumptive placeholder: when neither
+                # the exchange nor the live traffic reported a user, it is not
+                # a value either of them set, so it does not survive the merge
+                if (
+                    "user" not in staged_fields.get(node_id, set())
+                    and "user" not in fields
+                    and existing.get("user") == self._presumptive_user(node_id)
+                ):
+                    del existing["user"]
+            self._note_restored_reading_owner(node_id, fields, existing)
 
         # restored nodes the staged exchange never touched still compare
         # against their pre-restore records: one whose final record lost
@@ -1859,6 +1934,27 @@ class MeshInterface:
             elif is_new:
                 await self._notify_node_update(sender)
 
+    def _clear_replaced_peer_readings(
+        self, node_id: int, node: MutableMapping[str, Any], updates: Mapping[str, Any]
+    ) -> None:
+        """
+        Drop the previous peer's readings when a different known key takes over its number.
+
+        The previous peer is the retained readings' last known owner, not
+        only the advertised key: a keyless update in between removes the
+        key from the record without transferring its readings, so the
+        owner is remembered separately and a keyless update leaves it
+        standing. A known key in the update becomes the owner either way.
+        """
+        old_key = self._peer_reading_owners.get(node_id) or node.get("user", {}).get("publicKey")
+        user = updates.get("user")
+        new_key = user.get("publicKey") if isinstance(user, Mapping) else None
+        if old_key and new_key and old_key != new_key:
+            for name in _PEER_READING_FIELDS - updates.keys():
+                node.pop(name, None)
+        if new_key:
+            self._peer_reading_owners[node_id] = new_key
+
     def _apply_node_info_record(self, packet: mesh_pb2.FromRadio) -> int | None:
         if not packet.HasField("node_info"):
             return None
@@ -1867,6 +1963,7 @@ class MeshInterface:
             db_node = self._get_or_create_node(packet.node_info.num)
             if "viaMqtt" in db_node or "viaMqtt" in self._unconfirmed_live_nodes.get(packet.node_info.num, {}):
                 node_info_dict.setdefault("viaMqtt", False)
+            self._clear_replaced_peer_readings(packet.node_info.num, db_node, node_info_dict)
             db_node.update(node_info_dict)
         except Exception:
             self._logger.warning("Failed to process node info", exc_info=True)
@@ -1999,6 +2096,9 @@ class MeshInterface:
             n.update(node_info)
 
         self._node_database[node_num] = n
+        user = n.get("user")
+        if isinstance(user, Mapping) and user.get("publicKey"):
+            self._peer_reading_owners[node_num] = user["publicKey"]
 
         return n
 
@@ -2415,11 +2515,13 @@ class MeshInterface:
                 # mid-exchange and failed this completion; the partial rebuild
                 # is the refused radio's and is not served or retried
                 self._node_database = {}
+                self._peer_reading_owners.clear()
             elif configured and not self._gateway_identity_matches(*self._connected_gateway_identity(), pin=True):
                 # readiness is the activation this exchange would publish, so the
                 # identity decision is enforced here, on this connection; the
                 # rebuilt database is the refused radio's and is not served
                 self._node_database = {}
+                self._peer_reading_owners.clear()
                 await self._refuse_gateway_identity()
             elif configured:
                 self._confirm_config_snapshot()
@@ -2449,17 +2551,18 @@ class MeshInterface:
 
     async def write_timezone_if_unset(self, zone: str, node: int | None = None) -> bool:
         # a zone already on the radio is the user's choice, and writing the device config restarts the radio
-        device_config = await self.request_device_config(node=node)
-        if device_config.tzdef:
-            return False
+        async with self._device_config_lock:
+            device_config = await self.request_device_config(node=node)
+            if device_config.tzdef:
+                return False
 
-        tz_string = await asyncio.get_running_loop().run_in_executor(None, posix_tz_string, zone)
-        if tz_string is None:
-            return False
+            tz_string = await asyncio.get_running_loop().run_in_executor(None, posix_tz_string, zone)
+            if tz_string is None:
+                return False
 
-        device_config.tzdef = tz_string
-        await self.write_device_config(device_config, node=node)
-        return True
+            device_config.tzdef = tz_string
+            await self.write_device_config(device_config, node=node)
+            return True
 
     async def request_connection_status(
         self,
@@ -2506,6 +2609,109 @@ class MeshInterface:
         admin_message.set_config.CopyFrom(config)
 
         await self.send_admin_message_await_response(node=node, message=admin_message, expect_response=False)
+
+    async def _request_own(self, message: admin_pb2.AdminMessage, response: str) -> admin_pb2.AdminMessage:
+        """Ask the own node for a setting. A connection that ended, or another response than this one, is an error."""
+        answer = await self.send_admin_message_await_response(node=None, message=message)
+        if answer is None:
+            msg = "The connection ended before the node answered"
+            raise MeshInterfaceRequestError(msg)
+        reply = answer.app_payload
+        # an absent response reads as an empty one, and written back it would reset every setting it holds
+        if not isinstance(reply, admin_pb2.AdminMessage) or not reply.HasField(response):  # type: ignore[arg-type]
+            raise MeshInterfaceRequestError(_UNEXPECTED_ANSWER)
+        return reply
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _verifying() -> Iterator[None]:
+        """Say about a failed read of what the node stored that the change itself was sent."""
+        try:
+            yield
+        except MeshtasticError as e:  # also a connection that ended meanwhile
+            msg = f"The node acknowledged the change, but it could not be verified: {e}"
+            raise MeshInterfaceRequestError(msg) from e
+
+    async def _write_own(self, message: admin_pb2.AdminMessage) -> None:
+        """Send a change to the own node; an acknowledgement alone does not prove that it was stored."""
+        answer = await self.send_admin_message_await_response(node=None, message=message, expect_response=False)
+        if answer is None:
+            msg = "The connection ended before the change was acknowledged"
+            raise MeshInterfaceRequestError(msg)
+
+    def max_long_name_bytes(self) -> int:
+        """Bytes of a long name the own node keeps: 24 since firmware 2.8 (``clampLongName``), 39 before."""
+        return 24 if self._firmware_limits_precision() else 39
+
+    async def write_names(self, *, long_name: str | None = None, short_name: str | None = None) -> None:
+        """
+        Rename the own node; a name left out stays.
+
+        ``AdminModule::handleSetOwner`` also takes over the licensed and unmessagable flags of the message, so the
+        change starts from the user the node has now. It is read back, as the firmware can shorten a name. The node
+        restarts a few seconds after a change (``saveChanges``).
+        """
+        request = admin_pb2.AdminMessage(get_owner_request=True)
+        user = mesh_pb2.User()
+        user.CopyFrom((await self._request_own(request, "get_owner_response")).get_owner_response)
+        if long_name is not None:
+            user.long_name = long_name
+        if short_name is not None:
+            user.short_name = short_name
+        await self._write_own(admin_pb2.AdminMessage(set_owner=user))
+        with self._verifying():
+            stored = (await self._request_own(request, "get_owner_response")).get_owner_response
+        assert self._connected_node_info is not None  # noqa: S101  # the node just answered
+        node_id = self._connected_node_info.my_node_num
+        # the node does not announce the change to its own client, so mirror it in the local node database
+        # the flags the message also sets are absent from the stored user while they are off
+        flags = ("isLicensed", "isUnmessagable")
+        user_now = self._node_database.get(node_id, {}).get("user", {})
+        known = {name: value for name, value in user_now.items() if name not in flags}
+        await self._node_database_update(node_id, user={**known, **json_format.MessageToDict(stored)})
+        if (stored.long_name, stored.short_name) != (user.long_name, user.short_name):
+            msg = f'The node did not store the names as requested, it is now "{stored.long_name}" ({stored.short_name})'
+            raise MeshInterfaceRequestError(msg)
+
+    async def _request_own_config(
+        self, config_type: admin_pb2.AdminMessage.ConfigType.ValueType, part: str
+    ) -> config_pb2.Config:
+        """Read a part of the own node's settings and refresh the local copy with it."""
+        # get_config_request holds an enum whose default, DEVICE_CONFIG, still has to be sent
+        request = admin_pb2.AdminMessage(get_config_request=config_type)
+        config = (await self._request_own(request, "get_config_response")).get_config_response
+        if not config.HasField(part):  # type: ignore[arg-type]
+            raise MeshInterfaceRequestError(_UNEXPECTED_ANSWER)
+        self._process_connected_node_config(config)
+        return config
+
+    async def write_role(self, role: config_pb2.Config.DeviceConfig.Role.ValueType) -> None:
+        """
+        Change the role of the own node, which restarts it.
+
+        ``AdminModule::handleSetConfig`` replaces the whole device config, so the change starts from the one the node
+        has now. It is read back, as the firmware can store another role than the requested one.
+        """
+        config_type = admin_pb2.AdminMessage.ConfigType.DEVICE_CONFIG
+        config = config_pb2.Config()
+        async with self._device_config_lock:
+            config.device.CopyFrom((await self._request_own_config(config_type, "device")).device)
+            config.device.role = role
+            await self._write_own(admin_pb2.AdminMessage(set_config=config))
+            with self._verifying():
+                stored = (await self._request_own_config(config_type, "device")).device
+        assert self._connected_node_info is not None  # noqa: S101  # the node just answered
+        node_id = self._connected_node_info.my_node_num
+        # the node does not announce the change to its own client, so mirror it in the local node database
+        user = self._node_database.get(node_id, {}).get("user")
+        if user:
+            others = {name: value for name, value in user.items() if name != "role"}
+            role_now = json_format.MessageToDict(mesh_pb2.User(role=stored.role))  # without the default role, CLIENT
+            await self._node_database_update(node_id, user={**others, **role_now})
+        if stored.role != role:
+            name = config_pb2.Config.DeviceConfig.Role.Name(stored.role)
+            msg = f"The node did not store the role as requested, it is now {name}"
+            raise MeshInterfaceRequestError(msg)
 
     async def _write_remote_channel(
         self, channel: channel_pb2.Channel, node: int, admin_message: admin_pb2.AdminMessage

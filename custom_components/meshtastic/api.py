@@ -37,7 +37,14 @@ from .aiomeshtastic import (
 )
 from .aiomeshtastic.const import TEXT_MESSAGE_INTERVAL
 from .aiomeshtastic.errors import MeshGatewayIdentityError, MeshRoutingError, MeshtasticError
-from .aiomeshtastic.protobuf import apponly_pb2, channel_pb2, mesh_pb2, portnums_pb2, storeforward_pb2
+from .aiomeshtastic.protobuf import (
+    apponly_pb2,
+    channel_pb2,
+    config_pb2,
+    mesh_pb2,
+    portnums_pb2,
+    storeforward_pb2,
+)
 from .const import (
     CHAT_ACK_TIMEOUT,
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
@@ -386,6 +393,10 @@ class MeshtasticApiClient:
     def get_node_view(self, node_id: int) -> Mapping[str, Any]:
         """Return one node of ``get_nodes_view`` without going through the others; empty if the node is not known."""
         return MappingProxyType(self._interface.nodes().get(node_id, {}))
+
+    def get_peer_reading_owners(self) -> Mapping[int, str]:
+        """Return the last known key that supplied each peer's retained readings, by node number."""
+        return self._interface.peer_reading_owners()
 
     def _sender_names(self, node_id: int | None) -> tuple[str | None, str | None]:
         """
@@ -1078,6 +1089,24 @@ class MeshtasticApiClient:
         """Let the gateway ignore a node, or stop ignoring it."""
         try:
             await self._interface.set_ignored_node(node, ignored=ignored)
+        except MeshtasticError as e:
+            raise self._request_failed(e) from e
+
+    @property
+    def max_long_name_bytes(self) -> int:
+        return self._interface.max_long_name_bytes()
+
+    async def async_set_names(self, *, long_name: str | None = None, short_name: str | None = None) -> None:
+        """Rename the gateway's node; a name left out stays."""
+        try:
+            await self._interface.write_names(long_name=long_name, short_name=short_name)
+        except MeshtasticError as e:
+            raise self._request_failed(e) from e
+
+    async def async_set_role(self, role: str) -> None:
+        """Change the role of the gateway's node, given by its enum name."""
+        try:
+            await self._interface.write_role(config_pb2.Config.DeviceConfig.Role.Value(role))
         except MeshtasticError as e:
             raise self._request_failed(e) from e
 

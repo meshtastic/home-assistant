@@ -702,7 +702,7 @@ too. Each gateway keeps its own favourites and has no star itself. Favourites ha
 administrators; reading details and sending requests follow the gateway's "Only administrators" option like the chat.
 
 **Ignoring a node** – administrators can block a node with ⊘ next to the star, like *Ignore* in the Meshtastic apps: in the
-list while pointing at the node, or in the details pane. The gateway then drops everything it receives from that node: its messages no longer reach Home Assistant
+list, where a mouse has to point at the node to show it, or in the details pane. The gateway then drops everything it receives from that node: its messages no longer reach Home Assistant
 or any app connected to the gateway, and the gateway does not relay them. The gateway also deletes what it knows about
 the node, such as its position and, depending on the firmware, its public key. Messages already stored in Home Assistant
 stay. An ignored node disappears from the list: choose **Show** > *Ignored nodes* above the direct messages to see it, a
@@ -766,6 +766,13 @@ Assistant log with the user's name.
   gauges on top (channel utilisation, transmit air time, battery, nodes known, messages today) and a *Gateway*
   section: Home Assistant entry, firmware, hardware, role, region, modem preset, hop limit, TX power, MQTT, and how
   many channels and nodes it has.
+
+- **Names of your gateway**: administrators can change the long and short name of the connected node in its details,
+  under *Settings*. The limits are those of the node's firmware: 4 bytes for the short name, 24 for the long one (39
+  before firmware 2.8). The node announces its new name to the mesh and restarts, as it does after a change in the
+  Meshtastic apps.
+- **Role of your gateway**: administrators can change the role of the connected node in its details, under *Settings*,
+  with the roles and descriptions of the Meshtastic apps. The node restarts to apply it.
 
 <p align="center"><img src="docs/mesh-chat/gateway.png" width="800" alt="The gateway's details with the gauges, and received messages with their signal under the text"></p>
 - **Map of the mesh**: the map button in the toolbar replaces the conversation with a full-size map of every node
