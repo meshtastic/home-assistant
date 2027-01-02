@@ -22,10 +22,12 @@ const PANEL_STYLES = loadStyleSheet("chat-panel.css");
 const MARKER_STYLES = loadStyleSheet("chat-map-marker.css");
 const STORAGE_KEY = "meshtastic-chat";
 const HISTORY_LIMIT = 200;
+const ERR_CONNECTION_LOST = 3; // of home-assistant-js-websocket
 const TARGET_REFRESH_MS = 120 * 1000;
 const TARGET_RETRY_MS = 10 * 1000;
 const TOOLTIP_DELAY_MS = 350;
 const OFFLINE_TEXT = "The gateway is not connected. History is still available.";
+const CHANNEL_GONE_TEXT = "The gateway no longer has this channel.";
 const TARGETS_LOADING_TEXT = "Waiting for the channels and nodes of the gateway. History is still available.";
 const NO_SLOT_TEXT = "All channel slots are in use. You can create this channel as soon as one is free.";
 
@@ -60,6 +62,9 @@ const KEY_CHOICES = [
   ["none", "No encryption"],
   ["custom", "Enter a key (base64)"],
 ];
+const RANDOM_KEY_BYTES = { random: 32, random128: 16 };
+// the key that the firmware uses for the one-byte key 1 (defaultpsk)
+const DEFAULT_KEY = "\xd4\xf1\xbb\x3a\x20\x29\x07\x59\xf0\xbc\xff\xab\xcf\x4e\x69\x01";
 // the emoji of the picker; a message is limited in bytes and these take 3 to 7 of them each
 const EMOJI_GROUPS = [
   ["Smileys", "😀 😃 😄 😁 😆 😅 😂 🤣 🙂 😉 😊 😇 😍 😘 😋 😎 🤔 😐 😴 😢 😭 😡 😱 🥶 🥵"],
@@ -74,6 +79,7 @@ const EMOJI_RECENT_COUNT = 8;
 const EMOJI_DEFAULTS = ["👍", "❤️", "😂", "🙏", "👋", "✅", "🥾", "🔥"];
 const REPLY_SNIPPET_CHARS = 120;
 const PRECISION_BITS = [0, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 32];
+const MAX_PUBLIC_PRECISION_BITS = 15;
 // nodes without a device tracker are shown to ha-map as states under this prefix (they never reach Home Assistant)
 // a position shared with less precision is drawn as a circle of its accuracy around the marker; beyond this radius
 // the circle says little and would zoom the map out to the continent
@@ -404,6 +410,7 @@ const escapeHtml = (value) =>
 // Home Assistant rejects a websocket call with { code, message }; fall back to what the error does carry rather
 // than printing "[object Object]"
 const errorText = (error) => {
+  if (error && error.error) return errorText(error.error);
   if (error && typeof error.message === "string" && error.message) return error.message;
   if (error && typeof error === "object") return error.code ? `Error: ${error.code}` : JSON.stringify(error);
   return String(error);
@@ -417,6 +424,66 @@ const isSet = (value) => value !== undefined && value !== null && value !== "";
 const prettyEnum = (value) => {
   const text = String(value ?? "").replace(/_/g, " ").toLowerCase();
   return text.charAt(0).toUpperCase() + text.slice(1);
+};
+
+// the settings of the connected node that administrators can change, by the name of their command; `fields` is the form,
+// `read` returns the changed values and a line about each for the confirmation, or an error
+const GATEWAY_SETTINGS = {
+  names: {
+    label: "Names",
+    icon: "mdi:rename-outline",
+    hint: "The node announces its new name to the mesh and restarts.",
+    fields: (node) => `
+      <label>Long name
+        <input name="long_name" value="${escapeHtml(node.long_name || "")}" maxlength="${node.gateway_info.long_name_max_bytes}">
+      </label>
+      <label>Short name
+        <input name="short_name" value="${escapeHtml(node.short_name || "")}" maxlength="${node.gateway_info.short_name_max_bytes}">
+      </label>`,
+    read: (field, node) => {
+      const values = {};
+      const lines = [];
+      for (const [name, label] of [["long_name", "long name"], ["short_name", "short name"]]) {
+        const input = field(name);
+        const value = input.value.trim();
+        const limit = node.gateway_info[`${name}_max_bytes`];
+        // a name left alone stays as it is, also one with spaces around it
+        if (input.value === input.defaultValue || value === (node[name] || "")) continue;
+        if (!value) return { error: `Enter a ${label}` };
+        if (utf8Length(value) > limit) return { error: `The ${label} is limited to ${limit} bytes; accents and emoji take more than one` };
+        values[name] = value;
+        lines.push(`${label}: "${node[name] || ""}" → "${value}"`);
+      }
+      return { values, lines };
+    },
+  },
+  role: {
+    label: "Role",
+    icon: "mdi:account-cog-outline",
+    hint: "The node restarts to apply its role.",
+    fields: ({ gateway_info: { role, roles } }) => `
+      <label>Role
+        <select name="role">${isSet(role) && !roles.some(({ value }) => value === role) ? `<option value="${escapeHtml(role)}" selected>${escapeHtml(prettyEnum(role))}</option>` : ""}${roles
+          .map(({ value, role_label: label }) => `<option value="${value}" ${value === role ? "selected" : ""}>${escapeHtml(label || prettyEnum(value))}</option>`)
+          .join("")}</select>
+      </label>
+      ${roles
+        .filter((choice) => choice.role_description)
+        .map(({ value, role_description: text }) => `<p class="hint" data-role="${value}" ${value === role ? "" : "hidden"}>${escapeHtml(text)}</p>`)
+        .join("")}`,
+    read: (field, { gateway_info: { role, roles } }) => {
+      const { value } = field("role");
+      if (value === String(role ?? "")) return { lines: [] }; // a role unknown here is a number
+      const label = (name) => roles.find((choice) => choice.value === name)?.role_label || prettyEnum(name);
+      return {
+        values: { role: value },
+        lines: [`role: ${isSet(role) ? `${label(role)} → ` : ""}${label(value)}`],
+        warning: ["ROUTER", "ROUTER_LATE"].includes(value)
+          ? "This role is for nodes in an exceptionally good position. Elsewhere it makes the mesh worse for everyone, see meshtastic.org/blog/choosing-the-right-device-role."
+          : "",
+      };
+    },
+  },
 };
 
 // "HELTEC_V3" -> "Heltec V3", "T_ECHO" -> "T Echo", "RAK4631" stays
@@ -512,7 +579,7 @@ const NODE_SORTS = {
   name: { label: "Name", short: "Name", compare: (a, b) => String(a.long_name).localeCompare(String(b.long_name)) },
 };
 
-// which nodes a section shows
+// which nodes a section shows; ignored nodes only appear under their own choice, favourites among them included
 const heardWithin = (seconds) => (n) => lastHeard(n) >= Date.now() / 1000 - seconds;
 const NODE_FILTERS = {
   all: { label: "All nodes", short: "All", test: () => true },
@@ -520,6 +587,7 @@ const NODE_FILTERS = {
   day: { label: "Heard in the last 24 hours", short: "Last 24 h", test: heardWithin(86400) },
   direct: { label: "Direct, no hops", short: "Direct", test: (n) => n.hops_away === 0 },
   messages: { label: "With messages", short: "Messages", test: (n, lastTs) => lastTs(n) > 0 },
+  ignored: { label: "Ignored nodes", short: "Ignored", test: (n) => !!n.ignored, only: "others" },
 };
 // the two choices of a section: what it lists and in which order
 const NODE_CHOICES = {
@@ -558,6 +626,11 @@ class MeshtasticChatPanel extends HTMLElement {
     this._conversation = null;
     this._messages = new Map(); // `${entryId}|${conversation}` -> message[]
     this._outdated = new Set(); // `${entryId}|${conversation}`, loaded again when opened
+    this._partial = new Set(); // the same for those whose newest messages are up to date, but not all older ones
+    this._subscription = null; // tells the live updates of this subscription from those of an earlier one
+    this._arrived = null; // id -> subscription of the messages received while one is being sent
+    this._shownError = null; // what the last _showError returned
+    this._unconfirmed = new Map(); // `${entryId}|${conversation}` -> the message whose sending lost the connection
     this._reloads = new Map(); // `${entryId}|${conversation}` -> updates received during its latest reload
     this._filter = "";
     this._menu = null; // the open choices, as "section:kind"
@@ -569,6 +642,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._loadsStarted = 0;
     this._loadShown = 0;
     this._linkChanges = new Map();
+    this._ignoring = new Set(); // `${entryId}|${num}` while the gateway confirms that it ignores the node, or no longer does
     this._messagesHtml = null;
     this._unsubscribe = null;
     this._initialized = false;
@@ -576,11 +650,18 @@ class MeshtasticChatPanel extends HTMLElement {
     this._onReady = null;
     this._details = null; // { kind: "node" | "channel", id, data, error, loading, busy, results }
     this._creating = new Map(); // entry_id -> the details of the new channel that the gateway is still creating
+    this._failedChannels = new Map(); // entry_id -> the details of a new channel that failed, kept until it is created
     this._telemetryType = TELEMETRY_TYPES[0][0];
     this._mapCard = null;
     this._mapStates = null;
     this._mapView = null; // { data, focus, filter, element } while the full map is shown
     this._tooltipTimer = null;
+    this._drafts = new Map(); // `${entryId}|${conversation}` -> { text, edit, channel, notice } that is not sent yet
+    this._draftKey = null; // the conversation that the text box belongs to
+    this._edits = 0;
+    this._draftEdit = 0; // the number of the last edit of the text box, to tell a sent text from the same one typed again
+    this._draftChannel = null; // the fingerprint of the channel that the text was written for
+    this._draftNotice = ""; // why the text was removed, shown until another one is typed
     this._reply = null; // { entryId, conversation, id, name, text } while a message is being answered
   }
 
@@ -628,13 +709,17 @@ class MeshtasticChatPanel extends HTMLElement {
     if (this._unsubscribe) {
       this._unsubscribe.then((unsub) => unsub()).catch(() => {});
       this._unsubscribe = null;
+      this._subscription = null;
     }
   }
 
   // reload after the websocket reconnected; registered only while the element is in the document
   _addReadyListener() {
     if (this._onReady || !this._hass || !this._initialized) return;
-    this._onReady = () => this._reload();
+    this._onReady = () => {
+      this._outdateGatewayDetails(this._entryId); // an update can have been missed
+      this._reload();
+    };
     this._hass.connection.addEventListener("ready", this._onReady);
   }
 
@@ -673,7 +758,7 @@ class MeshtasticChatPanel extends HTMLElement {
     window.clearTimeout(this._retryTimer);
   }
 
-  async _loadGateways() {
+  async _loadGateways({ keepOnError = false } = {}) {
     this._loadsStarted += 1;
     const load = this._loadsStarted;
     try {
@@ -699,6 +784,14 @@ class MeshtasticChatPanel extends HTMLElement {
       if (load < this._loadShown) return;
       this._loadShown = load;
       this._loadError = errorText(err);
+      if (keepOnError || this._detailsEl.querySelector("form.edit-form")) {
+        for (const gateway of this._gateways) gateway.targets_loaded = false;
+        window.clearTimeout(this._retryTimer);
+        if (this.isConnected) this._retryTimer = window.setTimeout(() => this._loadGateways(), TARGET_RETRY_MS);
+        this._render({ keepScroll: true });
+        this._showError(this._loadError);
+        return;
+      }
       this._gateways = [];
     }
 
@@ -719,11 +812,14 @@ class MeshtasticChatPanel extends HTMLElement {
     }
     this._render({ keepScroll: shown === `${this._entryId}|${this._conversation}` });
     if (this._mapView) this._refreshFullMap();
+    this._refreshOutdatedDetails();
   }
 
   _subscribe() {
     if (this._unsubscribe) return;
-    this._unsubscribe = this._hass.connection.subscribeMessage((update) => this._onUpdate(update), {
+    const subscription = {};
+    this._subscription = subscription;
+    this._unsubscribe = this._hass.connection.subscribeMessage((update) => this._onUpdate(update, subscription), {
       type: "meshtastic/chat/subscribe",
     });
     this._unsubscribe.catch(() => {
@@ -731,12 +827,13 @@ class MeshtasticChatPanel extends HTMLElement {
     });
   }
 
-  _onUpdate(update) {
+  _onUpdate(update, subscription) {
     const gateway = this._gateways.find((g) => g.entry_id === update.entry_id);
     if (update.kind === "gateway") {
       const atEnd = this._isAtEnd(8);
       this._linkChanges.set(update.entry_id, this._loadsStarted);
       if (gateway) Object.assign(gateway, { available: update.available, targets_loaded: false });
+      this._outdateGatewayDetails(update.entry_id);
       this._renderList();
       this._updateComposer();
       if (atEnd) this._messagesEl.scrollTop = this._messagesEl.scrollHeight;
@@ -751,15 +848,14 @@ class MeshtasticChatPanel extends HTMLElement {
       // the history is known to be empty now; an empty list keeps the thread rendered instead of "Loading…"
       this._messages.set(key, []);
       this._outdated.delete(key);
+      this._partial.delete(key);
       if (gateway) delete gateway.conversations[update.conversation];
       this._render({ keepScroll: true });
       return;
     }
 
     const message = update.message;
-    const cached = this._messages.get(key);
-    if (cached) this._applyUpdate(cached, update);
-
+    if (update.kind === "message") this._arrived?.set(message.id, subscription);
     if (gateway && update.kind === "message") {
       const summary = gateway.conversations[update.conversation] || { count: 0 };
       gateway.conversations[update.conversation] = {
@@ -767,12 +863,30 @@ class MeshtasticChatPanel extends HTMLElement {
         text: message.text,
         direction: message.direction,
         from_short: message.from_short,
-        count: summary.count + 1,
+        // the gateway reports how many messages are stored, so use it as-is: the cached
+        // history limit may predate an increase while this browser was disconnected.
+        // Only an update without a count is estimated, capped by that cached limit.
+        count: Object.hasOwn(update, "count")
+          ? update.count
+          : Math.min(summary.count + 1, gateway.history_size ?? Infinity),
+        // the gateway reports the latest incoming message still in stored
+        // history, so trimming it out clears the unread dot without a reload
+        last_in_ts: Object.hasOwn(update, "last_in_ts")
+          ? update.last_in_ts
+          : message.direction === "in"
+            ? message.ts
+            : summary.last_in_ts || null,
       };
       if (!this._conversationInfo(gateway, update.conversation)) {
         // message from a node the gateway did not know when the list was loaded
         this._loadGateways();
       }
+    }
+    const cached = this._messages.get(key);
+    if (cached) {
+      this._applyUpdate(cached, update);
+      this._settleUnconfirmed(key);
+      this._trimHistory(update.entry_id, update.conversation, cached);
     }
 
     const isOpen = update.entry_id === this._entryId && update.conversation === this._conversation;
@@ -786,33 +900,81 @@ class MeshtasticChatPanel extends HTMLElement {
     else if (kind === "message") messages.push(message);
   }
 
+  // A message known only from the answer to sending it, because it was stored before the panel received live updates
+  // again. Everything that arrived since is stored after it, whatever the clock of Home Assistant said meanwhile.
+  _addSent(messages, { message, arrived }) {
+    if (messages.some((m) => m.id === message.id)) return;
+    const index = messages.findIndex((m) => arrived.has(m.id));
+    messages.splice(index < 0 ? messages.length : index, 0, message);
+  }
+
+  // bring loaded messages up to date with the updates received since they were requested
+  _applyUpdates(messages, updates) {
+    // Home Assistant sends updates and answers in order: everything up to the last message that the loaded history holds
+    // came before it was read, so a message missing from it was already trimmed or deleted
+    const loaded = new Set(messages.map((m) => m.id));
+    const last = updates.findLastIndex((u) => u.kind === "message" && loaded.has(u.message.id));
+    const cleared = updates.findLastIndex((u) => u.kind === "cleared");
+    updates.forEach((update, index) => {
+      if (update.kind === "sent") {
+        const isOlder = last > index || [...update.arrived].some((id) => loaded.has(id));
+        if (index > cleared && !isOlder) this._addSent(messages, update);
+      } else if (update.kind === "update" || index > last) {
+        if (update.kind === "cleared") messages.length = 0;
+        else this._applyUpdate(messages, update);
+      }
+    });
+  }
+
+  // Home Assistant drops the oldest messages of a full history. After the limit was lowered it keeps more until the next
+  // message, which the summary tells.
+  _trimHistory(entryId, conversation, messages) {
+    const gateway = this._gateways.find((g) => g.entry_id === entryId);
+    if (!gateway || !gateway.history_size) return;
+    const kept = Math.max(gateway.history_size, gateway.conversations[conversation]?.count || 0);
+    if (messages.length > kept) messages.splice(0, messages.length - kept);
+  }
+
   // older messages are only added in front of the message they were requested for, and only the latest reload counts;
   // returns whether the messages were loaded
   async _loadHistory(entryId, conversation, before) {
     const key = `${entryId}|${conversation}`;
     const request = { type: "meshtastic/chat/history", entry_id: entryId, conversation, limit: HISTORY_LIMIT };
     const updates = [];
-    if (before) request.before = before;
+    if (before) request.before_id = before;
     else this._reloads.set(key, updates);
+    const requestedFor = this._messages.get(key);
+    // a reload replaces the list, live updates change it in place and can drop the message the page was requested for
+    const isSuperseded = () => {
+      if (!before) return this._reloads.get(key) !== updates;
+      const shown = this._messages.get(key);
+      return shown !== requestedFor || shown?.[0]?.id !== before;
+    };
     try {
-      let messages = before ? await this._hass.callWS(request) : await this._loadShownPages(key, request);
+      let messages;
+      let error = null;
       if (before) {
+        const older = await this._hass.callWS(request);
         const shown = this._messages.get(key) || [];
-        if (!shown.length || shown[0].ts !== before) return false;
-        messages = [...messages, ...shown];
+        if (!shown.length || shown[0].id !== before) return false;
+        messages = [...older, ...shown];
       } else {
-        if (this._reloads.get(key) !== updates) return false;
+        ({ messages, error } = await this._loadShownPages(key, request));
+        if (isSuperseded()) return false;
         this._reloads.delete(key);
-        for (const update of updates) {
-          if (update.kind === "cleared") messages = [];
-          else this._applyUpdate(messages, update);
-        }
+        this._applyUpdates(messages, updates);
         this._outdated.delete(key);
+        if (error) this._partial.add(key);
+        else this._partial.delete(key);
       }
+      this._trimHistory(entryId, conversation, messages);
       this._messages.set(key, messages);
+      this._settleUnconfirmed(key);
+      if (error) this._showError(errorText(error));
       return true;
     } catch (err) {
-      if (!before && this._reloads.get(key) === updates) {
+      if (isSuperseded()) return false;
+      if (!before) {
         this._reloads.delete(key);
         this._outdated.add(key);
         if (!this._messages.has(key)) this._messages.set(key, []);
@@ -822,19 +984,30 @@ class MeshtasticChatPanel extends HTMLElement {
     }
   }
 
-  // the newest page, and the older ones back to the first message shown now
+  _needsLoad(key) {
+    return !this._messages.has(key) || this._outdated.has(key) || this._partial.has(key);
+  }
+
+  // The newest page, and the older ones back to the first message shown now. When an older page fails, the messages
+  // shown now stand in for it if they reach up to the loaded ones; otherwise the older ones can be loaded again later.
   async _loadShownPages(key, request) {
     let page = await this._hass.callWS(request);
     let messages = page;
-    const isShownEarlier = (first) => {
+    const isShownEarlier = () => {
       const [shown] = this._messages.get(key) || [];
-      return !!shown && !!first && shown.ts < first.ts;
+      return !!shown && !messages.some((m) => m.id === shown.id);
     };
-    while (isShownEarlier(page[0])) {
-      page = await this._hass.callWS({ ...request, before: page[0].ts });
+    while (page.length === request.limit && isShownEarlier()) {
+      try {
+        page = await this._hass.callWS({ ...request, before_id: page[0].id });
+      } catch (error) {
+        const shown = this._messages.get(key) || [];
+        const older = shown.slice(0, Math.max(0, shown.findIndex((m) => m.id === messages[0].id)));
+        return { messages: [...older, ...messages], error };
+      }
       messages = [...page, ...messages];
     }
-    return messages;
+    return { messages, error: null };
   }
 
   // reload the gateways and the open conversation; the others are loaded again when they are opened
@@ -861,6 +1034,11 @@ class MeshtasticChatPanel extends HTMLElement {
   _gatewayNotice(gateway) {
     if (!gateway.available) return OFFLINE_TEXT;
     return gateway.targets_loaded === false ? TARGETS_LOADING_TEXT : "";
+  }
+
+  _isChannelGone(gateway) {
+    if (!gateway || !this._conversation || this._isUnconfirmedChannel(gateway, this._conversation)) return false;
+    return !this._conversationInfo(gateway, this._conversation);
   }
 
   _isUnconfirmedChannel(gateway, conversation) {
@@ -892,7 +1070,10 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!summary) return false;
     const lastRead = (this._persisted.lastRead[gateway.entry_id] || {})[conversation] || 0;
     const loaded = this._messages.get(`${gateway.entry_id}|${conversation}`) || [];
-    return [summary, ...loaded].some((m) => m.direction === "in" && m.ts > lastRead);
+    // the latest incoming message counts even when a reply is the newest summary
+    // and this browser never loaded the history holding it
+    if (summary.last_in_ts && summary.last_in_ts > lastRead) return true;
+    return loaded.some((m) => m.direction === "in" && m.ts > lastRead);
   }
 
   _markReadAtEnd() {
@@ -914,8 +1095,11 @@ class MeshtasticChatPanel extends HTMLElement {
   }
 
   _isThreadVisible() {
-    if (this._mapView || !this.isConnected) return false;
-    return !this._narrow || (this._showThread && !this._details);
+    return this.isConnected && this._isThreadInLayout();
+  }
+
+  _isThreadInLayout() {
+    return !this._mapView && (!this._narrow || (this._showThread && !this._details));
   }
 
   _language() {
@@ -980,7 +1164,25 @@ class MeshtasticChatPanel extends HTMLElement {
       : 'title="Favourite on the gateway"';
     return `<span class="star ${node.favorite ? "on" : ""} ${large ? "large" : ""}" ${interactive} aria-label="${escapeHtml(
       node.favorite ? "Favourite" : label
-    )}">${node.favorite ? "★" : "☆"}</span>`;
+    )}"><ha-icon icon="${node.favorite ? "mdi:star" : "mdi:star-outline"}"></ha-icon></span>`;
+  }
+
+  // like the star: shown while pointing at the node, and always when it is on
+  _ignoreMark(node, { canIgnore }) {
+    if (!canIgnore && !node.ignored) return "";
+    const label = node.ignored ? "Ignored – click to stop ignoring this node" : "Ignore this node";
+    const interactive = canIgnore
+      ? `data-action="ignore" data-node="${node.num}" data-ignored="${!node.ignored}" role="button" tabindex="0" title="${label}" aria-label="${label}"`
+      : 'role="img" title="Ignored by the gateway" aria-label="Ignored"';
+    return `<span class="ignore-mark ${node.ignored ? "on" : ""}" ${interactive}><ha-icon icon="mdi:cancel"></ha-icon></span>`;
+  }
+
+  _ignoreButton(node, { canIgnore, busy }) {
+    if (!canIgnore || node.is_gateway) return "";
+    const label = node.ignored ? "Stop ignoring this node" : "Ignore this node";
+    return `<button class="icon-button ignore ${node.ignored ? "on" : ""}" data-action="ignore" data-node="${node.num}" data-ignored="${!node.ignored}" aria-pressed="${!!node.ignored}" aria-label="${label}" title="${label}" ${busy ? "disabled" : ""}>
+      <ha-icon icon="mdi:cancel"></ha-icon>
+    </button>`;
   }
 
   // navigate inside Home Assistant without a page reload
@@ -1017,7 +1219,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!this._entryId || !conversation) return;
 
     const key = `${this._entryId}|${conversation}`;
-    if (!this._messages.has(key) || this._outdated.has(key)) {
+    if (this._needsLoad(key)) {
       await this._loadHistory(this._entryId, conversation);
     }
     if (this._conversation === conversation) {
@@ -1031,13 +1233,26 @@ class MeshtasticChatPanel extends HTMLElement {
   async _send() {
     const gateway = this._gateway();
     const conversation = this._conversation;
-    const draft = this._textarea.value;
-    const text = draft.trim();
-    if (!gateway || !conversation || !text || this._sending) return;
+    const edit = this._draftEdit;
+    const text = this._textarea.value.trim();
+    if (!gateway || !conversation || !text || this._sending || this._isChannelGone(gateway)) return;
     if (this._composedLength(text) > gateway.max_bytes) return;
 
     const reply = this._reply && this._reply.entryId === gateway.entry_id && this._reply.conversation === conversation ? this._reply : null;
     this._sending = true;
+    const key = `${gateway.entry_id}|${conversation}`;
+    const before = this._messages.get(key);
+    const sending = {
+      key,
+      edit,
+      reply,
+      text: this._composed(text),
+      known: new Set((before || []).map((m) => m.id)),
+      latest: gateway.conversations[conversation], // tells what was stored while the messages are not loaded
+    };
+    this._unconfirmed.delete(key);
+    const received = new Map();
+    this._arrived = received;
     this._updateComposer();
     try {
       const message = await this._hass.callWS({
@@ -1045,26 +1260,75 @@ class MeshtasticChatPanel extends HTMLElement {
         entry_id: gateway.entry_id,
         conversation,
         text,
+        ...(this._draftChannel ? { fingerprint: this._draftChannel } : {}),
         ...(reply ? { reply_to: reply.id } : {}),
       });
       // the user may have moved on while the request was pending: the result belongs to the conversation it
-      // was sent in. Normally the subscription delivers the message first; this covers a missing subscription.
-      const cached = this._messages.get(`${gateway.entry_id}|${conversation}`);
+      // was sent in. Normally the subscription delivers the message first, and what became of it since is known; this
+      // covers a missing subscription.
+      const cached = this._messages.get(key);
+      const isMissed = !received.has(message.id);
+      // a missed message was stored while the panel was not subscribed: after everything an earlier subscription
+      // brought, and before everything this one did
+      const arrived = new Set([...received.keys()].filter((id) => received.get(id) === this._subscription));
+      const sent = { kind: "sent", message, arrived };
+      if (isMissed) this._reloads.get(key)?.push(sent);
       const stillOpen = this._entryId === gateway.entry_id && this._conversation === conversation;
-      if (cached && !cached.some((m) => m.id === message.id)) cached.push(message);
-      if (cached && stillOpen) this._renderMessages({ stickToBottom: true });
-      if (stillOpen && this._textarea.value === draft) {
-        this._textarea.value = "";
-        this._autoGrow();
+      if (cached && isMissed) {
+        this._addSent(cached, sent);
+        this._trimHistory(gateway.entry_id, conversation, cached);
       }
-      if (this._reply === reply) this._cancelReply();
+      if (cached && stillOpen) this._renderMessages({ stickToBottom: true });
+      this._clearSent(sending);
     } catch (err) {
-      this._showError(errorText(err));
+      const error = this._showError(errorText(err));
+      if ((err?.error?.code ?? err?.code) === ERR_CONNECTION_LOST) {
+        this._unconfirmed.set(key, { ...sending, error });
+        this._settleUnconfirmed(key);
+      }
+      if (err && err.code === "channel_changed") this._loadGateways();
     } finally {
       this._sending = false;
+      this._arrived = null;
       this._updateComposer();
       this._textarea.focus();
     }
+  }
+
+  // the text box keeps what was edited since
+  _clearSent({ key, edit, reply }) {
+    if (key === this._draftKey) {
+      if (this._draftEdit === edit) this._setDraft("");
+    } else if ((this._drafts.get(key) || {}).edit === edit) {
+      this._drafts.delete(key);
+    }
+    if (this._reply === reply) this._cancelReply();
+  }
+
+  // Home Assistant can have sent a message although the connection was lost before it said so. Once the message shows up,
+  // its text must not stay in the text box as if it still had to be sent.
+  _settleUnconfirmed(key) {
+    const lost = this._unconfirmed.get(key);
+    const messages = this._messages.get(key);
+    if (!lost || !messages) return;
+    // older pages can bring the same text from before: only what is stored after the messages known then counts
+    const { known, latest } = lost;
+    const isKnown = (m) => (known.size ? known.has(m.id) : m.ts === latest?.ts && m.text === latest.text);
+    const last = messages.findLastIndex(isKnown);
+    if (last < 0 && !known.size && latest) return;
+    const later = messages.slice(last + 1);
+    // another user of Home Assistant can send the same text, and the same user can answer another message with it
+    const user = this._hass.user?.name ?? null;
+    const isSent = (m) =>
+      m.direction === "out" &&
+      m.text === lost.text &&
+      (m.sent_by ?? null) === user &&
+      (m.reply_preview?.id ?? null) === (lost.reply?.id ?? null);
+    if (!later.some(isSent)) return;
+    this._unconfirmed.delete(key);
+    this._clearSent(lost);
+    if (this._shownError === lost.error) lost.error.el.hidden = true; // an error of something else stays
+    this._updateComposer();
   }
 
   // ---------- replies and emoji ----------
@@ -1144,8 +1408,7 @@ class MeshtasticChatPanel extends HTMLElement {
     textarea.setRangeText(emoji, start, end, "end");
     this._rememberEmoji(emoji);
     textarea.focus();
-    this._autoGrow();
-    this._updateComposer();
+    this._onDraftEdited();
   }
 
   async _clearConversation() {
@@ -1168,7 +1431,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const key = `${this._entryId}|${this._conversation}`;
     const messages = this._messages.get(key) || [];
     if (!messages.length) return;
-    if (!(await this._loadHistory(this._entryId, this._conversation, messages[0].ts))) return;
+    if (!(await this._loadHistory(this._entryId, this._conversation, messages[0].id))) return;
     if (key !== `${this._entryId}|${this._conversation}`) return;
     this._renderMessages();
   }
@@ -1197,6 +1460,56 @@ class MeshtasticChatPanel extends HTMLElement {
     }
   }
 
+  // not shown before the gateway has confirmed it: the node must not look ignored while its messages still come in
+  async _setIgnored(num, ignored) {
+    const gateway = this._gateway();
+    const key = gateway && `${gateway.entry_id}|${num}`;
+    if (!gateway || !gateway.can_ignore || this._ignoring.has(key)) return;
+    // the node in the list and in the open details, as they are now: both can be loaded again in the meantime
+    const shown = () => {
+      const listed = (this._gateways.find((g) => g.entry_id === gateway.entry_id)?.nodes || []).find((n) => n.num === num);
+      const details = this._details;
+      const isOpen = details && details.kind === "node" && details.id === num && details.entryId === gateway.entry_id;
+      return [isOpen ? details.data : null, listed].filter(Boolean);
+    };
+    const [subject] = shown();
+    if (!subject) return;
+    const name = subject.long_name;
+    const gatewayName = gateway.gateway.long_name || gateway.title;
+    const prompt = ignored
+      ? `Ignore "${name}" on ${gatewayName}?\n\nThe gateway drops everything it receives from this node, so its messages no longer arrive here or in any app connected to the gateway, and the gateway does not relay them. It also deletes what it knows about the node, such as its position and, depending on the firmware, its public key.\n\nMessages already stored in Home Assistant stay. The node disappears from the list; to see it again or stop ignoring it, choose “Ignored nodes” under Show.`
+      : `Stop ignoring "${name}" on ${gatewayName}?\n\nMessages sent in the meantime are not recovered. Direct messages can fail until the gateway has heard the public key of the node again.`;
+    // eslint-disable-next-line no-alert
+    if (!window.confirm(prompt)) return;
+    this._ignoring.add(key);
+    this._renderDetails();
+    let error = null;
+    try {
+      await this._hass.callWS({ type: "meshtastic/chat/ignore", entry_id: gateway.entry_id, node_id: num, ignored });
+      for (const node of shown()) node.ignored = ignored;
+    } catch (err) {
+      error = `Could not ${ignored ? "ignore" : "stop ignoring"} ${name}: ${errorText(err)}`;
+    }
+    if (error) {
+      this._ignoring.delete(key);
+      this._render({ keepScroll: true });
+      this._showError(error);
+      return;
+    }
+    this._render({ keepScroll: true });
+    // the gateway also deleted what it knew about the node, such as its position and maybe its key; the node can be
+    // changed again once that is read, or an answer from before the next change would undo it here
+    const details = this._details;
+    const isOpen = details && details.kind === "node" && details.id === num && details.entryId === gateway.entry_id;
+    const [node] = await Promise.all([
+      isOpen ? this._hass.callWS({ type: "meshtastic/chat/node", entry_id: gateway.entry_id, node_id: num }).catch(() => null) : null,
+      this._loadGateways({ keepOnError: true }),
+    ]);
+    this._ignoring.delete(key);
+    if (node && this._details === details) details.data = node;
+    this._renderDetails();
+  }
+
   _openDetailsFor(conversation) {
     const info = this._conversationInfo(this._gateway(), conversation);
     if (!info) return;
@@ -1207,11 +1520,15 @@ class MeshtasticChatPanel extends HTMLElement {
     const gateway = this._gateway();
     const free = (gateway && gateway.free_channel_indexes) || [];
     const pending = gateway && this._creating.get(gateway.entry_id);
-    if (!gateway || !gateway.can_manage_channels || !(pending || free.length)) return;
+    const failed = gateway && this._failedChannels.get(gateway.entry_id);
+    if (!gateway || !gateway.can_manage_channels || !(pending || failed || free.length)) return;
     const open = this._details;
     const isOpen = open && open.kind === "new-channel" && open.entryId === gateway.entry_id;
     this._hideTooltip();
-    this._details = pending || {
+    const tried = isOpen && isSet(open.triedSlot) ? open : null;
+    // the form of another channel must not pass its values on to this one
+    if (!isOpen) this._detailsEl.querySelector("form.channel-form")?.remove();
+    this._details = pending || tried || failed || {
       kind: "new-channel",
       id: isOpen && free.includes(open.id) ? open.id : free[0],
       entryId: gateway.entry_id,
@@ -1221,6 +1538,7 @@ class MeshtasticChatPanel extends HTMLElement {
       busy: null,
       results: {},
     };
+    this._detailsErrorEl = null;
     this._applyLayout();
     this._renderDetails();
     const name = this._detailsEl.querySelector("input[name=name]");
@@ -1423,6 +1741,12 @@ class MeshtasticChatPanel extends HTMLElement {
     return draft;
   }
 
+  // only what was edited: a field left alone follows the node, or saving would put its older value back
+  _settingsFormDraft(form) {
+    const { index, fields } = this._channelFormDraft(form);
+    return { index, fields: Object.fromEntries(Object.entries(fields).filter(([name, value]) => value !== this._settingsAsRead[name])) };
+  }
+
   _restoreChannelFormDraft(form, draft) {
     for (const [name, value] of Object.entries(draft.fields)) {
       const element = this._formField(form, name);
@@ -1434,6 +1758,19 @@ class MeshtasticChatPanel extends HTMLElement {
     const custom = this._formField(form, "custom_key");
     const key = this._formField(form, "key");
     if (custom && key) custom.hidden = key.value !== "custom";
+  }
+
+  // finds a field or a button again after the form was drawn anew
+  _formSelector({ name, type, dataset }) {
+    if (name) return `[name="${name}"]`;
+    return dataset.action ? `[data-action="${dataset.action}"]` : `[type="${type}"]`;
+  }
+
+  _restoreFocus(form, typing) {
+    const element = typing && form.querySelector(typing.selector);
+    if (!element) return;
+    element.focus({ preventScroll: true });
+    if (isSet(typing.caret[0])) element.setSelectionRange(...typing.caret); // not on a select, a checkbox, a number or a button
   }
 
   _channelFormValues(form) {
@@ -1473,6 +1810,7 @@ class MeshtasticChatPanel extends HTMLElement {
       this._showError(this._gatewayNotice(gateway) || NO_SLOT_TEXT);
       return;
     }
+    if (creating && this._triedSlotChannel(gateway, details)) return;
     const current = creating ? null : details.data;
     const message = { type: "meshtastic/chat/channel/set", entry_id: gateway.entry_id, index: values.index };
     const changes = [];
@@ -1517,7 +1855,10 @@ class MeshtasticChatPanel extends HTMLElement {
           .join("\n")}\n\nThe gateway applies them immediately.`;
     // eslint-disable-next-line no-alert
     if (!window.confirm(prompt)) return;
-    if (creating) this._creating.set(gateway.entry_id, details);
+    if (creating) {
+      details.draft = this._channelFormDraft(form);
+      this._creating.set(gateway.entry_id, details);
+    }
     try {
       await this._applyChannel(message, details, creating ? "Creating…" : "Saving…");
     } finally {
@@ -1526,6 +1867,111 @@ class MeshtasticChatPanel extends HTMLElement {
         this._renderList();
       }
     }
+  }
+
+  // the free slots, and the one this form tried to create a channel in
+  _newChannelSlots(gateway, details) {
+    const free = gateway.free_channel_indexes || [];
+    return isSet(details.triedSlot) ? [...new Set([...free, details.triedSlot])].sort((a, b) => a - b) : free;
+  }
+
+  // choose another slot when the chosen one is gone; the form shown now moves along, so that its draft is kept
+  _leaveMissingSlot(gateway, details) {
+    const slots = this._newChannelSlots(gateway, details);
+    if (details.busy || !slots.length || slots.includes(details.id)) return;
+    const index = gateway.free_channel_indexes?.[0] ?? details.triedSlot;
+    const form = this._detailsEl.querySelector("form.channel-form");
+    if (form && form.dataset.index === String(details.id)) form.dataset.index = index;
+    details.id = index;
+  }
+
+  // the channel in the slot this form tried to create one in, once the gateway lists it
+  _triedSlotChannel(gateway, details) {
+    if (!gateway || details.kind !== "new-channel" || details.id !== details.triedSlot) return null;
+    return gateway.channels.find((channel) => channel.index === details.triedSlot) || null;
+  }
+
+  _triedSlotNotice(gateway, details) {
+    if (details.busy || details.id !== details.triedSlot) return "";
+    const channel = this._triedSlotChannel(gateway, details);
+    if (channel) {
+      const advice = (gateway.free_channel_indexes || []).length ? " If that is not the channel you want, choose another slot to create yours." : "";
+      return `
+        <div class="hint" role="status">Channel ${channel.index} now holds "${escapeHtml(channel.name)}".${advice}</div>
+        <div class="actions">
+          <button type="button" class="chip-button" data-action="open-channel" data-index="${channel.index}">
+            <ha-icon icon="mdi:information-outline"></ha-icon>Show channel ${channel.index}
+          </button>
+        </div>`;
+    }
+    if (!details.isUnconfirmed) return "";
+    return `<div class="hint" role="status">It is not known yet whether channel ${details.id} was created. You can try again in this slot: nothing is overwritten if it was.</div>`;
+  }
+
+  // whether a creation without an answer worked: the channel read from the slot has the settings that were sent. After
+  // a rejection it is somebody else's channel, whatever its settings.
+  _isCreatedAfterAll(details, channel) {
+    if (!channel || !details || details.kind !== "new-channel" || !details.draft || !details.isUnconfirmed) return false;
+    const { fields } = details.draft;
+    const name = fields.name.trim();
+    const bits = channel.position_precision_bits || 0;
+    const wantedBits = Number(fields.position_precision);
+    return (
+      channel.index === details.triedSlot &&
+      // the firmware stores the name "Default" as an empty one (Channels::fixupChannel)
+      channel.settings_name === (name === "Default" ? "" : name) &&
+      channel.uplink_enabled === fields.uplink_enabled &&
+      channel.downlink_enabled === fields.downlink_enabled &&
+      // since 2.8 it limits the precision of a public channel (MAX_POSITION_PRECISION_PUBLIC_KEY)
+      (bits === wantedBits || (bits === MAX_PUBLIC_PRECISION_BITS && wantedBits > bits && this._isPublicKey(fields))) &&
+      this._hasChosenKey(channel, fields)
+    );
+  }
+
+  // the key that was sent, as a byte string; null for a random one, which the backend chooses, and for an unreadable one
+  _chosenKey(fields) {
+    if (fields.key !== "custom") return { default: "\x01", none: "" }[fields.key] ?? null;
+    try {
+      return atob(fields.custom_key.trim());
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // whether anyone has the key that was sent: none, a one-byte key, or the default key whatever its last byte
+  // (Channels::usesPublicKey)
+  _isPublicKey(fields) {
+    const key = this._chosenKey(fields);
+    if (key === null) return false;
+    return key.length <= 1 || (key.length === DEFAULT_KEY.length && key.slice(0, -1) === DEFAULT_KEY.slice(0, -1));
+  }
+
+  _hasChosenKey(channel, fields) {
+    const chosen = this._chosenKey(fields);
+    // only the length is known of a random key
+    if (chosen === null) return channel.key_bytes === RANDOM_KEY_BYTES[fields.key];
+    // the firmware stores the full default key as its one-byte index (Channels::fixupChannel)
+    const keys = [DEFAULT_KEY, "\x01"].includes(chosen) ? [DEFAULT_KEY, "\x01"] : [chosen];
+    const key = keys.find(({ length }) => length === channel.key_bytes);
+    if (!key) return key === "";
+    try {
+      const settings = atob(channel.settings_url.split("#")[1].replace(/-/g, "+").replace(/_/g, "/"));
+      // the psk is field 2 of the ChannelSettings in the link, preceded by its length
+      return settings.includes(`\x12${String.fromCharCode(key.length)}${key}`);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // the draft of a new channel is kept until the channel in its slot is read and turns out to be the one it was sent for
+  async _showChannel(index) {
+    const tried = this._details;
+    const opened = this._openDetails("channel", index);
+    const shown = this._details;
+    await opened;
+    if (this._details !== shown || !this._isCreatedAfterAll(tried, shown?.data)) return;
+    this._failedChannels.delete(tried.entryId);
+    this._renderList();
   }
 
   async _disableChannel() {
@@ -1555,16 +2001,34 @@ class MeshtasticChatPanel extends HTMLElement {
       return;
     }
     details.busy = busyLabel;
+    if (details.kind === "new-channel" && details.triedSlot !== message.index) {
+      details.triedSlot = message.index;
+      details.isUnconfirmed = false;
+    }
     this._renderDetails();
     let result;
     try {
       // the slot can hold another channel by now; the gateway only applies the change to the one shown here
       result = await this._hass.callWS({ ...message, expected_url: details.data.settings_url ?? null });
     } catch (err) {
-      details.busy = null;
-      if (this._details === details) this._renderDetails();
-      this._showError(errorText(err));
+      if (details.kind === "new-channel") {
+        if (err?.code === "invalid_format") {
+          details.isUnconfirmed = false;
+          await this._loadGateways({ keepOnError: true });
+        } else if (!["not_found", "unauthorized"].includes(err?.code)) {
+          details.isUnconfirmed = true;
+        }
+      }
+      details.busy = null; // only now, so a retry cannot succeed before this failure is noted
+      const isShown = this._details === details;
+      if (details.kind === "new-channel") this._failedChannels.set(details.entryId, details);
+      if (isShown) this._renderDetails();
+      if (!isShown || !this._triedSlotChannel(this._gateway(), details)) this._showError(errorText(err));
       return;
+    }
+    if (details.kind === "new-channel") {
+      delete details.draft;
+      this._failedChannels.delete(details.entryId);
     }
     await this._loadGateways();
     details.busy = null;
@@ -1573,6 +2037,7 @@ class MeshtasticChatPanel extends HTMLElement {
       this._closeDetails({ render: false });
       if (this._conversation === result.conversation) this._selectConversation(this._defaultConversation(this._gateway()), { showThread: false });
       this._render({ keepScroll: true });
+      if (this._loadError) this._showError(this._loadError);
       return;
     }
     // show the stored channel; a new channel also becomes the open conversation
@@ -1586,7 +2051,7 @@ class MeshtasticChatPanel extends HTMLElement {
       this._persisted.conversation[this._entryId] = result.conversation;
       saveState(this._persisted);
       const key = `${this._entryId}|${result.conversation}`;
-      if (!this._messages.has(key) || this._outdated.has(key)) {
+      if (this._needsLoad(key)) {
         this._loadHistory(this._entryId, result.conversation).then(() => {
           if (key === `${this._entryId}|${this._conversation}`) this._renderMessages({ stickToBottom: true });
         });
@@ -1594,6 +2059,7 @@ class MeshtasticChatPanel extends HTMLElement {
     }
     this._applyLayout();
     this._render({ keepScroll: isOpen });
+    if (this._loadError) this._showError(this._loadError);
   }
 
   async _copyText(text) {
@@ -1610,31 +2076,31 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!gateway) return;
     this._hideTooltip();
     const previous = this._details;
-    const details = { kind, id, entryId: gateway.entry_id, data: null, error: null, loading: true, busy: null, results: {} };
+    const details = { kind, id, entryId: gateway.entry_id, data: null, error: null, loading: true, busy: null, results: {}, reads: 0, outdated: false };
     if (previous && previous.kind === kind && previous.id === id && previous.entryId === gateway.entry_id) {
       // reopening the same node keeps the results of earlier requests
       details.results = previous.results;
     }
     this._details = details;
+    this._detailsErrorEl = null;
     this._applyLayout();
     this._renderDetails();
     this._renderList();
     try {
-      if (kind === "channel") {
-        details.data = await this._hass.callWS({ type: "meshtastic/chat/channel", entry_id: gateway.entry_id, index: id });
-      } else {
-        details.data = await this._hass.callWS({ type: "meshtastic/chat/node", entry_id: gateway.entry_id, node_id: id });
-      }
+      await this._readDetails(details);
     } catch (err) {
       details.error = errorText(err);
     }
     details.loading = false;
-    if (this._details === details) this._renderDetails();
+    if (this._details !== details) return;
+    this._renderDetails();
+    this._refreshOutdatedDetails();
   }
 
   _closeDetails({ render = true } = {}) {
     if (!this._details) return;
     this._details = null;
+    this._detailsErrorEl = null;
     this._unmountMap();
     if (render) {
       this._applyLayout();
@@ -1669,26 +2135,96 @@ class MeshtasticChatPanel extends HTMLElement {
     if (this._details === details) this._renderDetails();
   }
 
-  _composedLength(text) {
+  // the text as it is sent
+  _composed(text) {
     const gateway = this._gateway();
     const prefix = gateway && gateway.prefix ? `${gateway.prefix}: ` : "";
-    return utf8Length(prefix + text);
+    return prefix + text;
+  }
+
+  _composedLength(text) {
+    return utf8Length(this._composed(text));
   }
 
   _showError(message) {
-    const target = this._details && this._detailsErrorEl ? this._detailsErrorEl : this._errorEl;
-    target.textContent = message;
-    target.hidden = false;
+    if (this._shownError) this._shownError.el.hidden = true;
+    // one for each call, so an error can be told from a later one with the same text
+    const error = { el: this._errorTarget() };
+    this._shownError = error;
+    error.el.textContent = message;
+    error.el.hidden = false;
     window.clearTimeout(this._errorTimer);
     this._errorTimer = window.setTimeout(() => {
-      target.hidden = true;
+      error.el.hidden = true;
     }, 8000);
+    return error;
+  }
+
+  // the error line of a pane that is visible now, or once the panel is shown again
+  _errorTarget() {
+    if (this._details && this._detailsErrorEl) return this._detailsErrorEl;
+    if (this._isThreadInLayout()) return this._errorEl;
+    // without the conversation there is the list, except on phones while the map is open
+    return this._narrow && this._mapView ? this._mapErrorEl : this._listErrorEl;
+  }
+
+  // The pane with the error can be hidden before the time of the error is up. Details that are rendered again drop their
+  // own error, but not one that was moved there. When nobody did anything, as after a reconnect, they keep both.
+  _moveError({ keepError = false } = {}) {
+    const error = this._shownError;
+    if (!error || error.el.hidden) return;
+    const isInPanel = this.shadowRoot.contains(error.el); // not when its details were drawn again
+    if (!isInPanel && !error.isMoved && !keepError) return;
+    const target = this._errorTarget();
+    if (target === error.el) return;
+    target.textContent = error.el.textContent;
+    target.hidden = false;
+    if (isInPanel) error.isMoved = true; // it comes from another pane
+    error.el.hidden = true;
+    error.el = target;
+  }
+
+  // keep the text box of each conversation apart, so a message can't end up in another one
+  _showDraft(info) {
+    const key = `${this._entryId}|${this._conversation}`;
+    if (key !== this._draftKey) {
+      if (this._draftKey) {
+        const left = { text: this._textarea.value, edit: this._draftEdit, channel: this._draftChannel, notice: this._draftNotice };
+        this._drafts.set(this._draftKey, left);
+      }
+      const draft = this._drafts.get(key);
+      this._draftKey = key;
+      this._draftNotice = draft ? draft.notice : "";
+      this._draftChannel = draft ? draft.channel : null;
+      this._draftEdit = draft ? draft.edit : 0;
+      this._setDraft(draft ? draft.text : "");
+    }
+    const channel = info && info.fingerprint;
+    if (!channel || this._gateway().targets_loaded === false) return;
+    if (this._draftChannel && this._draftChannel !== channel && this._textarea.value) {
+      this._setDraft("");
+      this._draftEdit = ++this._edits;
+      this._draftNotice = "Another channel is in this slot now, or its name or key changed. The unsent text was removed.";
+    }
+    this._draftChannel = channel;
+  }
+
+  _onDraftEdited() {
+    this._draftEdit = ++this._edits;
+    this._autoGrow();
+    this._updateComposer();
+  }
+
+  _setDraft(text) {
+    this._textarea.value = text;
+    this._autoGrow();
   }
 
   _autoGrow() {
     const textarea = this._textarea;
     textarea.style.height = "auto";
-    textarea.style.height = `${Math.min(textarea.scrollHeight, 160)}px`;
+    // a hidden text box has no height; it is measured again when it is shown
+    if (textarea.scrollHeight) textarea.style.height = `${Math.min(textarea.scrollHeight, 160)}px`;
   }
 
   // ---------- tooltip ----------
@@ -1713,6 +2249,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (isSet(node.battery_level)) rows.push(["Battery", batteryText(node.battery_level)]);
     const flags = [];
     if (node.favorite) flags.push("favourite");
+    if (node.ignored) flags.push("ignored");
     if (node.has_public_key) flags.push("public key");
     if (node.has_position) flags.push("position");
     if (flags.length) rows.push(["Flags", flags.join(", ")]);
@@ -1902,12 +2439,14 @@ class MeshtasticChatPanel extends HTMLElement {
             <input type="search" placeholder="Search channels and nodes" aria-label="Search channels and nodes" />
           </div>
           <nav class="conversations" aria-label="Conversations"></nav>
+          <div class="error" role="alert" hidden></div>
         </aside>
         <main class="thread">
           <header class="thread-header"></header>
           <div class="messages" role="log" aria-live="polite"></div>
           <div class="error" role="alert" hidden></div>
           <p class="offline" role="status" hidden></p>
+          <p class="draft-notice" role="status" hidden></p>
           <div class="reply-bar" hidden>
             <ha-icon icon="mdi:reply"></ha-icon>
             <div class="reply-bar-text"><span class="reply-bar-name"></span><span class="reply-bar-snippet"></span></div>
@@ -1944,6 +2483,7 @@ class MeshtasticChatPanel extends HTMLElement {
         </main>
         <section class="fullmap" aria-label="Map of the mesh" hidden></section>
         <aside class="details" aria-label="Details" hidden></aside>
+        <div class="error map-error" role="alert" hidden></div>
       </div>
       <div class="tooltip" role="tooltip" hidden></div>
     `;
@@ -1957,12 +2497,15 @@ class MeshtasticChatPanel extends HTMLElement {
     this._listEl = root.querySelector(".conversations");
     this._headerEl = root.querySelector(".thread-header");
     this._messagesEl = root.querySelector(".messages");
-    this._errorEl = root.querySelector(".error");
+    this._errorEl = root.querySelector(".thread .error");
+    this._listErrorEl = root.querySelector(".sidebar .error");
+    this._mapErrorEl = root.querySelector(".map-error");
     this._detailsEl = root.querySelector(".details");
     this._fullMapEl = root.querySelector(".fullmap");
     this._detailsErrorEl = null;
     this._tooltipEl = root.querySelector(".tooltip");
     this._offlineEl = root.querySelector(".offline");
+    this._draftNoticeEl = root.querySelector(".draft-notice");
     this._replyEl = root.querySelector(".reply-bar");
     this._emojiEl = root.querySelector(".emoji-picker");
     this._emojiAllEl = root.querySelector(".emoji-all");
@@ -2050,6 +2593,13 @@ class MeshtasticChatPanel extends HTMLElement {
         this._toggleFavorite(Number(star.dataset.node));
         return;
       }
+      const ignore = ev.target.closest("[data-action=ignore]");
+      if (ignore) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this._setIgnored(Number(ignore.dataset.node), ignore.dataset.ignored === "true");
+        return;
+      }
       const item = ev.target.closest("[data-conversation]");
       if (item) {
         ev.preventDefault();
@@ -2092,14 +2642,17 @@ class MeshtasticChatPanel extends HTMLElement {
       const { dataset } = action;
       if (dataset.action === "close-details") this._closeDetails();
       else if (dataset.action === "favorite") this._toggleFavorite(Number(dataset.node));
+      else if (dataset.action === "ignore") this._setIgnored(Number(dataset.node), dataset.ignored === "true");
       else if (dataset.action === "request") this._nodeRequest(dataset.request);
       else if (dataset.action === "navigate") this._navigate(dataset.href);
       else if (dataset.action === "more-info") this._moreInfo(dataset.entity);
       else if (dataset.action === "open-conversation") this._selectConversation(dataset.conversation);
       else if (dataset.action === "open-node") this._openDetails("node", Number(dataset.node));
+      else if (dataset.action === "open-channel") this._showChannel(Number(dataset.index));
       else if (dataset.action === "open-map") this._openFullMap(Number(dataset.node));
       else if (dataset.action === "copy") this._copyText(dataset.text);
       else if (dataset.action === "disable-channel") this._disableChannel();
+      else if (dataset.action === "edit-settings") this._editSettings(dataset.settings);
     });
     this._detailsEl.addEventListener("editable-location-clicked", (ev) => this._onMapLocationClicked(ev));
     this._detailsEl.addEventListener("hass-more-info", (ev) => {
@@ -2110,10 +2663,11 @@ class MeshtasticChatPanel extends HTMLElement {
       this._openDetails("node", Number(entityId.slice(MAP_ENTITY_PREFIX.length)));
     });
     this._detailsEl.addEventListener("submit", (ev) => {
-      const form = ev.target.closest("form.channel-form");
+      const form = ev.target.closest("form.edit-form");
       if (!form) return;
       ev.preventDefault();
-      this._saveChannel(form);
+      if (form.matches(".settings-form")) this._saveSettings(form);
+      else this._saveChannel(form);
     });
     this._detailsEl.addEventListener("keydown", (ev) => {
       if ((ev.key === "Enter" || ev.key === " ") && ev.target.closest("[data-action=favorite]")) {
@@ -2123,6 +2677,7 @@ class MeshtasticChatPanel extends HTMLElement {
     });
     this._detailsEl.addEventListener("change", (ev) => {
       if (ev.target.matches("select.telemetry-type")) this._telemetryType = ev.target.value;
+      if (ev.target.matches("select[name=role]")) this._showRoleHint(ev.target.form);
       if (ev.target.matches("select[name=key]")) {
         const custom = this._formField(ev.target.form, "custom_key");
         custom.hidden = ev.target.value !== "custom";
@@ -2131,6 +2686,10 @@ class MeshtasticChatPanel extends HTMLElement {
       if (ev.target.matches("select[name=index]") && this._details) {
         this._details.id = Number(ev.target.value);
         ev.target.form.dataset.index = ev.target.value;
+        if (isSet(this._details.triedSlot)) {
+          this._renderDetails();
+          this._detailsEl.querySelector("select[name=index]")?.focus();
+        }
       }
     });
 
@@ -2183,10 +2742,7 @@ class MeshtasticChatPanel extends HTMLElement {
       }
     });
 
-    this._textarea.addEventListener("input", () => {
-      this._autoGrow();
-      this._updateComposer();
-    });
+    this._textarea.addEventListener("input", () => this._onDraftEdited());
   }
 
   _applyLayout() {
@@ -2195,6 +2751,8 @@ class MeshtasticChatPanel extends HTMLElement {
     this._layoutEl.classList.toggle("show-thread", !!this._showThread);
     this._layoutEl.classList.toggle("show-details", !!this._details);
     this._layoutEl.classList.toggle("show-map", !!this._mapView);
+    this._moveError();
+    this._autoGrow();
   }
 
   _render({ keepScroll = false } = {}) {
@@ -2202,7 +2760,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._renderGatewaySelect();
     this._renderList();
     this._renderThread({ keepScroll });
-    this._renderDetails();
+    this._renderDetails({ keepError: true });
   }
 
   _renderGatewaySelect() {
@@ -2261,6 +2819,7 @@ class MeshtasticChatPanel extends HTMLElement {
         const current = this._nodeChoice(section, kind);
         const open = this._menu === menu;
         const choices = Object.entries(options)
+          .filter(([, { only }]) => !only || only === section)
           .map(
             ([value, option]) =>
               `<button role="menuitemradio" aria-checked="${value === current}" data-action="node-choice" data-section="${section}" data-kind="${kind}" data-value="${value}">${option.label}${value === current ? `<ha-icon icon="mdi:check"></ha-icon>` : ""}</button>`
@@ -2308,11 +2867,17 @@ class MeshtasticChatPanel extends HTMLElement {
       .map((c) => this._conversationInfo(gateway, c))
       .filter((n) => matches(n.long_name, n.user_id));
 
+    // a mark that is set comes first, so that no gap is left for a hidden star
+    const marks = (n) => {
+      const star = this._star(n, { canFavorite: gateway.can_favorite });
+      const ignore = this._ignoreMark(n, { canIgnore: gateway.can_ignore });
+      return n.ignored ? ignore + star : star + ignore;
+    };
     const nodeItem = (n) =>
       this._listItem(gateway, n.conversation, {
         avatar: this._avatar(n.num, n.short_name),
         title: n.long_name,
-        trailing: n.stub ? "" : this._star(n, { canFavorite: gateway.can_favorite }),
+        trailing: n.stub ? "" : marks(n),
         meta: n.last_heard ? `heard ${this._formatAgo(n.last_heard)} ago` : "",
         node: n.stub ? null : n.num,
       });
@@ -2321,26 +2886,30 @@ class MeshtasticChatPanel extends HTMLElement {
       const { compare } = NODE_SORTS[this._nodeChoice(section, "sort")];
       return list.filter((n) => test(n, lastTs)).sort((a, b) => compare(a, b, lastTs));
     };
-    const allFavourites = nodes.filter((n) => n.favorite);
-    const allOthers = [...nodes.filter((n) => !n.favorite), ...orphaned];
+    const ignored = nodes.filter((n) => n.ignored);
+    const allFavourites = nodes.filter((n) => n.favorite && !n.ignored);
+    const notIgnored = [...nodes.filter((n) => !n.favorite && !n.ignored), ...orphaned];
+    const allOthers = this._nodeChoice("others", "filter") === "ignored" ? ignored : notIgnored;
     const favourites = arranged("favourites", [...allFavourites]);
     const others = arranged("others", [...allOthers]);
     const nothing = (all) => `<p class="empty">${all.length ? "No nodes match this filter" : "No matching nodes"}</p>`;
+    const noOthers = allOthers === ignored && !filter ? '<p class="empty">No ignored nodes</p>' : nothing(allOthers);
     // a section that the filter empties keeps its heading, so that the filter can be taken off again
     const favouriteSection = allFavourites.length
       ? this._nodeHeading("favourites", "Favourites", favourites.length, allFavourites.length) +
         (favourites.map(nodeItem).join("") || nothing(allFavourites))
       : "";
     const otherSection =
-      allOthers.length || !allFavourites.length
+      allOthers.length || !allFavourites.length || ignored.length || allOthers === ignored
         ? this._nodeHeading("others", "Direct messages", others.length, allOthers.length) +
-          (others.map(nodeItem).join("") || nothing(allOthers))
+          (others.map(nodeItem).join("") || noOthers)
         : "";
 
     const notice = this._gatewayNotice(gateway);
     const unavailable = notice ? `<p class="empty warning">${notice}</p>` : "";
 
-    const hasSlot = this._creating.has(gateway.entry_id) || (gateway.free_channel_indexes || []).length > 0;
+    const isStarted = this._creating.has(gateway.entry_id) || this._failedChannels.has(gateway.entry_id);
+    const hasSlot = isStarted || (gateway.free_channel_indexes || []).length > 0;
     const canCreate = gateway.can_manage_channels && !notice && hasSlot;
     const own = gateway.gateway || {};
     const gatewayOpen = this._details && this._details.kind === "node" && this._details.id === own.num;
@@ -2414,10 +2983,12 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!this._headerEl) return;
     const gateway = this._gateway();
     const info = this._conversationInfo(gateway, this._conversation);
+    this._showDraft(info);
 
     if (!gateway || !info) {
       this._headerEl.innerHTML = "";
-      this._setMessagesHtml(`<p class="empty center">Select a channel or node to start chatting.</p>`);
+      if (this._isChannelGone(gateway)) this._renderMessages({ stickToBottom: !keepScroll, place });
+      else this._setMessagesHtml(`<p class="empty center">Select a channel or node to start chatting.</p>`);
       this._updateComposer();
       return;
     }
@@ -2435,6 +3006,7 @@ class MeshtasticChatPanel extends HTMLElement {
       avatar = this._avatar(info.num, info.short_name);
       title = info.long_name;
       const parts = [info.user_id];
+      if (info.ignored) parts.push("ignored – its messages do not arrive");
       if (info.last_heard) parts.push(`heard ${this._formatAgo(info.last_heard)} ago`);
       if (info.hops_away !== undefined && info.hops_away !== null) parts.push(`${info.hops_away} hops`);
       parts.push(info.has_public_key ? "end-to-end encrypted" : "no public key yet");
@@ -2600,12 +3172,17 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!this._textarea) return;
     const gateway = this._gateway();
     const notice = gateway ? this._gatewayNotice(gateway) : "";
-    const enabled = !!(gateway && this._conversation && !notice);
+    const isChannelGone = this._isChannelGone(gateway);
+    const enabled = !!(gateway && this._conversation && !notice && !isChannelGone);
     const text = this._textarea.value.trim();
     const length = gateway ? this._composedLength(text) : 0;
     const max = gateway ? gateway.max_bytes : 200;
     const tooLong = length > max;
 
+    if (this._textarea.value) this._draftNotice = "";
+    const draftNotice = isChannelGone ? CHANNEL_GONE_TEXT : this._draftNotice;
+    this._draftNoticeEl.hidden = !draftNotice;
+    this._draftNoticeEl.textContent = draftNotice;
     this._offlineEl.hidden = !notice;
     this._offlineEl.textContent = notice;
     const clearButton = this._headerEl.querySelector("[data-action=clear]");
@@ -2620,7 +3197,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
   // ---------- details pane ----------
 
-  _renderDetails() {
+  _renderDetails({ keepError = false } = {}) {
     const el = this._detailsEl;
     if (!el) return;
     const details = this._details;
@@ -2633,6 +3210,7 @@ class MeshtasticChatPanel extends HTMLElement {
       return;
     }
 
+    if (details.kind === "new-channel") this._leaveMissingSlot(gateway, details);
     const conversation = details.kind === "channel" ? `channel:${details.id}` : `node:${details.id}`;
     const ownGateway = details.kind === "node" && gateway.gateway && details.id === gateway.gateway.num;
     const info = (ownGateway ? gateway.gateway : this._conversationInfo(gateway, conversation)) || {};
@@ -2663,7 +3241,8 @@ class MeshtasticChatPanel extends HTMLElement {
           <div class="name">${escapeHtml(subject.long_name || info.user_id || "")}</div>
           <div class="subtitle">${escapeHtml(subject.short_name || "")} · ${escapeHtml(subject.user_id || "")}</div>
         </div>
-        ${data ? this._star(data, { canFavorite: gateway.can_favorite, large: true }) : ""}`;
+        ${data && !data.is_gateway ? this._star(data, { canFavorite: gateway.can_favorite, large: true }) : ""}
+        ${data ? this._ignoreButton(data, { canIgnore: gateway.can_ignore, busy: this._ignoring.has(`${gateway.entry_id}|${details.id}`) }) : ""}`;
     }
 
     let body;
@@ -2682,6 +3261,11 @@ class MeshtasticChatPanel extends HTMLElement {
     // the periodic gateway refresh re-renders the pane; keep what the user typed into a channel form
     const previousForm = el.querySelector("form.channel-form");
     const draft = previousForm ? this._channelFormDraft(previousForm) : null;
+    const previousSettings = el.querySelector("form.settings-form");
+    const settingsDraft = previousSettings ? this._settingsFormDraft(previousSettings) : null;
+    const scrolled = el.querySelector(".details-body")?.scrollTop;
+    const active = this.shadowRoot.activeElement;
+    const typing = previousSettings?.contains(active) ? { selector: this._formSelector(active), caret: [active.selectionStart, active.selectionEnd] } : null;
 
     el.hidden = false;
     el.innerHTML = `
@@ -2694,9 +3278,24 @@ class MeshtasticChatPanel extends HTMLElement {
       <div class="error" role="alert" hidden></div>
       <div class="details-body">${body}</div>
     `;
+    const isOwnError = !!this._shownError && this._shownError.el === this._detailsErrorEl;
     this._detailsErrorEl = el.querySelector(".error");
+    this._moveError({ keepError: keepError && isOwnError });
     const form = el.querySelector("form.channel-form");
     if (form && draft && draft.index === form.dataset.index) this._restoreChannelFormDraft(form, draft);
+    else if (form && details.draft) {
+      // reopened after it was submitted; the slot can have changed since and is already chosen in the form
+      const { index, ...fields } = details.draft.fields;
+      this._restoreChannelFormDraft(form, { fields });
+    }
+    const settingsForm = el.querySelector("form.settings-form");
+    if (settingsForm) this._settingsAsRead = this._channelFormDraft(settingsForm).fields;
+    if (settingsForm && settingsDraft && previousSettings.dataset.settings === settingsForm.dataset.settings) {
+      this._restoreChannelFormDraft(settingsForm, settingsDraft);
+      this._showRoleHint(settingsForm);
+      this._restoreFocus(settingsForm, typing);
+      el.querySelector(".details-body").scrollTop = scrolled;
+    }
     const slot = form && details.kind === "new-channel" ? this._formField(form, "index") : null;
     if (slot && slot.value) {
       details.id = Number(slot.value);
@@ -2719,6 +3318,113 @@ class MeshtasticChatPanel extends HTMLElement {
       <dl class="kv">${items
         .map(([key, value, raw]) => `<dt>${escapeHtml(key)}</dt><dd>${raw ? value : escapeHtml(value)}</dd>`)
         .join("")}</dl>`;
+  }
+
+  _gatewaySettings(node, details) {
+    if (!node.gateway_info || !this._gateway()?.can_edit_settings) return "";
+    const setting = GATEWAY_SETTINGS[details.editing];
+    if (!setting) {
+      const buttons = Object.entries(GATEWAY_SETTINGS).map(
+        ([name, { icon, label }]) =>
+          `<button type="button" class="chip-button" data-action="edit-settings" data-settings="${name}"><ha-icon icon="${icon}"></ha-icon>${label}</button>`
+      );
+      return `<h3>Settings</h3><div class="actions">${buttons.join("")}</div>`;
+    }
+    return `
+      <h3>${setting.label}</h3>
+      <form class="settings-form edit-form" data-settings="${details.editing}">
+        <fieldset ${details.busy ? "disabled" : ""}>
+          ${setting.fields(node)}
+          ${details.failure ? `<div class="error" role="alert">${escapeHtml(details.failure)}</div>` : ""}
+          <div class="actions">
+            <button type="submit" class="chip-button primary"><ha-icon icon="mdi:content-save-outline"></ha-icon>${details.busy ? "Saving…" : "Save changes"}</button>
+            <button type="button" class="chip-button" data-action="edit-settings"><ha-icon icon="mdi:close"></ha-icon>Cancel</button>
+          </div>
+        </fieldset>
+        <p class="hint">${setting.hint}</p>
+      </form>`;
+  }
+
+  _showRoleHint(form) {
+    const role = this._formField(form, "role")?.value;
+    form.querySelectorAll("[data-role]").forEach((hint) => (hint.hidden = hint.dataset.role !== role));
+  }
+
+  _editSettings(name) {
+    if (!this._details || this._details.busy) return;
+    Object.assign(this._details, { editing: name || null, failure: null });
+    this._renderDetails();
+    this._detailsEl.querySelector("form.settings-form :is(input, select)")?.focus();
+  }
+
+  async _saveSettings(form) {
+    const details = this._details;
+    const gateway = this._gateway();
+    if (!details || !details.data || !gateway || details.busy) return;
+    const name = form.dataset.settings;
+    const { values, lines, error, warning } = GATEWAY_SETTINGS[name].read((field) => this._formField(form, field), details.data);
+    const problem = this._gatewayNotice(gateway) || error || (lines.length ? "" : "Nothing changed");
+    if (problem) {
+      this._showError(problem);
+      return;
+    }
+    const prompt = `Save these changes to ${gateway.gateway.long_name || gateway.title}?\n\n${lines.map((line) => `• ${line}`).join("\n")}`;
+    // eslint-disable-next-line no-alert
+    if (!window.confirm(warning ? `${prompt}\n\n${warning}` : prompt)) return;
+    Object.assign(details, { busy: "settings", failure: null });
+    this._outdateGatewayDetails(gateway.entry_id);
+    this._renderDetails();
+    try {
+      await this._hass.callWS({ type: `meshtastic/chat/gateway/${name}`, entry_id: gateway.entry_id, ...values });
+      details.editing = null;
+    } catch (err) {
+      details.failure = errorText(err); // stays in the form, as the pane is drawn again when the node reconnects
+    }
+    // after a failure as well: the node can have stored the change, or a part of it
+    this._outdateGatewayDetails(gateway.entry_id);
+    if (this._details === details) await this._readDetails(details).catch(() => {}); // stays outdated, read again later
+    await this._loadGateways({ keepOnError: true });
+    details.busy = null;
+    if (this._details === details) this._renderDetails();
+    else if (details.failure) {
+      // the pane was closed, opened again or shows something else meanwhile
+      this._showError(`Could not save the settings of ${gateway.gateway.long_name || gateway.title}: ${details.failure}`);
+    }
+    this._refreshOutdatedDetails();
+  }
+
+  // Around a change and when the connection comes or goes, what was read from the gateway may no longer be true. That
+  // concerns the pane that is open now, which can be another one than the change was made in.
+  _outdateGatewayDetails(entryId) {
+    const details = this._details;
+    const gateway = this._gateways.find((g) => g.entry_id === entryId);
+    if (!gateway || !details || details.entryId !== entryId || details.kind !== "node" || details.id !== gateway.gateway.num) return;
+    details.outdated = true;
+    details.reads += 1; // the answer to a read still under way does not count
+  }
+
+  // reads what the pane shows; of overlapping reads only the last one counts
+  async _readDetails(details) {
+    details.reads += 1;
+    const read = details.reads;
+    const target = details.kind === "channel" ? { type: "meshtastic/chat/channel", index: details.id } : { type: "meshtastic/chat/node", node_id: details.id };
+    const data = await this._hass.callWS({ ...target, entry_id: details.entryId });
+    if (details.reads === read) Object.assign(details, { data, error: null, outdated: false });
+    else if (!details.data) details.data = data; // better than nothing until it is read again
+  }
+
+  // a failure waits for the next load
+  async _refreshOutdatedDetails() {
+    const details = this._details;
+    const gateway = this._gateways.find((g) => g.entry_id === details?.entryId);
+    if (!details || !details.outdated || details.loading || details.busy || !gateway || this._gatewayNotice(gateway)) return;
+    try {
+      await this._readDetails(details);
+    } catch {
+      return;
+    }
+    if (this._details !== details || details.outdated) return;
+    this._renderDetails({ keepError: true });
   }
 
   _nodeDetailsBody(node, details) {
@@ -2779,7 +3485,7 @@ class MeshtasticChatPanel extends HTMLElement {
     ]);
 
     const security = this._section("Security", [
-      ["Favourite", yesNo(node.favorite)],
+      ["Favourite", node.is_gateway ? null : yesNo(node.favorite)],
       ["Public key", node.has_public_key ? "known – direct messages are end-to-end encrypted" : "not received yet"],
       ["Ignored", node.ignored ? "yes" : null],
     ]);
@@ -2843,7 +3549,7 @@ class MeshtasticChatPanel extends HTMLElement {
       <p class="hint">Requests go over the mesh and can take up to a minute; the reply updates the values above.</p>
       ${["telemetry", "position", "traceroute"].map((key) => this._requestResult(key, details.results[key], node)).join("")}`;
 
-    return gauges + identity + gatewaySection + radio + messages + metrics + position + security + homeAssistant + actions;
+    return gauges + identity + gatewaySection + this._gatewaySettings(node, details) + radio + messages + metrics + position + security + homeAssistant + actions;
   }
 
   // the markers of the details map: the node itself and, for other nodes, the gateway to show the distance
@@ -2974,6 +3680,7 @@ class MeshtasticChatPanel extends HTMLElement {
     const primary = !creating && channel.role === "PRIMARY";
     const busy = details.busy;
     const noSlot = creating && !busy && !(gateway.free_channel_indexes || []).length;
+    const isTaken = creating && !busy && !!this._triedSlotChannel(gateway, details);
     const currentBits = creating ? 32 : channel.position_precision_bits || 0;
     const bits = PRECISION_BITS.includes(currentBits) ? PRECISION_BITS : [...PRECISION_BITS, currentBits].sort((a, b) => a - b);
     const precisionOptions = bits
@@ -2984,10 +3691,10 @@ class MeshtasticChatPanel extends HTMLElement {
       .join("");
     const indexField = creating
       ? `<label>Slot
-           <select name="index">${(gateway.free_channel_indexes || [])
+           <select name="index" ${busy ? "disabled" : ""}>${this._newChannelSlots(gateway, details)
              .map((i) => `<option value="${i}" ${i === details.id ? "selected" : ""}>Channel ${i}</option>`)
              .join("")}</select>
-         </label>${noSlot ? `<p class="hint" role="status">${escapeHtml(this._gatewayNotice(gateway) || NO_SLOT_TEXT)}</p>` : ""}`
+         </label>${noSlot ? `<p class="hint" role="status">${escapeHtml(this._gatewayNotice(gateway) || NO_SLOT_TEXT)}</p>` : ""}${this._triedSlotNotice(gateway, details)}`
       : "";
     const keyField = primary
       ? `<p class="hint">The key of the primary channel can only be changed in the Meshtastic app: a wrong key cuts the gateway off the mesh.</p>`
@@ -2997,7 +3704,7 @@ class MeshtasticChatPanel extends HTMLElement {
          <input name="custom_key" placeholder="Key in base64 (16 or 32 bytes)" aria-label="Key in base64" hidden ${busy ? "disabled" : ""}>`;
     return `
       <h3>${creating ? "Settings" : "Edit channel"}</h3>
-      <form class="channel-form" data-index="${creating ? details.id : channel.index}">
+      <form class="channel-form edit-form" data-index="${creating ? details.id : channel.index}">
         ${indexField}
         <label>Name
           <input name="name" maxlength="${gateway.channel_name_max_bytes}" value="${escapeHtml(creating ? "" : channel.settings_name || "")}" placeholder="${
@@ -3011,7 +3718,7 @@ class MeshtasticChatPanel extends HTMLElement {
           <select name="position_precision" ${busy ? "disabled" : ""}>${precisionOptions}</select>
         </label>
         <div class="actions">
-          <button type="submit" class="chip-button primary" ${busy || noSlot ? "disabled" : ""}>
+          <button type="submit" class="chip-button primary" ${busy || noSlot || isTaken ? "disabled" : ""}>
             <ha-icon icon="${creating ? "mdi:plus" : "mdi:content-save-outline"}"></ha-icon>${busy || (creating ? "Create channel" : "Save changes")}
           </button>
           ${
