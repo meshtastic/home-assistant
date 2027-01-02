@@ -702,7 +702,7 @@ too. Each gateway keeps its own favourites and has no star itself. Favourites ha
 administrators; reading details and sending requests follow the gateway's "Only administrators" option like the chat.
 
 **Ignoring a node** – administrators can block a node with ⊘ next to the star, like *Ignore* in the Meshtastic apps: in the
-list while pointing at the node, or in the details pane. The gateway then drops everything it receives from that node: its messages no longer reach Home Assistant
+list, where a mouse has to point at the node to show it, or in the details pane. The gateway then drops everything it receives from that node: its messages no longer reach Home Assistant
 or any app connected to the gateway, and the gateway does not relay them. The gateway also deletes what it knows about
 the node, such as its position and, depending on the firmware, its public key. Messages already stored in Home Assistant
 stay. An ignored node disappears from the list: choose **Show** > *Ignored nodes* above the direct messages to see it, a
