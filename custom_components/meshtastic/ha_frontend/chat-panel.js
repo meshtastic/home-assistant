@@ -1426,7 +1426,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._renderMessages();
   }
 
-  async _toggleFavorite(num) {
+  async _toggleFavorite(num, { isFromList = false } = {}) {
     const gateway = this._gateway();
     if (!gateway || !gateway.can_favorite) return;
     const node = gateway.nodes.find((n) => n.num === num);
@@ -1446,12 +1446,12 @@ class MeshtasticChatPanel extends HTMLElement {
       if (details && details.data) details.data.favorite = current;
       this._renderList();
       this._renderDetails();
-      this._showError(`Could not ${favorite ? "add" : "remove"} the favourite: ${errorText(err)}`);
+      this._showError(`Could not ${favorite ? "add" : "remove"} the favourite: ${errorText(err)}`, { isFromList });
     }
   }
 
   // not shown before the gateway has confirmed it: the node must not look ignored while its messages still come in
-  async _setIgnored(num, ignored) {
+  async _setIgnored(num, ignored, { isFromList = false } = {}) {
     const gateway = this._gateway();
     const key = gateway && `${gateway.entry_id}|${num}`;
     if (!gateway || !gateway.can_ignore || this._ignoring.has(key)) return;
@@ -1483,7 +1483,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (error) {
       this._ignoring.delete(key);
       this._render({ keepScroll: true });
-      this._showError(error);
+      this._showError(error, { isFromList });
       return;
     }
     this._render({ keepScroll: true });
@@ -2136,10 +2136,10 @@ class MeshtasticChatPanel extends HTMLElement {
     return utf8Length(this._composed(text));
   }
 
-  _showError(message) {
+  _showError(message, { isFromList = false } = {}) {
     if (this._shownError) this._shownError.el.hidden = true;
     // one for each call, so an error can be told from a later one with the same text
-    const error = { el: this._errorTarget() };
+    const error = { el: this._errorTarget(), isFromElsewhere: isFromList };
     this._shownError = error;
     error.el.textContent = message;
     error.el.hidden = false;
@@ -2159,17 +2159,18 @@ class MeshtasticChatPanel extends HTMLElement {
   }
 
   // The pane with the error can be hidden before the time of the error is up. Details that are rendered again drop their
-  // own error, but not one that was moved there. When nobody did anything, as after a reconnect, they keep both.
+  // own error, but not one that was moved there or comes from the list. When nobody did anything, as after a reconnect,
+  // they keep both.
   _moveError({ keepError = false } = {}) {
     const error = this._shownError;
     if (!error || error.el.hidden) return;
     const isInPanel = this.shadowRoot.contains(error.el); // not when its details were drawn again
-    if (!isInPanel && !error.isMoved && !keepError) return;
+    if (!isInPanel && !error.isFromElsewhere && !keepError) return;
     const target = this._errorTarget();
     if (target === error.el) return;
     target.textContent = error.el.textContent;
     target.hidden = false;
-    if (isInPanel) error.isMoved = true; // it comes from another pane
+    if (isInPanel) error.isFromElsewhere = true; // it comes from another pane
     error.el.hidden = true;
     error.el = target;
   }
@@ -2580,14 +2581,14 @@ class MeshtasticChatPanel extends HTMLElement {
       if (star) {
         ev.preventDefault();
         ev.stopPropagation();
-        this._toggleFavorite(Number(star.dataset.node));
+        this._toggleFavorite(Number(star.dataset.node), { isFromList: true });
         return;
       }
       const ignore = ev.target.closest("[data-action=ignore]");
       if (ignore) {
         ev.preventDefault();
         ev.stopPropagation();
-        this._setIgnored(Number(ignore.dataset.node), ignore.dataset.ignored === "true");
+        this._setIgnored(Number(ignore.dataset.node), ignore.dataset.ignored === "true", { isFromList: true });
         return;
       }
       const item = ev.target.closest("[data-conversation]");

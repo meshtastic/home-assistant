@@ -415,6 +415,7 @@ button { font: inherit; color: inherit; }
   background: var(--error-color, #db4437);
   color: #fff;
   font-size: 14px;
+  overflow-wrap: anywhere; /* names can be one long word */
 }
 
 .composer {
