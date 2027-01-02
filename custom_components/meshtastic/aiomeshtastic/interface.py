@@ -2494,7 +2494,18 @@ class MeshInterface:
 
         response = await self.send_admin_message_await_response(node=node, message=admin_message)
 
-        return response.app_payload.get_config_response.device
+        if response is None:
+            msg = "The connection ended before the node answered"
+            raise MeshInterfaceRequestError(msg)
+        reply = response.app_payload
+        # an absent device config reads as an empty one, and written back it would reset the role and intervals
+        if (
+            not isinstance(reply, admin_pb2.AdminMessage)
+            or not reply.HasField("get_config_response")
+            or not reply.get_config_response.HasField("device")
+        ):
+            raise MeshInterfaceRequestError(_UNEXPECTED_ANSWER)
+        return reply.get_config_response.device
 
     async def write_device_config(self, lora: config_pb2.Config.DeviceConfig, node: int | None = None) -> None:
         admin_message = admin_pb2.AdminMessage()
