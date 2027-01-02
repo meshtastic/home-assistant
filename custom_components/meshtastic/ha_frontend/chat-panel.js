@@ -1234,8 +1234,8 @@ class MeshtasticChatPanel extends HTMLElement {
     if (this._composedLength(text) > gateway.max_bytes) return;
 
     const reply = this._reply && this._reply.entryId === gateway.entry_id && this._reply.conversation === conversation ? this._reply : null;
-    this._sending = true;
     const key = `${gateway.entry_id}|${conversation}`;
+    this._sending = key;
     const before = this._messages.get(key);
     const sending = {
       key,
@@ -1278,6 +1278,8 @@ class MeshtasticChatPanel extends HTMLElement {
     } catch (err) {
       const error = this._showError(errorText(err));
       if ((err?.error?.code ?? err?.code) === ERR_CONNECTION_LOST) {
+        // another message was chosen while this one was being sent, see _startReply
+        if (key === this._draftKey && this._reply && this._reply !== reply) this._draftEdit = ++this._edits;
         this._unconfirmed.set(key, { ...sending, error });
         this._settleUnconfirmed(key);
       }
@@ -1332,6 +1334,14 @@ class MeshtasticChatPanel extends HTMLElement {
     const messages = this._messages.get(`${this._entryId}|${this._conversation}`) || [];
     const message = messages.find((m) => m.id === id);
     if (!message || !message.packet_id) return;
+    const { entryId, conversation, id: answered } = this._reply || {};
+    if (entryId === this._entryId && conversation === this._conversation && answered === id) {
+      this._textarea.focus();
+      return;
+    }
+    // what is in the text box is meant for this message now, so an earlier send of it that is confirmed later must not
+    // clear it. Not while it is being sent: then it is still cleared as usual.
+    if (this._sending !== this._draftKey) this._draftEdit = ++this._edits;
     this._reply = {
       entryId: this._entryId,
       conversation: this._conversation,
