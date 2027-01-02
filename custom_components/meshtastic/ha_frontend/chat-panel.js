@@ -452,6 +452,61 @@ const loraPresetOptions = (info, region, selected) => {
 // the settings of the connected node that administrators can change, by the name of their command; `fields` is the form,
 // `read` returns the changed values and a line about each for the confirmation, or an error
 const GATEWAY_SETTINGS = {
+  names: {
+    label: "Names",
+    icon: "mdi:rename-outline",
+    hint: "The node announces its new name to the mesh and restarts.",
+    fields: (node) => `
+      <label>Long name
+        <input name="long_name" value="${escapeHtml(node.long_name || "")}" maxlength="${node.gateway_info.long_name_max_bytes}">
+      </label>
+      <label>Short name
+        <input name="short_name" value="${escapeHtml(node.short_name || "")}" maxlength="${node.gateway_info.short_name_max_bytes}">
+      </label>`,
+    read: (field, node) => {
+      const values = {};
+      const lines = [];
+      for (const [name, label] of [["long_name", "long name"], ["short_name", "short name"]]) {
+        const input = field(name);
+        const value = input.value.trim();
+        const limit = node.gateway_info[`${name}_max_bytes`];
+        // a name left alone stays as it is, also one with spaces around it
+        if (input.value === input.defaultValue || value === (node[name] || "")) continue;
+        if (!value) return { error: `Enter a ${label}` };
+        if (utf8Length(value) > limit) return { error: `The ${label} is limited to ${limit} bytes; accents and emoji take more than one` };
+        values[name] = value;
+        lines.push(`${label}: "${node[name] || ""}" → "${value}"`);
+      }
+      return { values, lines };
+    },
+  },
+  role: {
+    label: "Role",
+    icon: "mdi:account-cog-outline",
+    hint: "The node restarts to apply its role.",
+    fields: ({ gateway_info: { role, roles } }) => `
+      <label>Role
+        <select name="role">${isSet(role) && !roles.some(({ value }) => value === role) ? `<option value="${escapeHtml(role)}" selected>${escapeHtml(prettyEnum(role))}</option>` : ""}${roles
+          .map(({ value, role_label: label }) => `<option value="${value}" ${value === role ? "selected" : ""}>${escapeHtml(label || prettyEnum(value))}</option>`)
+          .join("")}</select>
+      </label>
+      ${roles
+        .filter((choice) => choice.role_description)
+        .map(({ value, role_description: text }) => `<p class="hint" data-role="${value}" ${value === role ? "" : "hidden"}>${escapeHtml(text)}</p>`)
+        .join("")}`,
+    read: (field, { gateway_info: { role, roles } }) => {
+      const { value } = field("role");
+      if (value === String(role ?? "")) return { lines: [] }; // a role unknown here is a number
+      const label = (name) => roles.find((choice) => choice.value === name)?.role_label || prettyEnum(name);
+      return {
+        values: { role: value },
+        lines: [`role: ${isSet(role) ? `${label(role)} → ` : ""}${label(value)}`],
+        warning: ["ROUTER", "ROUTER_LATE"].includes(value)
+          ? "This role is for nodes in an exceptionally good position. Elsewhere it makes the mesh worse for everyone, see meshtastic.org/blog/choosing-the-right-device-role."
+          : "",
+      };
+    },
+  },
   lora: {
     label: "LoRa",
     icon: "mdi:radio-tower",
@@ -2567,6 +2622,7 @@ class MeshtasticChatPanel extends HTMLElement {
     });
     this._detailsEl.addEventListener("change", (ev) => {
       if (ev.target.matches("select.telemetry-type")) this._telemetryType = ev.target.value;
+      if (ev.target.matches("select[name=role]")) this._showRoleHint(ev.target.form);
       if (ev.target.matches("select[name=region]")) this._limitPresets(ev.target.form);
       if (ev.target.matches("select[name=key]")) {
         const custom = this._formField(ev.target.form, "custom_key");
@@ -3173,6 +3229,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (settingsForm) this._settingsAsRead = this._channelFormDraft(settingsForm).fields;
     if (settingsForm && settingsDraft && previousSettings.dataset.settings === settingsForm.dataset.settings) {
       this._restoreChannelFormDraft(settingsForm, settingsDraft);
+      this._showRoleHint(settingsForm);
       this._limitPresets(settingsForm, settingsDraft.fields.modem_preset);
       this._restoreFocus(settingsForm, typing);
       el.querySelector(".details-body").scrollTop = scrolled;
@@ -3224,6 +3281,11 @@ class MeshtasticChatPanel extends HTMLElement {
         </fieldset>
         <p class="hint">${setting.hint}</p>
       </form>`;
+  }
+
+  _showRoleHint(form) {
+    const role = this._formField(form, "role")?.value;
+    form.querySelectorAll("[data-role]").forEach((hint) => (hint.hidden = hint.dataset.role !== role));
   }
 
   // the modem presets the chosen region allows; one it does not allow gives way to the region's default

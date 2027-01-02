@@ -256,6 +256,11 @@ class FakeClient:
     async def async_get_node_local_config(self) -> dict[str, Any]:
         return {"lora": {"region": "EU_868", "modemPreset": "LONG_FAST", "hopLimit": self.hop_limit}}
 
+    max_long_name_bytes = 39
+
+    def get_own_node(self) -> dict[str, Any]:
+        return {}
+
     def lora_choices(self) -> dict[str, list[dict[str, Any]]]:
         presets = ["LONG_FAST", "MEDIUM_FAST"]
         return {
@@ -1672,10 +1677,16 @@ async def test_gateway_details_and_map(hass: HomeAssistant, chat_setup: ChatSetu
 
     details = await chat.async_node_details(GATEWAY)
     assert details["is_gateway"] is True
+    roles = {role.pop("value"): role for role in details["gateway_info"].pop("roles")}
+    assert roles["ROUTER"]["role_label"] == "Router"
+    assert "exceptional" in roles["ROUTER"]["role_description"]
+    assert not {"REPEATER", "ROUTER_CLIENT"} & set(roles)  # deprecated
     assert details["gateway_info"].pop("lora_choices") == FakeClient().lora_choices()
     assert details["gateway_info"] == {
         "use_preset": True,
         "firmware_version": "2.7.26.abcdef",
+        "long_name_max_bytes": 39,
+        "short_name_max_bytes": 4,
         "hw_model": "HELTEC_V3",
         "role": "CLIENT",
         "region": "EU_868",

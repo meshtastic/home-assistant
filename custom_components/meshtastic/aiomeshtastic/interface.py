@@ -343,6 +343,8 @@ class MeshInterface:
         self.no_proto = no_proto
 
         self._connected_node_config_lock = asyncio.Lock()
+        # held from reading the whole device config until it is written back, so one change cannot undo another
+        self._device_config_lock = asyncio.Lock()
         self._connected_node_info: mesh_pb2.MyNodeInfo | None = None
         self._connected_node_metadata: mesh_pb2.DeviceMetadata | None = None
         self._connected_node_channels: list[channel_pb2.Channel] | None = None
@@ -2465,17 +2467,18 @@ class MeshInterface:
 
     async def write_timezone_if_unset(self, zone: str, node: int | None = None) -> bool:
         # a zone already on the radio is the user's choice, and writing the device config restarts the radio
-        device_config = await self.request_device_config(node=node)
-        if device_config.tzdef:
-            return False
+        async with self._device_config_lock:
+            device_config = await self.request_device_config(node=node)
+            if device_config.tzdef:
+                return False
 
-        tz_string = await asyncio.get_running_loop().run_in_executor(None, posix_tz_string, zone)
-        if tz_string is None:
-            return False
+            tz_string = await asyncio.get_running_loop().run_in_executor(None, posix_tz_string, zone)
+            if tz_string is None:
+                return False
 
-        device_config.tzdef = tz_string
-        await self.write_device_config(device_config, node=node)
-        return True
+            device_config.tzdef = tz_string
+            await self.write_device_config(device_config, node=node)
+            return True
 
     async def request_connection_status(
         self,
@@ -2552,6 +2555,40 @@ class MeshInterface:
             msg = "The connection ended before the change was acknowledged"
             raise MeshInterfaceRequestError(msg)
 
+    def max_long_name_bytes(self) -> int:
+        """Bytes of a long name the own node keeps: 24 since firmware 2.8 (``clampLongName``), 39 before."""
+        return 24 if self._firmware_limits_precision() else 39
+
+    async def write_names(self, *, long_name: str | None = None, short_name: str | None = None) -> None:
+        """
+        Rename the own node; a name left out stays.
+
+        ``AdminModule::handleSetOwner`` also takes over the licensed and unmessagable flags of the message, so the
+        change starts from the user the node has now. It is read back, as the firmware can shorten a name. The node
+        restarts a few seconds after a change (``saveChanges``).
+        """
+        request = admin_pb2.AdminMessage(get_owner_request=True)
+        user = mesh_pb2.User()
+        user.CopyFrom((await self._request_own(request, "get_owner_response")).get_owner_response)
+        if long_name is not None:
+            user.long_name = long_name
+        if short_name is not None:
+            user.short_name = short_name
+        await self._write_own(admin_pb2.AdminMessage(set_owner=user))
+        with self._verifying():
+            stored = (await self._request_own(request, "get_owner_response")).get_owner_response
+        assert self._connected_node_info is not None  # noqa: S101  # the node just answered
+        node_id = self._connected_node_info.my_node_num
+        # the node does not announce the change to its own client, so mirror it in the local node database
+        # the flags the message also sets are absent from the stored user while they are off
+        flags = ("isLicensed", "isUnmessagable")
+        user_now = self._node_database.get(node_id, {}).get("user", {})
+        known = {name: value for name, value in user_now.items() if name not in flags}
+        await self._node_database_update(node_id, user={**known, **json_format.MessageToDict(stored)})
+        if (stored.long_name, stored.short_name) != (user.long_name, user.short_name):
+            msg = f'The node did not store the names as requested, it is now "{stored.long_name}" ({stored.short_name})'
+            raise MeshInterfaceRequestError(msg)
+
     async def _request_own_config(
         self, config_type: admin_pb2.AdminMessage.ConfigType.ValueType, part: str
     ) -> config_pb2.Config:
@@ -2563,6 +2600,34 @@ class MeshInterface:
             raise MeshInterfaceRequestError(_UNEXPECTED_ANSWER)
         self._process_connected_node_config(config)
         return config
+
+    async def write_role(self, role: config_pb2.Config.DeviceConfig.Role.ValueType) -> None:
+        """
+        Change the role of the own node, which restarts it.
+
+        ``AdminModule::handleSetConfig`` replaces the whole device config, so the change starts from the one the node
+        has now. It is read back, as the firmware can store another role than the requested one.
+        """
+        config_type = admin_pb2.AdminMessage.ConfigType.DEVICE_CONFIG
+        config = config_pb2.Config()
+        async with self._device_config_lock:
+            config.device.CopyFrom((await self._request_own_config(config_type, "device")).device)
+            config.device.role = role
+            await self._write_own(admin_pb2.AdminMessage(set_config=config))
+            with self._verifying():
+                stored = (await self._request_own_config(config_type, "device")).device
+        assert self._connected_node_info is not None  # noqa: S101  # the node just answered
+        node_id = self._connected_node_info.my_node_num
+        # the node does not announce the change to its own client, so mirror it in the local node database
+        user = self._node_database.get(node_id, {}).get("user")
+        if user:
+            others = {name: value for name, value in user.items() if name != "role"}
+            role_now = json_format.MessageToDict(mesh_pb2.User(role=stored.role))  # without the default role, CLIENT
+            await self._node_database_update(node_id, user={**others, **role_now})
+        if stored.role != role:
+            name = config_pb2.Config.DeviceConfig.Role.Name(stored.role)
+            msg = f"The node did not store the role as requested, it is now {name}"
+            raise MeshInterfaceRequestError(msg)
 
     def lora_region_presets(self) -> mesh_pb2.LoRaRegionPresetMap | None:
         """Return the modem presets each region allows, which the node reports since firmware 2.8."""

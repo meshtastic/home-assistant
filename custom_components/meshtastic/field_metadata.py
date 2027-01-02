@@ -108,6 +108,12 @@ def device_role_attributes(role: str | None) -> dict[str, Any]:
     }
 
 
+@cache
+def device_roles() -> tuple[str, ...]:
+    """Enum names of the roles a node can be given; the firmware replaces the deprecated ones."""
+    return tuple(value.name for value in _ROLE_ENUM.values if not value.GetOptions().deprecated)
+
+
 def enum_choices(enum: EnumDescriptor, *, with_deprecated: bool = False) -> list[dict[str, Any]]:
     """Names and labels of the values of an enum, without the deprecated ones unless asked for."""
     extension = field_metadata_pb2.enum_value_metadata

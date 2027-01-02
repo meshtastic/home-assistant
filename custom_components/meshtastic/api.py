@@ -1090,6 +1090,24 @@ class MeshtasticApiClient:
             raise self._request_failed(e) from e
 
     @property
+    def max_long_name_bytes(self) -> int:
+        return self._interface.max_long_name_bytes()
+
+    async def async_set_names(self, *, long_name: str | None = None, short_name: str | None = None) -> None:
+        """Rename the gateway's node; a name left out stays."""
+        try:
+            await self._interface.write_names(long_name=long_name, short_name=short_name)
+        except MeshtasticError as e:
+            raise self._request_failed(e) from e
+
+    async def async_set_role(self, role: str) -> None:
+        """Change the role of the gateway's node, given by its enum name."""
+        try:
+            await self._interface.write_role(config_pb2.Config.DeviceConfig.Role.Value(role))
+        except MeshtasticError as e:
+            raise self._request_failed(e) from e
+
+    @property
     def may_be_renumbered(self) -> bool:
         """Whether the gateway's node can have another number by now, so its connection has to be set up again."""
         return self._interface.may_be_renumbered

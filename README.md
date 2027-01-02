@@ -767,6 +767,12 @@ Assistant log with the user's name.
   section: Home Assistant entry, firmware, hardware, role, region, modem preset, hop limit, TX power, MQTT, and how
   many channels and nodes it has.
 
+- **Names of your gateway**: administrators can change the long and short name of the connected node in its details,
+  under *Settings*. The limits are those of the node's firmware: 4 bytes for the short name, 24 for the long one (39
+  before firmware 2.8). The node announces its new name to the mesh and restarts, as it does after a change in the
+  Meshtastic apps.
+- **Role of your gateway**: administrators can change the role of the connected node in its details, under *Settings*,
+  with the roles and descriptions of the Meshtastic apps. The node restarts to apply it.
 - **LoRa settings of your gateway**: administrators can change the region, modem preset and hop limit of the connected
   node in its details, under *Settings*. Only what the node's firmware offers can be chosen: since firmware 2.8 the
   node reports the presets each region allows. A new region or preset puts the frequency slot back to automatic, and
