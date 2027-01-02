@@ -162,6 +162,9 @@ class FakeClient:
     def get_node_view(self, node_id: int) -> dict[str, Any]:
         return self.nodes.get(node_id, {})
 
+    def get_peer_reading_owners(self) -> dict[int, str]:
+        return {}
+
 
 class Sensor(MeshtasticNodeEntity):
     def _async_update_attrs(self) -> None:

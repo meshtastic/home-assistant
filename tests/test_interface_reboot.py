@@ -1036,9 +1036,10 @@ async def test_a_keyless_packet_does_not_reown_saved_live_fields() -> None:
         await settle()
         radio.receive(timestamp_packet(0x8888, 123458))
         await settle()
-        # the receipt is kept with Peer B's saved fields, not published on
+        # Peer B's readings are kept with its saved fields, not published on
         # Peer A's provisional record while the identity is unconfirmed
-        assert interface._node_database[0x8888]["lastHeard"] == 123457
+        assert "position" not in interface._node_database[0x8888]
+        assert "lastHeard" not in interface._node_database[0x8888]
 
         await radio.disconnect()
         await asyncio.wait_for(interface.connected_node_ready(), timeout=5)
