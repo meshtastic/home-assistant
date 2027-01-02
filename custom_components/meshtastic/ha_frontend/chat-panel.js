@@ -1312,9 +1312,14 @@ class MeshtasticChatPanel extends HTMLElement {
     const last = messages.findLastIndex(isKnown);
     if (last < 0 && !known.size && latest) return;
     const later = messages.slice(last + 1);
-    // another user of Home Assistant can send the same text
+    // another user of Home Assistant can send the same text, and the same user can answer another message with it
     const user = this._hass.user?.name ?? null;
-    if (!later.some((m) => m.direction === "out" && m.text === lost.text && (m.sent_by ?? null) === user)) return;
+    const isSent = (m) =>
+      m.direction === "out" &&
+      m.text === lost.text &&
+      (m.sent_by ?? null) === user &&
+      (m.reply_preview?.id ?? null) === (lost.reply?.id ?? null);
+    if (!later.some(isSent)) return;
     this._unconfirmed.delete(key);
     this._clearSent(lost);
     if (this._shownError === lost.error) lost.error.el.hidden = true; // an error of something else stays
