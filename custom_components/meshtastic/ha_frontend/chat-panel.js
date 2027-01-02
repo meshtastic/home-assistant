@@ -457,6 +457,33 @@ const GATEWAY_SETTINGS = {
       return { values, lines };
     },
   },
+  role: {
+    label: "Role",
+    icon: "mdi:account-cog-outline",
+    hint: "The node restarts to apply its role.",
+    fields: ({ gateway_info: { role, roles } }) => `
+      <label>Role
+        <select name="role">${isSet(role) && !roles.some(({ value }) => value === role) ? `<option value="${escapeHtml(role)}" selected>${escapeHtml(prettyEnum(role))}</option>` : ""}${roles
+          .map(({ value, role_label: label }) => `<option value="${value}" ${value === role ? "selected" : ""}>${escapeHtml(label || prettyEnum(value))}</option>`)
+          .join("")}</select>
+      </label>
+      ${roles
+        .filter((choice) => choice.role_description)
+        .map(({ value, role_description: text }) => `<p class="hint" data-role="${value}" ${value === role ? "" : "hidden"}>${escapeHtml(text)}</p>`)
+        .join("")}`,
+    read: (field, { gateway_info: { role, roles } }) => {
+      const { value } = field("role");
+      if (value === String(role ?? "")) return { lines: [] }; // a role unknown here is a number
+      const label = (name) => roles.find((choice) => choice.value === name)?.role_label || prettyEnum(name);
+      return {
+        values: { role: value },
+        lines: [`role: ${isSet(role) ? `${label(role)} → ` : ""}${label(value)}`],
+        warning: ["ROUTER", "ROUTER_LATE"].includes(value)
+          ? "This role is for nodes in an exceptionally good position. Elsewhere it makes the mesh worse for everyone, see meshtastic.org/blog/choosing-the-right-device-role."
+          : "",
+      };
+    },
+  },
 };
 
 // "HELTEC_V3" -> "Heltec V3", "T_ECHO" -> "T Echo", "RAK4631" stays
@@ -2602,6 +2629,7 @@ class MeshtasticChatPanel extends HTMLElement {
     });
     this._detailsEl.addEventListener("change", (ev) => {
       if (ev.target.matches("select.telemetry-type")) this._telemetryType = ev.target.value;
+      if (ev.target.matches("select[name=role]")) this._showRoleHint(ev.target.form);
       if (ev.target.matches("select[name=key]")) {
         const custom = this._formField(ev.target.form, "custom_key");
         custom.hidden = ev.target.value !== "custom";
@@ -3213,6 +3241,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (settingsForm) this._settingsAsRead = this._channelFormDraft(settingsForm).fields;
     if (settingsForm && settingsDraft && previousSettings.dataset.settings === settingsForm.dataset.settings) {
       this._restoreChannelFormDraft(settingsForm, settingsDraft);
+      this._showRoleHint(settingsForm);
       this._restoreFocus(settingsForm, typing);
       el.querySelector(".details-body").scrollTop = scrolled;
     }
@@ -3263,6 +3292,11 @@ class MeshtasticChatPanel extends HTMLElement {
         </fieldset>
         <p class="hint">${setting.hint}</p>
       </form>`;
+  }
+
+  _showRoleHint(form) {
+    const role = this._formField(form, "role")?.value;
+    form.querySelectorAll("[data-role]").forEach((hint) => (hint.hidden = hint.dataset.role !== role));
   }
 
   _editSettings(name) {

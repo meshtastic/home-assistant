@@ -37,7 +37,14 @@ from .aiomeshtastic import (
 )
 from .aiomeshtastic.const import TEXT_MESSAGE_INTERVAL
 from .aiomeshtastic.errors import MeshGatewayIdentityError, MeshRoutingError, MeshtasticError
-from .aiomeshtastic.protobuf import apponly_pb2, channel_pb2, mesh_pb2, portnums_pb2, storeforward_pb2
+from .aiomeshtastic.protobuf import (
+    apponly_pb2,
+    channel_pb2,
+    config_pb2,
+    mesh_pb2,
+    portnums_pb2,
+    storeforward_pb2,
+)
 from .const import (
     CHAT_ACK_TIMEOUT,
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
@@ -1089,6 +1096,13 @@ class MeshtasticApiClient:
         """Rename the gateway's node; a name left out stays."""
         try:
             await self._interface.write_names(long_name=long_name, short_name=short_name)
+        except MeshtasticError as e:
+            raise self._request_failed(e) from e
+
+    async def async_set_role(self, role: str) -> None:
+        """Change the role of the gateway's node, given by its enum name."""
+        try:
+            await self._interface.write_role(config_pb2.Config.DeviceConfig.Role.Value(role))
         except MeshtasticError as e:
             raise self._request_failed(e) from e
 

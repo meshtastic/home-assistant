@@ -1666,6 +1666,10 @@ async def test_gateway_details_and_map(hass: HomeAssistant, chat_setup: ChatSetu
 
     details = await chat.async_node_details(GATEWAY)
     assert details["is_gateway"] is True
+    roles = {role.pop("value"): role for role in details["gateway_info"].pop("roles")}
+    assert roles["ROUTER"]["role_label"] == "Router"
+    assert "exceptional" in roles["ROUTER"]["role_description"]
+    assert not {"REPEATER", "ROUTER_CLIENT"} & set(roles)  # deprecated
     assert details["gateway_info"] == {
         "firmware_version": "2.7.26.abcdef",
         "long_name_max_bytes": 39,
