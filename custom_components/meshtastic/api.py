@@ -37,9 +37,18 @@ from .aiomeshtastic import (
 )
 from .aiomeshtastic.const import TEXT_MESSAGE_INTERVAL
 from .aiomeshtastic.errors import MeshGatewayIdentityError, MeshRoutingError, MeshtasticError
-from .aiomeshtastic.protobuf import apponly_pb2, channel_pb2, mesh_pb2, portnums_pb2, storeforward_pb2
+from .aiomeshtastic.protobuf import (
+    apponly_pb2,
+    channel_pb2,
+    config_pb2,
+    mesh_pb2,
+    portnums_pb2,
+    storeforward_pb2,
+)
 from .const import (
+    CHAT_ACK_TIMEOUT,
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
+    CONF_CONNECTION_BLUETOOTH_PIN,
     CONF_CONNECTION_SERIAL_PORT,
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_TCP_PORT,
@@ -129,8 +138,23 @@ class MeshtasticApiClientCommunicationError(
     """Exception to indicate a communication error."""
 
 
+class MeshtasticApiNoAckError(MeshtasticApiClientError):
+    """A message was handed to the radio, but the requested acknowledgement did not come."""
+
+    def __init__(self, error: str) -> None:
+        super().__init__(
+            translation_domain=DOMAIN, translation_key="not_acknowledged", translation_placeholders={"error": error}
+        )
+
+
 class MeshtasticApiClientIdentityError(MeshtasticApiClientError):
     """The endpoint serves a different radio than the entry was set up for."""
+
+
+def _node_num(destination: int | str | None) -> int:
+    if isinstance(destination, str) and destination.startswith("!"):
+        return int(destination[1:], 16)
+    return destination if isinstance(destination, int) else MeshInterface.BROADCAST_NUM
 
 
 class MeshtasticApiClient:
@@ -148,6 +172,7 @@ class MeshtasticApiClient:
         gateway_identity_conflicted: bool = False,
         on_gateway_key_learned: Callable[[str], None] | None = None,
         on_gateway_identity_pinned: Callable[[int, str | None], None] | None = None,
+        replace_bluetooth_bond: bool = False,
     ) -> None:
         self._logger = LOGGER.getChild(self.__class__.__name__)
         self._connected = asyncio.Event()
@@ -171,6 +196,8 @@ class MeshtasticApiClient:
             connection = AioBluetoothConnection(
                 ble_address=ble_address,
                 ble_device_provider=lambda: async_ble_device_from_address(hass, ble_address, connectable=True),
+                pin=data.get(CONF_CONNECTION_BLUETOOTH_PIN),
+                replace_bond=replace_bluetooth_bond,
             )
         elif connection_type == ConnectionType.SERIAL.value:
             connection = AioSerialConnection(device=data[CONF_CONNECTION_SERIAL_PORT])
@@ -437,13 +464,14 @@ class MeshtasticApiClient:
         timeout: float,  # noqa: ASYNC109
         text: str,
         *,
+        ack_timeout: float | None = None,
         on_message_sent: Callable[[Packet], Awaitable[None]],
         **kwargs: Any,
     ) -> Packet | None:
         """
         Send a text, with time on top of ``timeout`` for the turns of the texts waiting before it.
 
-        Once the text is sent, ``timeout`` starts again for the acknowledgement.
+        Once the text is sent, ``ack_timeout`` starts for the acknowledgement; by default it is ``timeout`` again.
         """
         limit = asyncio.timeout(timeout + self._texts_waiting * TEXT_MESSAGE_INTERVAL)
         self._texts_waiting += 1
@@ -458,7 +486,7 @@ class MeshtasticApiClient:
         async def _on_message_sent(packet: Packet) -> None:
             stop_waiting()
             if not limit.expired():
-                limit.reschedule(asyncio.get_running_loop().time() + timeout)
+                limit.reschedule(asyncio.get_running_loop().time() + (timeout if ack_timeout is None else ack_timeout))
             await on_message_sent(packet)
 
         try:
@@ -477,15 +505,30 @@ class MeshtasticApiClient:
         packet_id: int | None = None,
         reply_id: int | None = None,
         is_reaction: bool = False,
+        accept_repeat: bool = False,
+        hop_limit: int | None = None,
     ) -> bool:
         """
-        Send a text message without waiting for an acknowledgement.
+        Send a text message, and with ``want_ack`` wait for its acknowledgement.
 
         ``reply_id`` marks it as the answer to the packet with that id, ``packet_id`` (see ``new_packet_id``)
         fixes the id of the new packet.
+
+        A direct message has to be acknowledged by its recipient, unless ``accept_repeat`` says that it is enough
+        when another node repeats it, as for a channel message.
+
+        Returns False when the radio did not take the message in time. Raises MeshtasticApiNoAckError when the
+        requested acknowledgement did not come or reports an error. A message that the radio may have taken counts
+        as sent.
         """
+        if packet_id is None:
+            packet_id = self.new_packet_id()
+        handed_over = False
+        is_repeated = False
 
         async def _on_message_sent(packet: Packet) -> None:
+            nonlocal handed_over
+            handed_over = True
             # publish event so that outgoing messages are recorded to logbook
             assert packet.mesh_packet is not None  # noqa: S101  (dereferenced next)
             await self._publish_event_text_message_out(
@@ -497,24 +540,60 @@ class MeshtasticApiClient:
                 is_reaction=is_reaction,
             )
 
+        async def _on_ack(_: Packet[mesh_pb2.Routing]) -> None:
+            nonlocal is_repeated
+            is_repeated = True
+
         try:
-            await self._send_text_message(
+            ack_packet = await self._send_text_message(
                 SEND_TEXT_TIMEOUT,
                 text,
+                ack_timeout=CHAT_ACK_TIMEOUT,
                 destination=destination_id,
                 want_ack=want_ack,
                 channel_index=channel_index,
                 packet_id=packet_id,
                 reply_id=reply_id,
                 is_reaction=is_reaction,
+                hop_limit=hop_limit,
                 on_message_sent=_on_message_sent,
+                on_ack=_on_ack,
+                ack_from_recipient=not accept_repeat,
             )
-        except TimeoutError:
-            return False
+        except TimeoutError as e:
+            is_sent = handed_over or self.is_write_interrupted(packet_id)
+            if is_sent and not handed_over and self.get_own_node():
+                await self._publish_event_text_message_out(
+                    text,
+                    packet_id,
+                    destination_id=_node_num(destination_id),
+                    channel_index=channel_index or 0,
+                    reply_id=reply_id,
+                    is_reaction=is_reaction,
+                )
+            if is_sent and want_ack:
+                msg = (
+                    "another node repeated it, but the recipient did not confirm it "
+                    f"within {CHAT_ACK_TIMEOUT} seconds. It may still have arrived"
+                    if is_repeated
+                    else f"nothing arrived within {CHAT_ACK_TIMEOUT if handed_over else SEND_TEXT_TIMEOUT} seconds"
+                )
+                raise MeshtasticApiNoAckError(msg) from e
+            return is_sent
         except Exception as e:
+            if handed_over:
+                msg = "the connection to the radio ended"
+                raise MeshtasticApiNoAckError(msg) from e
             raise MeshtasticApiClientError from e
-        else:
-            return True
+
+        if want_ack:
+            if ack_packet is None:
+                msg = "the connection to the radio ended"
+                raise MeshtasticApiNoAckError(msg)
+            routing = ack_packet.app_payload
+            if isinstance(routing, mesh_pb2.Routing) and routing.error_reason != mesh_pb2.Routing.Error.NONE:
+                raise MeshtasticApiNoAckError(str(MeshRoutingError(routing.error_reason)))
+        return True
 
     async def send_text_with_ack(  # noqa: PLR0913
         self,
@@ -525,6 +604,7 @@ class MeshtasticApiClient:
         ack_timeout: float = 60,
         packet_id: int | None = None,
         reply_id: int | None = None,
+        hop_limit: int | None = None,
         on_sent: Callable[[], None] | None = None,
     ) -> tuple[int | None, str | None]:
         """
@@ -551,6 +631,7 @@ class MeshtasticApiClient:
                 channel_index=channel_index,
                 packet_id=packet_id,
                 reply_id=reply_id,
+                hop_limit=hop_limit,
                 on_message_sent=_on_message_sent,
             )
         except TimeoutError:
@@ -566,6 +647,10 @@ class MeshtasticApiClient:
         if isinstance(routing, mesh_pb2.Routing):
             error_name = mesh_pb2.Routing.Error.Name(routing.error_reason)
         return ack_packet.from_id, error_name
+
+    def is_write_interrupted(self, packet_id: int) -> bool:
+        """Say whether sending this packet was cancelled while the radio took it, so the radio may have it."""
+        return self._interface.is_write_interrupted(packet_id)
 
     def new_packet_id(self) -> int:
         return self._interface.generate_packet_id()
@@ -996,6 +1081,31 @@ class MeshtasticApiClient:
         except MeshtasticError as e:
             raise self._request_failed(e) from e
 
+    async def async_set_ignored(self, node: int, *, ignored: bool) -> None:
+        """Let the gateway ignore a node, or stop ignoring it."""
+        try:
+            await self._interface.set_ignored_node(node, ignored=ignored)
+        except MeshtasticError as e:
+            raise self._request_failed(e) from e
+
+    @property
+    def max_long_name_bytes(self) -> int:
+        return self._interface.max_long_name_bytes()
+
+    async def async_set_names(self, *, long_name: str | None = None, short_name: str | None = None) -> None:
+        """Rename the gateway's node; a name left out stays."""
+        try:
+            await self._interface.write_names(long_name=long_name, short_name=short_name)
+        except MeshtasticError as e:
+            raise self._request_failed(e) from e
+
+    async def async_set_role(self, role: str) -> None:
+        """Change the role of the gateway's node, given by its enum name."""
+        try:
+            await self._interface.write_role(config_pb2.Config.DeviceConfig.Role.Value(role))
+        except MeshtasticError as e:
+            raise self._request_failed(e) from e
+
     async def async_read_channel(self, index: int) -> None:
         """Read a channel from the gateway again, as another client may have changed it since."""
         try:
@@ -1035,14 +1145,9 @@ class MeshtasticApiClient:
         channel.settings.downlink_enabled = downlink_enabled
         channel.settings.module_settings.position_precision = position_precision
         try:
-            await self._interface.write_channel(channel)
+            stored = await self._interface.write_channel(channel)
         except MeshtasticError as e:
             raise self._request_failed(e) from e
-        try:
-            stored = await self._interface.request_channel(index)
-        except MeshtasticError:
-            self._logger.debug("Could not read channel %s back after writing it", index, exc_info=True)
-            stored = channel
         return self._message_to_dict(stored)
 
     def channel_url(self, indexes: Iterable[int] | None = None, *, add: bool = False, lora: bool = True) -> str | None:

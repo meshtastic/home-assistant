@@ -17,6 +17,7 @@ from ..const import (  # noqa: TID252
     CONF_OPTION_TCP_PROXY_ADVERTISE_ZEROCONF_DEFAULT,
     CONF_OPTION_TCP_PROXY_ENABLE,
     CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT,
+    CONF_OPTION_TCP_PROXY_PASSWORD,
     CONF_OPTION_TCP_PROXY_PORT,
     CONF_OPTION_TCP_PROXY_PORT_DEFAULT,
     LOGGER,
@@ -250,7 +251,12 @@ async def async_setup_tcp_proxy(
         hass.async_create_task(_async_withdraw_proxy(hass, entry.entry_id))
 
     interface = entry.runtime_data.client._interface  # noqa: SLF001
-    server = MeshtasticTcpProxy(interface, port=tcp_proxy_port, on_failure=_on_proxy_failure)
+    server = MeshtasticTcpProxy(
+        interface,
+        port=tcp_proxy_port,
+        on_failure=_on_proxy_failure,
+        password=tcp_proxy_config.get(CONF_OPTION_TCP_PROXY_PASSWORD),
+    )
     try:
         await server.start()
     except Exception as e:  # noqa: BLE001
@@ -263,7 +269,7 @@ async def async_setup_tcp_proxy(
             await asyncio.shield(server.stop())
         raise
     _servers[entry.entry_id] = server
-    # Advertising is opt-in, off by default: the proxy is unauthenticated,
+    # Advertising is opt-in, off by default: the proxy has no password by default,
     # and released versions of this integration do not check the ha_proxy
     # marker, so other Home Assistant installs would offer an advertised
     # proxy as a new gateway. Only advertise when explicitly enabled.

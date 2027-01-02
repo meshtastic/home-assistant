@@ -6,13 +6,19 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import probatio as vol
 import pytest
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import storage
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.helpers.storage import Store
+from homeassistant.util.file import WriteError
 from pytest_homeassistant.common import MockConfigEntry, async_capture_events
 
 from custom_components.meshtastic.aiomeshtastic.connection import ClientApiConnection
@@ -33,6 +39,9 @@ from custom_components.meshtastic.api import (
 )
 from custom_components.meshtastic.chat import (
     DATA_CHAT,
+    DATA_CHAT_FINGERPRINT_SECRET,
+    DATA_CHAT_FINGERPRINT_SECRET_UNSAVED,
+    SIGNAL_CHAT_UPDATE,
     MeshtasticChat,
     MessageStatus,
     _error_text,
@@ -42,7 +51,12 @@ from custom_components.meshtastic.chat import (
     precision_to_meters,
     short_user_name,
 )
-from custom_components.meshtastic.const import CHAT_CHANNEL_NAME_MAX_BYTES, CHAT_MAX_TEXT_BYTES, DOMAIN
+from custom_components.meshtastic.const import (
+    CHAT_CHANNEL_NAME_MAX_BYTES,
+    CHAT_FINGERPRINT_STORAGE_KEY,
+    CHAT_MAX_TEXT_BYTES,
+    DOMAIN,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable
@@ -62,11 +76,14 @@ class FakeClient:
     def __init__(self) -> None:
         self.sent: list[dict[str, Any]] = []
         self.sent_ids: list[tuple[int | None, int | None]] = []  # (packet id, reply id) of what was sent
+        self.interrupted_writes: set[int] = set()
         self._packet_id = 1000
         self.ack: tuple[int | None, str | None] | Exception = (GATEWAY, "NONE")
         self.send_error: Exception | None = None
         self.favorites: set[int] = {ANNA}
         self.favorite_calls: list[tuple[int, bool]] = []
+        self.ignored: set[int] = set()
+        self.ignored_calls: list[tuple[int, bool]] = []
         self.requests: list[tuple[str, int, str | None]] = []
         self.request_error: Exception | None = None
         self.channels: dict[int, dict[str, Any]] = {
@@ -77,6 +94,7 @@ class FakeClient:
         self.written_channels: list[dict[str, Any]] = []
         self.changed_on_radio: dict[int, dict[str, Any]] = {}  # by another client, not known here yet
         self.hop_limit = 3
+        self.preset_name = "LongFast"
         self.metadata = {"firmwareVersion": "2.7.26.abcdef", "hwModel": "HELTEC_V3", "role": "CLIENT"}
 
     @staticmethod
@@ -93,6 +111,9 @@ class FakeClient:
             return MeshNode(id=GATEWAY, user_id="!00004904", short_name="4904", long_name="Home Gateway")
         return None
 
+    def is_write_interrupted(self, packet_id: int) -> bool:
+        return packet_id in self.interrupted_writes
+
     def new_packet_id(self) -> int:
         self._packet_id += 1
         return self._packet_id
@@ -106,9 +127,18 @@ class FakeClient:
         ack_timeout: float = 60,
         packet_id: int | None = None,
         reply_id: int | None = None,
+        hop_limit: int | None = None,
         on_sent: Callable[[], None] | None = None,
     ) -> tuple[int | None, str | None]:
-        self.sent.append({"text": text, "to": destination_id, "channel": channel_index, "timeout": ack_timeout})
+        self.sent.append(
+            {
+                "text": text,
+                "to": destination_id,
+                "channel": channel_index,
+                "timeout": ack_timeout,
+                "hop_limit": hop_limit,
+            }
+        )
         self.sent_ids.append((packet_id, reply_id))
         if isinstance(self.ack, Exception):
             raise self.ack
@@ -126,8 +156,12 @@ class FakeClient:
         packet_id: int | None = None,
         reply_id: int | None = None,
         is_reaction: bool = False,  # noqa: ARG002
+        accept_repeat: bool = False,  # noqa: ARG002
+        hop_limit: int | None = None,
     ) -> bool:
-        self.sent.append({"text": text, "to": destination_id, "channel": channel_index, "ack": want_ack})
+        self.sent.append(
+            {"text": text, "to": destination_id, "channel": channel_index, "ack": want_ack, "hop_limit": hop_limit}
+        )
         self.sent_ids.append((packet_id, reply_id))
         if self.send_error is not None:
             raise self.send_error
@@ -141,6 +175,9 @@ class FakeClient:
             raise self.request_error
         if index in self.changed_on_radio:
             self.channels[index] = self.changed_on_radio.pop(index)
+
+    async def async_get_channel_ids(self) -> dict[int, str]:
+        return {i: channel["settings"]["name"] or self.preset_name for i, channel in self.channels.items()}
 
     async def async_write_channel(  # noqa: PLR0913
         self,
@@ -185,6 +222,7 @@ class FakeClient:
                 "num": GATEWAY,
                 "user": {"id": "!00004904", "longName": "Home Gateway", "shortName": "4904", "hwModel": "HELTEC_V3"},
                 "position": {"latitudeI": 470000000, "longitudeI": 80000000, "latitude": 47.0, "longitude": 8.0},
+                "isFavorite": True,  # the firmware says so of its own node
             },
             ANNA: {
                 "num": ANNA,
@@ -200,6 +238,7 @@ class FakeClient:
                 "hopsAway": 1,
                 "snr": 6.5,
                 "isFavorite": ANNA in self.favorites,
+                "isIgnored": ANNA in self.ignored,
                 "deviceMetrics": {"batteryLevel": 81, "voltage": 3.9, "channelUtilization": 4.2, "uptimeSeconds": 3600},
                 "position": {
                     "latitudeI": 470100000,
@@ -216,6 +255,11 @@ class FakeClient:
     async def async_get_node_local_config(self) -> dict[str, Any]:
         return {"lora": {"region": "EU_868", "modemPreset": "LONG_FAST", "hopLimit": self.hop_limit}}
 
+    max_long_name_bytes = 39
+
+    def get_own_node(self) -> dict[str, Any]:
+        return {}
+
     async def async_get_node_module_config(self) -> dict[str, Any]:
         return {"mqtt": {"enabled": True, "address": "mqtt.example.org"}, "storeForward": {"enabled": False}}
 
@@ -227,6 +271,15 @@ class FakeClient:
             self.favorites.add(node)
         else:
             self.favorites.discard(node)
+
+    async def async_set_ignored(self, node: int, *, ignored: bool) -> None:
+        self.ignored_calls.append((node, ignored))
+        if isinstance(self.request_error, Exception):
+            raise self.request_error
+        if ignored:
+            self.ignored.add(node)
+        else:
+            self.ignored.discard(node)
 
     async def request_telemetry(self, node: int, telemetry_type: Any) -> dict[str, Any]:
         self.requests.append(("telemetry", node, str(telemetry_type)))
@@ -257,7 +310,9 @@ def _make_entry(hass: HomeAssistant, client: FakeClient, **chat_options: Any) ->
     entry.add_to_hass(hass)
     entry.runtime_data = SimpleNamespace(
         client=client,
-        coordinator=SimpleNamespace(gateway_available=True, async_add_listener=lambda _listener: lambda: None),
+        coordinator=SimpleNamespace(
+            gateway_available=True, link_generation=0, async_add_listener=lambda _listener: lambda: None
+        ),
         gateway_node={"num": GATEWAY, "user": {"id": "!00004904", "longName": "Home Gateway", "shortName": "4904"}},
     )
     return entry
@@ -342,6 +397,66 @@ async def test_receive_channel_and_direct_messages(hass: HomeAssistant, chat_set
     assert activity == {"direct": 1, "channels": 2, "total": 3, "last_ts": heard["ts"]}
     assert (await chat.async_node_details(ANNA))["activity"] == activity
     assert chat.node_activity(0x12345678) == {"direct": 0, "channels": 0, "total": 0, "last_ts": None}
+
+
+async def test_summary_keeps_latest_incoming_after_a_reply(hass: HomeAssistant, chat_setup: ChatSetup) -> None:
+    # a browser that never loaded the history judges unread from the summary alone,
+    # so an outgoing reply must not replace the incoming message waiting to be read
+    entry, chat, _ = chat_setup
+
+    await chat.async_send("channel:1", "outgoing only")
+    await hass.async_block_till_done()
+    assert chat.summaries()["channel:1"]["last_in_ts"] is None
+
+    _fire_text(hass, entry, channel=1, message_id=20, text="waiting")
+    await hass.async_block_till_done()
+    incoming = chat.history("channel:1")[-1]
+    assert chat.summaries()["channel:1"]["last_in_ts"] == incoming["ts"]
+
+    await chat.async_send("channel:1", "reply from another client")
+    await hass.async_block_till_done()
+    summary = chat.summaries()["channel:1"]
+    assert summary["direction"] == "out"
+    assert summary["last_in_ts"] == incoming["ts"]
+
+
+async def test_live_update_clears_latest_incoming_when_history_trims_it(hass: HomeAssistant) -> None:
+    # a browser that never opened the conversation keeps the unread dot from the
+    # live updates alone, so an update must say when trimming pushed the only
+    # incoming message out of stored history instead of leaving the dot behind
+    client = FakeClient()
+    entry = _make_entry(hass, client, history_size=10)
+    chat = await async_setup_chat(hass, entry)
+    updates: list[dict[str, Any]] = []
+    remove = async_dispatcher_connect(hass, SIGNAL_CHAT_UPDATE, updates.append)
+    try:
+        _fire_text(hass, entry, channel=1, message_id=30, text="waiting")
+        await hass.async_block_till_done()
+        incoming = chat.history("channel:1")[-1]
+        assert updates[-1]["last_in_ts"] == incoming["ts"]
+        assert chat.summaries()["channel:1"]["last_in_ts"] == incoming["ts"]
+
+        for i in range(9):
+            await chat.async_send("channel:1", f"reply {i}")
+        await hass.async_block_till_done()
+        # the incoming message is still stored, so the dot stays
+        assert updates[-1]["last_in_ts"] == incoming["ts"]
+        assert chat.summaries()["channel:1"]["last_in_ts"] == incoming["ts"]
+
+        await chat.async_send("channel:1", "reply 9")
+        await hass.async_block_till_done()
+        # the tenth reply trimmed the only incoming message out of history
+        assert [m["direction"] for m in chat.history("channel:1")] == ["out"] * 10
+        assert updates[-1]["last_in_ts"] is None
+        assert chat.summaries()["channel:1"]["last_in_ts"] is None
+        assert chat.summaries()["channel:1"]["count"] == 10
+
+        _fire_text(hass, entry, channel=1, message_id=31, text="again")
+        await hass.async_block_till_done()
+        assert updates[-1]["last_in_ts"] == chat.history("channel:1")[-1]["ts"]
+    finally:
+        remove()
+        await async_unload_chat(hass, entry)
 
 
 @pytest.mark.parametrize(
@@ -461,13 +576,16 @@ async def test_history_is_persisted_and_trimmed(hass: HomeAssistant, hass_storag
     assert f"{DOMAIN}.chat.{entry.entry_id}" not in hass_storage
 
 
-async def test_pending_send_is_settled_on_unload(hass: HomeAssistant) -> None:
+@pytest.mark.parametrize(("is_sent", "status"), [(True, MessageStatus.NO_ACK), (False, MessageStatus.FAILED)])
+async def test_pending_send_is_settled_on_unload(hass: HomeAssistant, status: MessageStatus, *, is_sent: bool) -> None:
     client = FakeClient()
     entry = _make_entry(hass, client)
     chat = await async_setup_chat(hass, entry)
     started = asyncio.Event()
 
-    async def never_acked(*args: Any, **kwargs: Any) -> tuple[int | None, str | None]:  # noqa: ARG001
+    async def never_acked(*_args: Any, on_sent: Any, **_kwargs: Any) -> tuple[int | None, str | None]:
+        if is_sent:
+            on_sent()
         started.set()
         await asyncio.sleep(3600)
         return None, None
@@ -476,7 +594,74 @@ async def test_pending_send_is_settled_on_unload(hass: HomeAssistant) -> None:
     await chat.async_send("channel:1", "hello")
     await started.wait()
     await async_unload_chat(hass, entry)
-    assert chat.history("channel:1")[-1]["status"] == MessageStatus.NO_ACK
+    assert chat.history("channel:1")[-1]["status"] == status
+
+
+@pytest.mark.parametrize("want_ack", [True, False])
+async def test_a_message_stopped_while_the_radio_takes_it_counts_as_sent(
+    hass: HomeAssistant, *, want_ack: bool
+) -> None:
+    """The radio may have it, so nobody should be told to send it again."""
+    client = FakeClient()
+    entry = _make_entry(hass, client)
+    chat = await async_setup_chat(hass, entry)
+    started = asyncio.Event()
+
+    async def interrupted_write(*_args: Any, packet_id: int, **_kwargs: Any) -> None:
+        started.set()
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            client.interrupted_writes.add(packet_id)
+
+    client.send_text_with_ack = interrupted_write
+    client.send_text = interrupted_write
+    send = hass.async_create_task(chat.async_send("channel:1", "hello", want_ack=want_ack, raise_on_error=True))
+    await started.wait()
+    await async_unload_chat(hass, entry)
+
+    await send
+    stored = chat.history("channel:1")[-1]
+    assert (stored["status"], stored.get("error")) == (MessageStatus.NO_ACK, None)
+
+
+@pytest.mark.parametrize("want_ack", [True, False])
+async def test_a_timeout_while_the_radio_takes_the_message_counts_as_sent(
+    chat_setup: ChatSetup, *, want_ack: bool
+) -> None:
+    _, chat, client = chat_setup
+
+    async def write_timed_out(*_args: Any, packet_id: int, **_kwargs: Any) -> Any:
+        client.interrupted_writes.add(packet_id)
+        return (None, None) if want_ack else False
+
+    client.send_text_with_ack = write_timed_out
+    client.send_text = write_timed_out
+    await chat.async_send("channel:1", "hello", want_ack=want_ack, raise_on_error=True)
+    await asyncio.sleep(0)
+
+    stored = chat.history("channel:1")[-1]
+    assert (stored["status"], stored.get("error")) == (MessageStatus.NO_ACK, None)
+
+
+async def test_a_connection_lost_after_the_message_was_sent_is_a_missing_acknowledgement(
+    hass: HomeAssistant, chat_setup: ChatSetup
+) -> None:
+    _, chat, client = chat_setup
+    events = async_capture_events(hass, "meshtastic_chat_message_sent")
+
+    async def connection_lost(*_args: Any, on_sent: Any, **_kwargs: Any) -> tuple[int | None, str | None]:
+        on_sent()
+        msg = "connection lost"
+        raise MeshtasticApiClientError(msg)
+
+    client.send_text_with_ack = connection_lost
+    await chat.async_send("channel:1", "hello")
+    await hass.async_block_till_done()
+
+    stored = chat.history("channel:1")[-1]
+    assert (stored["status"], stored.get("error")) == (MessageStatus.NO_ACK, None)
+    assert [event.data["status"] for event in events] == [MessageStatus.NO_ACK]
 
 
 async def test_websocket_api(hass: HomeAssistant, hass_ws_client: WebSocketGenerator, chat_setup: ChatSetup) -> None:
@@ -576,6 +761,29 @@ async def test_websocket_non_admin_allowed(
     await async_unload_chat(hass, entry)
 
 
+async def test_websocket_tells_how_many_messages_are_kept(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    """The panel trims what it shows to the same limit as the stored history."""
+    entry = _make_entry(hass, FakeClient(), history_size=10)
+    await async_setup_chat(hass, entry)
+    for number in range(1, 12):
+        _fire_text(hass, entry, channel=1, message_id=number, text=str(number))
+    await hass.async_block_till_done()
+    ws = await hass_ws_client(hass)
+
+    await ws.send_json({"id": 1, "type": "meshtastic/chat/gateways"})
+    gateway = (await ws.receive_json())["result"][0]
+    assert gateway["history_size"] == 10
+    assert gateway["conversations"]["channel:1"]["count"] == 10
+
+    await ws.send_json(
+        {"id": 2, "type": "meshtastic/chat/history", "entry_id": entry.entry_id, "conversation": "channel:1"}
+    )
+    assert [m["text"] for m in (await ws.receive_json())["result"]] == [str(number) for number in range(2, 12)]
+    await async_unload_chat(hass, entry)
+
+
 def test_position_helpers() -> None:
     assert precision_to_meters(None) is None
     assert precision_to_meters(0) is None
@@ -621,6 +829,7 @@ async def test_node_details(hass: HomeAssistant, chat_setup: ChatSetup) -> None:
 
     gateway = await chat.async_node_details(GATEWAY)
     assert gateway["is_gateway"] is True
+    assert gateway["favorite"] is False
     assert gateway["position"]["distance"] == 0
 
     with pytest.raises(vol.Invalid, match="Unknown node"):
@@ -804,6 +1013,75 @@ async def test_websocket_favorite_requires_admin(
     await async_unload_chat(hass, entry)
 
 
+async def test_websocket_ignore(hass: HomeAssistant, hass_ws_client: WebSocketGenerator, chat_setup: ChatSetup) -> None:
+    entry, _, client = chat_setup
+    ws = await hass_ws_client(hass)
+
+    async def ignore(node_id: int, *, ignored: bool) -> dict[str, Any]:
+        await ws.send_json_auto_id(
+            {"type": "meshtastic/chat/ignore", "entry_id": entry.entry_id, "node_id": node_id, "ignored": ignored}
+        )
+        return await ws.receive_json()
+
+    async def shown() -> tuple[bool, bool]:
+        await ws.send_json_auto_id({"type": "meshtastic/chat/gateways"})
+        gateway = (await ws.receive_json())["result"][0]
+        assert gateway["can_ignore"] is True
+        await ws.send_json_auto_id({"type": "meshtastic/chat/node", "entry_id": entry.entry_id, "node_id": ANNA})
+        return gateway["nodes"][0]["ignored"], (await ws.receive_json())["result"]["ignored"]
+
+    assert await shown() == (False, False)
+    assert (await ignore(ANNA, ignored=True))["result"] == {"node_id": ANNA, "ignored": True}
+    assert await shown() == (True, True)
+    assert (await ignore(ANNA, ignored=False))["success"]
+    assert await shown() == (False, False)
+    assert client.ignored_calls == [(ANNA, True), (ANNA, False)]
+
+    client.request_error = MeshtasticApiClientError("No acknowledgement received")
+    assert (await ignore(ANNA, ignored=True))["error"]["message"] == "No acknowledgement received"
+    assert await shown() == (False, False)
+
+    # the gateway itself, and a node it does not know: firmware would acknowledge that and do nothing
+    client.ignored_calls.clear()
+    for node_id in (GATEWAY, 12345):
+        assert (await ignore(node_id, ignored=True))["error"]["code"] == "invalid_format"
+    assert client.ignored_calls == []
+
+
+async def test_websocket_ignore_requires_admin(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, hass_read_only_access_token: str
+) -> None:
+    client = FakeClient()
+    entry = _make_entry(hass, client, require_admin=False)
+    await async_setup_chat(hass, entry)
+    ws = await hass_ws_client(hass, hass_read_only_access_token)
+
+    await ws.send_json({"id": 1, "type": "meshtastic/chat/gateways"})
+    assert (await ws.receive_json())["result"][0]["can_ignore"] is False
+
+    await ws.send_json(
+        {"id": 2, "type": "meshtastic/chat/ignore", "entry_id": entry.entry_id, "node_id": ANNA, "ignored": True}
+    )
+    assert (await ws.receive_json())["error"]["code"] == "unauthorized"
+    assert client.ignored_calls == []
+    await async_unload_chat(hass, entry)
+
+
+async def test_interface_set_ignored_node() -> None:
+    interface = MeshInterface(connection=MagicMock())
+    interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY)
+    interface._node_database[ANNA] = {"num": ANNA, "user": {"id": "!a1b2c3d4"}}
+    interface.send_admin_message_await_response = AsyncMock()
+
+    for ignored, field in ((True, "set_ignored_node"), (False, "remove_ignored_node")):
+        await interface.set_ignored_node(ANNA, ignored=ignored)
+        call = interface.send_admin_message_await_response.call_args
+        assert (call.kwargs["node"], call.kwargs["expect_response"]) == (None, False)
+        assert call.kwargs["message"].WhichOneof("payload_variant") == field
+        assert getattr(call.kwargs["message"], field) == ANNA
+        assert interface.nodes()[ANNA]["isIgnored"] is ignored
+
+
 async def test_interface_set_favorite_node() -> None:
     interface = MeshInterface(connection=MagicMock())
     interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY)
@@ -909,6 +1187,220 @@ async def test_set_channel(chat_setup: ChatSetup) -> None:
         await set_channel(1, key=base64.b64encode(b"short").decode())
     with pytest.raises(vol.Invalid, match="between 0 and 7"):
         await set_channel(8)
+
+
+async def _set_channel(chat: MeshtasticChat, index: int, **changes: Any) -> dict[str, Any]:
+    expected_url = chat.entry.runtime_data.client.channel_url([index], lora=False)
+    return await chat.async_set_channel(index, expected_url=expected_url, **changes)
+
+
+async def test_a_replaced_channel_gets_another_fingerprint(hass: HomeAssistant) -> None:
+    """The panel keeps unsent text per slot and must not offer it to the channel that takes the slot next."""
+    chat = await async_setup_chat(hass, _make_entry(hass, FakeClient()))
+
+    async def fingerprint() -> str:
+        return next(c["fingerprint"] for c in (await chat.async_targets())["channels"] if c["index"] == 3)
+
+    await _set_channel(chat, 3, name="Hikers", key=base64.b64encode(b"k" * 16).decode())
+    first = await fingerprint()
+
+    await _set_channel(chat, 3, uplink_enabled=True, position_precision=13)
+    assert await fingerprint() == first
+
+    await _set_channel(chat, 3, role="DISABLED")
+    await _set_channel(chat, 3, name="Hikers", key=base64.b64encode(b"q" * 16).decode())
+    second = await fingerprint()
+    assert second != first
+
+    await _set_channel(chat, 3, name="Climbers")
+    assert await fingerprint() not in (first, second)
+
+
+@pytest.mark.parametrize("replacement", [("SECONDARY", "Forest"), ("DISABLED", "")])
+async def test_a_text_is_not_sent_to_the_channel_that_took_the_slot(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator, chat_setup: ChatSetup, replacement: tuple[str, str]
+) -> None:
+    entry, chat, client = chat_setup
+    ws = await hass_ws_client(hass)
+    shown = next(c for c in (await chat.async_targets())["channels"] if c["index"] == 1)
+    request = {
+        "type": "meshtastic/chat/send",
+        "entry_id": entry.entry_id,
+        "conversation": "channel:1",
+        "text": "for the channel shown",
+        "fingerprint": shown["fingerprint"],
+    }
+
+    await ws.send_json({"id": 1, **request})
+    assert (await ws.receive_json())["success"]
+    await hass.async_block_till_done()
+
+    role, name = replacement
+    client.channels[1] = client._channel(1, role, name, "Zm9yZXN0Zm9yZXN0Zm9yZXM=")
+    await ws.send_json({"id": 2, **request})
+    response = await ws.receive_json()
+    await hass.async_block_till_done()
+
+    assert not response["success"]
+    assert response["error"]["code"] == "channel_changed"
+    assert len(client.sent) == 1
+    assert len(chat.history("channel:1")) == 1
+
+
+async def test_a_text_is_not_sent_when_its_channel_cannot_be_checked(
+    monkeypatch: pytest.MonkeyPatch, hass: HomeAssistant, hass_ws_client: WebSocketGenerator, chat_setup: ChatSetup
+) -> None:
+    entry, chat, client = chat_setup
+    ws = await hass_ws_client(hass)
+    monkeypatch.setattr(client, "async_get_channels", AsyncMock(side_effect=MeshtasticApiClientError("not ready")))
+
+    await ws.send_json(
+        {
+            "id": 1,
+            "type": "meshtastic/chat/send",
+            "entry_id": entry.entry_id,
+            "conversation": "channel:1",
+            "text": "hi",
+            "fingerprint": "x",
+        }
+    )
+    response = await ws.receive_json()
+
+    assert response["error"] == {"code": "unknown_error", "message": "not ready"}
+    assert client.sent == []
+    assert chat.history("channel:1") == []
+
+
+async def test_the_fingerprint_follows_what_a_channel_takes_from_the_radio(hass: HomeAssistant) -> None:
+    """A channel without a key uses the primary channel's, and one without a name is named after the modem preset."""
+    client = FakeClient()
+    client.channels[1] = client._channel(1, "SECONDARY", "Hikers", "")
+    client.channels[2] = client._channel(2, "SECONDARY", "", base64.b64encode(b"k" * 16).decode())
+    chat = await async_setup_chat(hass, _make_entry(hass, client))
+
+    async def fingerprints() -> list[str]:
+        return [channel["fingerprint"] for channel in (await chat.async_targets())["channels"]]
+
+    primary, no_key, no_name = await fingerprints()
+
+    client.channels[1]["settings"]["psk"] = client.channels[0]["settings"]["psk"]
+    client.channels[2]["settings"]["name"] = "LongFast"
+    assert await fingerprints() == [primary, no_key, no_name]
+    client.channels[1]["settings"]["psk"] = ""
+    client.channels[2]["settings"]["name"] = ""
+
+    client.channels[0]["settings"]["psk"] = base64.b64encode(b"p" * 16).decode()
+    new_primary, other_key, same = await fingerprints()
+    assert new_primary != primary
+    assert other_key != no_key
+    assert same == no_name
+
+    client.preset_name = "MediumFast"
+    assert (await fingerprints())[1] == other_key
+    assert (await fingerprints())[2] != no_name
+
+
+async def test_channels_with_the_same_name_and_key_get_different_fingerprints(hass: HomeAssistant) -> None:
+    """Chat users must not learn from it that private channels with the same name share a key."""
+    fingerprints = set()
+    for _ in range(2):
+        chat = await async_setup_chat(hass, _make_entry(hass, FakeClient()))
+        for index in (3, 4):
+            await _set_channel(chat, index, name="Hikers", key=base64.b64encode(b"k" * 16).decode())
+        channels = (await chat.async_targets())["channels"]
+        fingerprints |= {c["fingerprint"] for c in channels if c["index"] in (3, 4)}
+
+    assert len(fingerprints) == 4
+
+
+async def test_fingerprints_use_a_private_value_of_the_installation(
+    hass: HomeAssistant, hass_storage: dict[str, Any], hass_ws_client: WebSocketGenerator
+) -> None:
+    """The same channels get the same fingerprints after a restart, and others on another installation."""
+    entry = _make_entry(hass, FakeClient(), require_admin=False)
+
+    async def fingerprints() -> list[str]:
+        chat = await async_setup_chat(hass, entry)
+        return [channel["fingerprint"] for channel in (await chat.async_targets())["channels"]]
+
+    first = await fingerprints()
+    secret = hass_storage[CHAT_FINGERPRINT_STORAGE_KEY]["data"]["secret"]
+    assert len(bytes.fromhex(secret)) == 32
+
+    del hass.data[DATA_CHAT_FINGERPRINT_SECRET]  # as after a restart
+    assert await fingerprints() == first
+
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": "meshtastic/chat/gateways"})
+    assert secret not in json.dumps(await ws.receive_json())
+
+    del hass.data[DATA_CHAT_FINGERPRINT_SECRET]
+    del hass_storage[CHAT_FINGERPRINT_STORAGE_KEY]
+    assert not set(await fingerprints()) & set(first)
+    await async_unload_chat(hass, entry)
+
+
+async def test_a_failed_first_fingerprint_write_is_retried_on_reload(
+    hass: HomeAssistant, hass_storage: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient first-write failure must not change an unchanged channel's fingerprint after a restart."""
+    entry = _make_entry(hass, FakeClient())
+
+    async def fingerprints() -> list[str]:
+        chat = await async_setup_chat(hass, entry)
+        return [channel["fingerprint"] for channel in (await chat.async_targets())["channels"]]
+
+    original_write = storage._FileStoreIO.async_write
+
+    async def failing_write(self: storage._FileStoreIO, mode: str, json_data: str | bytes) -> None:
+        if self._key == CHAT_FINGERPRINT_STORAGE_KEY:
+            msg = "disk"
+            raise WriteError(msg)
+        await original_write(self, mode, json_data)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(storage._FileStoreIO, "async_write", failing_write)
+        first = await fingerprints()
+        assert CHAT_FINGERPRINT_STORAGE_KEY not in hass_storage
+
+        await async_unload_chat(hass, entry)  # still failing: the same value is kept, not a new one
+        assert await fingerprints() == first
+        assert CHAT_FINGERPRINT_STORAGE_KEY not in hass_storage
+
+    await async_unload_chat(hass, entry)  # storage has recovered; reloading the gateway retries the save
+    assert await fingerprints() == first
+    assert hass_storage[CHAT_FINGERPRINT_STORAGE_KEY]["data"]["secret"]
+    assert DATA_CHAT_FINGERPRINT_SECRET_UNSAVED not in hass.data
+
+    del hass.data[DATA_CHAT_FINGERPRINT_SECRET]  # as after a restart
+    assert await fingerprints() == first
+    await async_unload_chat(hass, entry)
+
+
+async def test_gateways_set_up_together_share_the_private_value(
+    hass: HomeAssistant, hass_storage: dict[str, Any]
+) -> None:
+    entries = [_make_entry(hass, FakeClient()) for _ in range(3)]
+    chats = await asyncio.gather(*(async_setup_chat(hass, entry) for entry in entries))
+
+    stored = bytes.fromhex(hass_storage[CHAT_FINGERPRINT_STORAGE_KEY]["data"]["secret"])
+    assert {chat._fingerprint_secret for chat in chats} == {stored}
+    for entry in entries:
+        await async_unload_chat(hass, entry)
+
+
+async def test_the_private_value_is_loaded_again_after_an_error(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entry = _make_entry(hass, FakeClient())
+    with monkeypatch.context() as patched:
+        patched.setattr(Store, "async_load", AsyncMock(side_effect=HomeAssistantError("disk")))
+        with pytest.raises(HomeAssistantError):
+            await async_setup_chat(hass, entry)
+
+    chat = await async_setup_chat(hass, entry)
+    assert chat._fingerprint_secret
+    await async_unload_chat(hass, entry)
 
 
 @pytest.mark.parametrize(
@@ -1100,7 +1592,7 @@ async def test_interface_write_and_request_channel() -> None:
     interface.send_admin_message_await_response = AsyncMock(return_value=response)
 
     await interface.write_channel(channel)
-    call = interface.send_admin_message_await_response.call_args
+    call = interface.send_admin_message_await_response.call_args_list[0]
     assert call.kwargs["node"] is None
     assert call.kwargs["expect_response"] is False
     assert call.kwargs["message"].set_channel.settings.name == "Hikers"
@@ -1127,8 +1619,7 @@ async def test_api_client_channel_url_and_write() -> None:
     client._interface = SimpleNamespace(
         connected_node_channels=lambda: [primary, second, channel_pb2.Channel(index=2)],
         connected_node_local_config=lambda: local_config,
-        write_channel=AsyncMock(),
-        request_channel=AsyncMock(side_effect=MeshtasticError("timeout")),
+        write_channel=AsyncMock(side_effect=MeshtasticError("timeout")),
     )
 
     def decode(url: str) -> apponly_pb2.ChannelSet:
@@ -1152,23 +1643,22 @@ async def test_api_client_channel_url_and_write() -> None:
     second.settings.psk = b"t" * 16
     assert client.channel_url([1], lora=False) != settings_url
 
-    stored = await client.async_write_channel(
-        3,
-        role="SECONDARY",
-        name="New",
-        psk=b"k" * 32,
-        uplink_enabled=True,
-        downlink_enabled=False,
-        position_precision=13,
-    )
+    # the write could not be confirmed by reading it back, so it is not reported as saved
+    with pytest.raises(MeshtasticApiClientError):
+        await client.async_write_channel(
+            3,
+            role="SECONDARY",
+            name="New",
+            psk=b"k" * 32,
+            uplink_enabled=True,
+            downlink_enabled=False,
+            position_precision=13,
+        )
     written = client._interface.write_channel.call_args.args[0]
     assert written.index == 3
     assert written.role == channel_pb2.Channel.Role.SECONDARY
     assert written.settings.uplink_enabled is True
     assert written.settings.module_settings.position_precision == 13
-    # the read-back failed, so the written channel is reported
-    assert stored["settings"]["name"] == "New"
-    assert stored["settings"]["psk"] == base64.b64encode(b"k" * 32).decode()
 
 
 async def test_gateway_details_and_map(hass: HomeAssistant, chat_setup: ChatSetup) -> None:
@@ -1176,8 +1666,14 @@ async def test_gateway_details_and_map(hass: HomeAssistant, chat_setup: ChatSetu
 
     details = await chat.async_node_details(GATEWAY)
     assert details["is_gateway"] is True
+    roles = {role.pop("value"): role for role in details["gateway_info"].pop("roles")}
+    assert roles["ROUTER"]["role_label"] == "Router"
+    assert "exceptional" in roles["ROUTER"]["role_description"]
+    assert not {"REPEATER", "ROUTER_CLIENT"} & set(roles)  # deprecated
     assert details["gateway_info"] == {
         "firmware_version": "2.7.26.abcdef",
+        "long_name_max_bytes": 39,
+        "short_name_max_bytes": 4,
         "hw_model": "HELTEC_V3",
         "role": "CLIENT",
         "region": "EU_868",
@@ -1311,6 +1807,79 @@ async def test_message_without_acknowledgement_uses_the_hop_limit_of_the_radio(c
 
     await interface.send_text_message("hi")
     assert (sent[-1].want_ack, sent[-1].hop_limit) == (False, sent_with)
+
+
+@pytest.mark.parametrize(("requested", "sent_with"), [(0, 0), (5, 5), (7, 7), (9, 7)])
+async def test_a_requested_hop_limit_is_used_for_that_message_only(requested: int, sent_with: int) -> None:
+    """A reply can ask for more hops than the radio is set to, without changing the radio's setting."""
+    sent: list[mesh_pb2.MeshPacket] = []
+
+    class Connection(ClientApiConnection):
+        async def send_packet(self, to_radio: mesh_pb2.ToRadio) -> bool:
+            sent.append(to_radio.packet)
+            return True
+
+    interface = MeshInterface(connection=Connection())
+    interface._connected_node_info = mesh_pb2.MyNodeInfo(my_node_num=GATEWAY)
+    interface._connected_node_local_config.lora.hop_limit = 3
+
+    await interface.send_text_message("hi", hop_limit=requested)
+    assert sent[-1].hop_limit == sent_with
+    assert interface._connected_node_local_config.lora.hop_limit == 3
+
+    await interface.send_text_message("hi again")
+    assert sent[-1].hop_limit == 3
+
+
+async def test_older_messages_are_found_after_the_clock_was_set_back(
+    hass: HomeAssistant, hass_ws_client: WebSocketGenerator
+) -> None:
+    entry = _make_entry(hass, FakeClient())
+    chat = await async_setup_chat(hass, entry)
+    times = [500, 501, 502, 100, 101]
+    chat._conversations["channel:1"] = [{"id": f"m{i}", "ts": ts, "text": str(i)} for i, ts in enumerate(times)]
+    ws = await hass_ws_client(hass)
+
+    async def page(**which: Any) -> list[str]:
+        await ws.send_json_auto_id(
+            {
+                "type": "meshtastic/chat/history",
+                "entry_id": entry.entry_id,
+                "conversation": "channel:1",
+                "limit": 2,
+                **which,
+            }
+        )
+        return [m["id"] for m in (await ws.receive_json())["result"]]
+
+    assert await page() == ["m3", "m4"]
+    assert await page(before_id="m3") == ["m1", "m2"]
+    assert await page(before_id="m1") == ["m0"]
+    assert await page(before_id="m0") == []
+    assert await page(before_id="trimmed") == []
+    # a panel from before this asks by time
+    assert await page(before=101) == ["m3"]
+    await async_unload_chat(hass, entry)
+
+
+async def test_panels_hear_of_a_restart_too_short_to_be_unavailable(hass: HomeAssistant) -> None:
+    """The node can have other settings afterwards, which an open panel has to read again."""
+    entry = _make_entry(hass, FakeClient())
+    chat = await async_setup_chat(hass, entry)
+    updates: list[dict[str, Any]] = []
+    unsubscribe = async_dispatcher_connect(hass, SIGNAL_CHAT_UPDATE, updates.append)
+
+    chat._on_coordinator_update()  # node data only
+    await hass.async_block_till_done()
+    assert updates == []
+
+    entry.runtime_data.coordinator.link_generation += 1
+    chat._on_coordinator_update()
+    chat._on_coordinator_update()
+    await hass.async_block_till_done()
+    assert updates == [{"entry_id": entry.entry_id, "kind": "gateway", "available": True}]
+    unsubscribe()
+    await async_unload_chat(hass, entry)
 
 
 async def test_reply_is_sent_with_the_packet_id_and_kept_with_the_quote(

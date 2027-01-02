@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from homeassistant.config_entries import ConfigEntryDisabler
 from homeassistant.const import STATE_UNAVAILABLE
+from homeassistant.core import callback
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_component import DATA_INSTANCES
 from homeassistant.helpers.event import async_track_state_change_event
@@ -35,7 +36,7 @@ from .test_notify_channels import B_NUM, DEFAULT_KEY, OTHER_KEY, channel, channe
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-    from homeassistant.core import HomeAssistant
+    from homeassistant.core import Event, EventStateChangedData, HomeAssistant
     from pytest_homeassistant.common import MockConfigEntry
 
 C_NUM = 0x44444444
@@ -249,9 +250,12 @@ async def test_a_changed_route_is_reported_as_a_state_change(
     await _setup(hass, gateways)
     serve_channels(second.runtime_data.client, [channel(3, "Alpha", DEFAULT_KEY)])
     reported = []
-    async_track_state_change_event(
-        hass, _entity_ids(hass)[0], lambda event: reported.append(event.data["new_state"].attributes.get("gateways"))
-    )
+
+    @callback  # anything else runs in a worker thread, where two changes can swap places
+    def record(event: Event[EventStateChangedData]) -> None:
+        reported.append(event.data["new_state"].attributes.get("gateways"))
+
+    async_track_state_change_event(hass, _entity_ids(hass)[0], record)
 
     assert await hass.config_entries.async_unload(third.entry_id)
     await hass.async_block_till_done()
