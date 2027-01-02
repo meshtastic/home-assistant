@@ -863,7 +863,12 @@ class MeshtasticChatPanel extends HTMLElement {
         text: message.text,
         direction: message.direction,
         from_short: message.from_short,
-        count: Math.min(summary.count + 1, gateway.history_size ?? Infinity),
+        // the gateway reports how many messages are stored, so use it as-is: the cached
+        // history limit may predate an increase while this browser was disconnected.
+        // Only an update without a count is estimated, capped by that cached limit.
+        count: Object.hasOwn(update, "count")
+          ? update.count
+          : Math.min(summary.count + 1, gateway.history_size ?? Infinity),
         // the gateway reports the latest incoming message still in stored
         // history, so trimming it out clears the unread dot without a reload
         last_in_ts: Object.hasOwn(update, "last_in_ts")
