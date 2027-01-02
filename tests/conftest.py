@@ -104,6 +104,13 @@ class FakeClient:
     def get_node_view(self, node_id: int) -> Mapping[str, Any]:
         return MappingProxyType(self.nodes.get(node_id, {}))
 
+    def get_peer_reading_owners(self) -> dict[int, str]:
+        return {
+            node_id: node["user"]["publicKey"]
+            for node_id, node in self.nodes.items()
+            if node.get("user", {}).get("publicKey")
+        }
+
     async def async_get_all_nodes(self) -> dict[int, dict[str, Any]]:
         return dict(self.nodes)
 
