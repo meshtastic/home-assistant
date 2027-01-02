@@ -95,6 +95,7 @@ class FakeClient:
         self.changed_on_radio: dict[int, dict[str, Any]] = {}  # by another client, not known here yet
         self.hop_limit = 3
         self.preset_name = "LongFast"
+        self.may_be_renumbered = False
         self.metadata = {"firmwareVersion": "2.7.26.abcdef", "hwModel": "HELTEC_V3", "role": "CLIENT"}
 
     @staticmethod
@@ -262,6 +263,16 @@ class FakeClient:
 
     def get_own_node(self) -> dict[str, Any]:
         return {}
+
+    def lora_choices(self) -> dict[str, list[dict[str, Any]]]:
+        presets = ["LONG_FAST", "MEDIUM_FAST"]
+        return {
+            "regions": [
+                {"value": "EU_868", "label": "Europe", "presets": presets, "default_preset": "LONG_FAST"},
+                {"value": "EU_N_868", "label": "Narrow", "presets": ["NARROW_FAST"], "default_preset": "NARROW_FAST"},
+            ],
+            "presets": [{"value": preset, "label": preset} for preset in (*presets, "NARROW_FAST")],
+        }
 
     async def async_get_node_module_config(self) -> dict[str, Any]:
         return {"mqtt": {"enabled": True, "address": "mqtt.example.org"}, "storeForward": {"enabled": False}}
@@ -1673,7 +1684,9 @@ async def test_gateway_details_and_map(hass: HomeAssistant, chat_setup: ChatSetu
     assert roles["ROUTER"]["role_label"] == "Router"
     assert "exceptional" in roles["ROUTER"]["role_description"]
     assert not {"REPEATER", "ROUTER_CLIENT"} & set(roles)  # deprecated
+    assert details["gateway_info"].pop("lora_choices") == FakeClient().lora_choices()
     assert details["gateway_info"] == {
+        "use_preset": True,
         "firmware_version": "2.7.26.abcdef",
         "long_name_max_bytes": 39,
         "short_name_max_bytes": 4,

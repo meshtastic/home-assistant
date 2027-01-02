@@ -14,7 +14,7 @@ from .aiomeshtastic.protobuf import channel_pb2, config_pb2, field_metadata_pb2,
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from google.protobuf.descriptor import Descriptor, FieldDescriptor
+    from google.protobuf.descriptor import Descriptor, EnumDescriptor, FieldDescriptor
 
 _ROLE_ENUM = config_pb2.Config.DeviceConfig.Role.DESCRIPTOR
 
@@ -112,3 +112,13 @@ def device_role_attributes(role: str | None) -> dict[str, Any]:
 def device_roles() -> tuple[str, ...]:
     """Enum names of the roles a node can be given; the firmware replaces the deprecated ones."""
     return tuple(value.name for value in _ROLE_ENUM.values if not value.GetOptions().deprecated)
+
+
+def enum_choices(enum: EnumDescriptor, *, with_deprecated: bool = False) -> list[dict[str, Any]]:
+    """Names and labels of the values of an enum, without the deprecated ones unless asked for."""
+    extension = field_metadata_pb2.enum_value_metadata
+    return [
+        {"value": value.name, "label": value.GetOptions().Extensions[extension].label}
+        for value in enum.values
+        if with_deprecated or not value.GetOptions().deprecated
+    ]

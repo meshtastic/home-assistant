@@ -24,6 +24,7 @@ const STORAGE_KEY = "meshtastic-chat";
 const HISTORY_LIMIT = 200;
 const ERR_CONNECTION_LOST = 3; // of home-assistant-js-websocket
 const TARGET_REFRESH_MS = 120 * 1000;
+const ENTRY_RELOAD_MS = 60 * 1000; // for an entry that is loaded again, with the restart of its node
 const TARGET_RETRY_MS = 10 * 1000;
 const TOOLTIP_DELAY_MS = 350;
 const OFFLINE_TEXT = "The gateway is not connected. History is still available.";
@@ -426,6 +427,32 @@ const prettyEnum = (value) => {
   return text.charAt(0).toUpperCase() + text.slice(1);
 };
 
+// a value that is unknown here is a number, and a text in the form
+const enumText = (value) => String(value ?? "");
+
+const loraRegionOptions = ({ region, lora_choices: { regions } }) => {
+  const current = regions.some(({ value }) => value === region)
+    ? ""
+    : `<option value="${escapeHtml(region ?? "")}" selected>${isSet(region) && region !== "UNSET" ? escapeHtml(region) : "Not set"}</option>`;
+  const options = regions.map(
+    ({ value, label }) => `<option value="${value}" ${value === region ? "selected" : ""}>${escapeHtml(label || value)}</option>`
+  );
+  return current + options.join("");
+};
+
+// `selected` is empty while the node uses a bandwidth and spreading factor of its own instead of a preset
+const loraPresetOptions = (info, region, selected) => {
+  const { regions, presets } = info.lora_choices;
+  const [current, used] = [enumText(info.region), enumText(info.modem_preset)];
+  const choice = regions.find(({ value }) => value === region);
+  const allowed = [...(choice ? choice.presets : presets.map(({ value }) => value))];
+  if (enumText(region) === current && selected === used && !allowed.includes(used)) allowed.unshift(used);
+  const chosen = !selected || allowed.includes(selected) ? selected : choice?.default_preset;
+  const label = (name) => presets.find(({ value }) => value === name)?.label || prettyEnum(name);
+  const custom = selected ? "" : `<option value="" selected>Custom, set in the app</option>`;
+  return custom + allowed.map((name) => `<option value="${escapeHtml(name)}" ${name === chosen ? "selected" : ""}>${escapeHtml(label(name))}</option>`).join("");
+};
+
 // the settings of the connected node that administrators can change, by the name of their command; `fields` is the form,
 // `read` returns the changed values and a line about each for the confirmation, or an error
 const GATEWAY_SETTINGS = {
@@ -480,6 +507,51 @@ const GATEWAY_SETTINGS = {
         lines: [`role: ${isSet(role) ? `${label(role)} → ` : ""}${label(value)}`],
         warning: ["ROUTER", "ROUTER_LATE"].includes(value)
           ? "This role is for nodes in an exceptionally good position. Elsewhere it makes the mesh worse for everyone, see meshtastic.org/blog/choosing-the-right-device-role."
+          : "",
+      };
+    },
+  },
+  lora: {
+    label: "LoRa",
+    icon: "mdi:radio-tower",
+    hint: "The node may restart to apply a region or modem preset.",
+    fields: ({ gateway_info: g }) => `
+      <label>Region
+        <select name="region">${loraRegionOptions(g)}</select>
+      </label>
+      <label>Modem preset
+        <select name="modem_preset">${loraPresetOptions(g, g.region, g.use_preset ? enumText(g.modem_preset) : "")}</select>
+      </label>
+      <label>Hop limit
+        <select name="hop_limit">${[0, 1, 2, 3, 4, 5, 6, 7]
+          .map((hops) => `<option value="${hops}" ${hops === g.hop_limit ? "selected" : ""}>${hops}</option>`)
+          .join("")}</select>
+      </label>`,
+    read: (field, { gateway_info: g }) => {
+      const values = {};
+      const lines = [];
+      const text = (name) => field(name).selectedOptions[0]?.textContent;
+      const region = field("region").value;
+      const preset = field("modem_preset").value;
+      const hops = Number(field("hop_limit").value);
+      if (region !== enumText(g.region)) {
+        values.region = region;
+        lines.push(`region: ${text("region")}`);
+      }
+      if (preset && (preset !== enumText(g.modem_preset) || !g.use_preset)) {
+        values.modem_preset = preset;
+        lines.push(`modem preset: ${text("modem_preset")}`);
+      }
+      const isRadioChanged = lines.length > 0;
+      if (hops !== g.hop_limit) {
+        values.hop_limit = hops;
+        lines.push(`hop limit: ${g.hop_limit} → ${hops}`);
+      }
+      return {
+        values,
+        lines,
+        warning: isRadioChanged
+          ? "The region must be the one you are in. The node only hears nodes with the same region and modem preset, and a frequency slot set in the app goes back to automatic."
           : "",
       };
     },
@@ -642,6 +714,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._loadsStarted = 0;
     this._loadShown = 0;
     this._linkChanges = new Map();
+    this._entryReloads = new Map(); // entry_id -> until when the entry can be missing, as it is loaded again
     this._ignoring = new Set(); // `${entryId}|${num}` while the gateway confirms that it ignores the node, or no longer does
     this._messagesHtml = null;
     this._unsubscribe = null;
@@ -774,10 +847,12 @@ class MeshtasticChatPanel extends HTMLElement {
           gateway.targets_loaded = false;
         }
       }
+      const isKept = this._keepReloadingGateways(gateways);
+      this._followGatewayNumber(gateways);
       this._gateways = gateways;
       this._loadError = null;
       window.clearTimeout(this._retryTimer);
-      if (this.isConnected && gateways.some((g) => g.available && g.targets_loaded === false)) {
+      if (this.isConnected && (isKept || gateways.some((g) => g.available && g.targets_loaded === false))) {
         this._retryTimer = window.setTimeout(() => this._loadGateways(), TARGET_RETRY_MS);
       }
     } catch (err) {
@@ -2673,6 +2748,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._detailsEl.addEventListener("change", (ev) => {
       if (ev.target.matches("select.telemetry-type")) this._telemetryType = ev.target.value;
       if (ev.target.matches("select[name=role]")) this._showRoleHint(ev.target.form);
+      if (ev.target.matches("select[name=region]")) this._limitPresets(ev.target.form);
       if (ev.target.matches("select[name=key]")) {
         const custom = this._formField(ev.target.form, "custom_key");
         custom.hidden = ev.target.value !== "custom";
@@ -3288,6 +3364,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (settingsForm && settingsDraft && previousSettings.dataset.settings === settingsForm.dataset.settings) {
       this._restoreChannelFormDraft(settingsForm, settingsDraft);
       this._showRoleHint(settingsForm);
+      this._limitPresets(settingsForm, settingsDraft.fields.modem_preset);
       this._restoreFocus(settingsForm, typing);
       el.querySelector(".details-body").scrollTop = scrolled;
     }
@@ -3345,6 +3422,14 @@ class MeshtasticChatPanel extends HTMLElement {
     form.querySelectorAll("[data-role]").forEach((hint) => (hint.hidden = hint.dataset.role !== role));
   }
 
+  // the modem presets the chosen region allows; one it does not allow gives way to the region's default
+  _limitPresets(form, preset = this._formField(form, "modem_preset")?.value) {
+    const info = this._details?.data?.gateway_info;
+    const region = this._formField(form, "region")?.value;
+    if (!info || !isSet(region)) return;
+    this._formField(form, "modem_preset").innerHTML = loraPresetOptions(info, region, preset);
+  }
+
   _editSettings(name) {
     if (!this._details || this._details.busy) return;
     Object.assign(this._details, { editing: name || null, failure: null });
@@ -3367,6 +3452,7 @@ class MeshtasticChatPanel extends HTMLElement {
     // eslint-disable-next-line no-alert
     if (!window.confirm(warning ? `${prompt}\n\n${warning}` : prompt)) return;
     Object.assign(details, { busy: "settings", failure: null });
+    if (values.region) this._entryReloads.set(gateway.entry_id, Infinity);
     this._outdateGatewayDetails(gateway.entry_id);
     this._renderDetails();
     try {
@@ -3380,6 +3466,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (this._details === details) await this._readDetails(details).catch(() => {}); // stays outdated, read again later
     await this._loadGateways({ keepOnError: true });
     details.busy = null;
+    if (values.region) this._entryReloads.set(gateway.entry_id, Date.now() + ENTRY_RELOAD_MS);
     if (this._details === details) this._renderDetails();
     else if (details.failure) {
       // the pane was closed, opened again or shows something else meanwhile
@@ -3396,6 +3483,26 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!gateway || !details || details.entryId !== entryId || details.kind !== "node" || details.id !== gateway.gateway.num) return;
     details.outdated = true;
     details.reads += 1; // the answer to a read still under way does not count
+  }
+
+  // The first region loads the entry again, and it is not listed meanwhile. Its gateway stays, as offline.
+  _keepReloadingGateways(gateways) {
+    let isKept = false;
+    this._gateways.forEach((gateway, index) => {
+      if (!(Date.now() < this._entryReloads.get(gateway.entry_id)) || gateways.some((g) => g.entry_id === gateway.entry_id)) return;
+      gateways.splice(index, 0, Object.assign(gateway, { available: false, targets_loaded: false }));
+      isKept = true;
+    });
+    return isKept;
+  }
+
+  // the first region gives a node with firmware 2.8 another number; its open pane goes on with that one
+  _followGatewayNumber(gateways) {
+    const details = this._details;
+    const number = (list) => list.find((g) => g.entry_id === details?.entryId)?.gateway.num;
+    const [before, now] = [number(this._gateways), number(gateways)];
+    if (details?.kind !== "node" || details.id !== before || !isSet(now) || now === before) return;
+    Object.assign(details, { id: now, outdated: true, reads: details.reads + 1 });
   }
 
   // reads what the pane shows; of overlapping reads only the last one counts
