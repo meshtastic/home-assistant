@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, patch
 
@@ -24,14 +25,17 @@ if TYPE_CHECKING:
     from pytest_homeassistant.common import MockConfigEntry
 
 B_NUM = 0x33333333
+C_NUM = 0x44444444
+
+Gateways = dict[int, "tuple[MockConfigEntry, FakeClient]"]
 
 
-@pytest.fixture
-async def gateways(hass: HomeAssistant) -> AsyncIterator[dict[int, tuple[MockConfigEntry, FakeClient]]]:
-    nodes = {GATEWAY_NUM: make_node(GATEWAY_NUM, "Gateway A"), B_NUM: make_node(B_NUM, "Gateway B")}
+@asynccontextmanager
+async def _gateways(hass: HomeAssistant, order: list[int]) -> AsyncIterator[Gateways]:
+    nodes = {num: make_node(num, f"Gateway {num}") for num in order}
     selected = [{"id": num, "name": f"Gateway {num}"} for num in nodes]
     result = {}
-    for num in nodes:
+    for num in order:
         client = FakeClient(nodes, num)
         client.send_text = AsyncMock(return_value=True)
         entry = make_entry({CONF_OPTION_FILTER_NODES: selected}, unique_id=str(num))
@@ -44,10 +48,17 @@ async def gateways(hass: HomeAssistant) -> AsyncIterator[dict[int, tuple[MockCon
         ),
         patch("custom_components.meshtastic.fetch_meshtastic_hardware_names", AsyncMock(return_value={})),
     ):
-        for entry, _ in result.values():
+        for num in order:
+            entry = result[num][0]
             entry.add_to_hass(hass)
             assert await hass.config_entries.async_setup(entry.entry_id)
             await hass.async_block_till_done()
+        yield result
+
+
+@pytest.fixture
+async def gateways(hass: HomeAssistant) -> AsyncIterator[Gateways]:
+    async with _gateways(hass, [GATEWAY_NUM, B_NUM]) as result:
         yield result
 
 
@@ -70,12 +81,36 @@ async def test_the_gateway_that_lists_the_device_sends_to_it(
     gateways[receiver][1].send_text.assert_not_awaited()
 
 
-async def test_a_gateway_still_refuses_its_own_device(
-    hass: HomeAssistant, gateways: dict[int, tuple[MockConfigEntry, FakeClient]]
+@pytest.mark.parametrize("order", [[GATEWAY_NUM, B_NUM], [B_NUM, GATEWAY_NUM]])
+@pytest.mark.parametrize("receiver", [GATEWAY_NUM, B_NUM])
+async def test_the_other_gateway_sends_to_a_gateways_own_device(
+    hass: HomeAssistant, order: list[int], receiver: int
 ) -> None:
-    entry, client = gateways[GATEWAY_NUM]
-    with pytest.raises(ServiceValidationError) as raised:
-        await _send(hass, entry, GATEWAY_NUM)
+    sender = B_NUM if receiver == GATEWAY_NUM else GATEWAY_NUM
+    async with _gateways(hass, order) as gateways:
+        entry, _ = gateways[receiver]
+        await _send(hass, entry, receiver)
 
-    assert raised.value.translation_key == "direct_message_to_self"
-    client.send_text.assert_not_awaited()
+        assert gateways[sender][1].send_text.await_args.kwargs["destination_id"] == receiver
+        gateways[receiver][1].send_text.assert_not_awaited()
+
+
+async def test_a_single_gateway_still_refuses_its_own_device(hass: HomeAssistant) -> None:
+    async with _gateways(hass, [GATEWAY_NUM]) as gateways:
+        entry, client = gateways[GATEWAY_NUM]
+        with pytest.raises(ServiceValidationError) as raised:
+            await _send(hass, entry, GATEWAY_NUM)
+
+        assert raised.value.translation_key == "direct_message_to_self"
+        client.send_text.assert_not_awaited()
+
+
+async def test_choosing_between_two_senders_is_left_to_the_user(hass: HomeAssistant) -> None:
+    async with _gateways(hass, [GATEWAY_NUM, B_NUM, C_NUM]) as gateways:
+        entry, _ = gateways[GATEWAY_NUM]
+        with pytest.raises(ServiceValidationError) as raised:
+            await _send(hass, entry, GATEWAY_NUM)
+
+        assert raised.value.translation_key == "direct_message_choose_sender"
+        for _, client in gateways.values():
+            client.send_text.assert_not_awaited()

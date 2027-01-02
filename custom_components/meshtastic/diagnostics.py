@@ -13,6 +13,7 @@ from homeassistant.components.diagnostics import async_redact_data
 from .aiomeshtastic.protobuf import __version__ as PROTOBUF_VERSION  # noqa: N812
 from .const import (
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
+    CONF_CONNECTION_BLUETOOTH_PIN,
     CONF_CONNECTION_SERIAL_PORT,
     CONF_CONNECTION_TCP_HOST,
     CONF_GATEWAY_PUBLIC_KEY,
@@ -20,6 +21,7 @@ from .const import (
     CONF_OPTION_TCP_PROXY,
     CONF_OPTION_TCP_PROXY_ENABLE,
     CONF_OPTION_TCP_PROXY_ENABLE_DEFAULT,
+    CONF_OPTION_TCP_PROXY_PASSWORD,
     CONF_OPTION_TCP_PROXY_PORT,
     CONF_OPTION_TCP_PROXY_PORT_DEFAULT,
     CONF_OPTION_WEB_CLIENT,
@@ -42,8 +44,10 @@ TO_REDACT = set(sensitive_json_names()) | {
     # entry data and options
     CONF_CONNECTION_TCP_HOST,
     CONF_CONNECTION_BLUETOOTH_ADDRESS,
+    CONF_CONNECTION_BLUETOOTH_PIN,
     CONF_CONNECTION_SERIAL_PORT,
     CONF_GATEWAY_PUBLIC_KEY,
+    CONF_OPTION_TCP_PROXY_PASSWORD,
     "public_key",
     "title",
     # public keys: Security config, User and the selected-node options
@@ -108,6 +112,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: Meshtas
             # stored value stays verbatim in config_entry.options above
             "port": entry.options.get(CONF_OPTION_TCP_PROXY, {}).get(CONF_OPTION_TCP_PROXY_PORT)
             or CONF_OPTION_TCP_PROXY_PORT_DEFAULT,
+            "password_set": bool(entry.options.get(CONF_OPTION_TCP_PROXY, {}).get(CONF_OPTION_TCP_PROXY_PASSWORD)),
         },
         "web_client": {
             "enabled": entry.options.get(CONF_OPTION_WEB_CLIENT, {}).get(

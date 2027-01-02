@@ -271,7 +271,8 @@ async def test_a_text_the_radio_did_not_take_does_not_hold_up_the_next(
 
     with monkeypatch.context() as patch:
         patch.setattr(radio, "_send_packet", fail)
-        await interface.send_text_message("1")
+        with pytest.raises(MeshtasticError):
+            await interface.send_text_message("1")
 
     await asyncio.wait_for(interface.send_text_message("2"), timeout=5)
 
@@ -391,14 +392,16 @@ async def test_a_text_behind_others_does_not_run_out_of_time(
 ) -> None:
     turn = asyncio.Lock()
 
-    async def send_text_message(*_args: Any, **_kwargs: Any) -> None:
+    async def send_text_message(*_args: Any, **_kwargs: Any) -> Any:
         async with turn:
             await asyncio.sleep(INTERVAL)
+        return SimpleNamespace(app_payload=None)
 
     monkeypatch.setattr(api, "TEXT_MESSAGE_INTERVAL", INTERVAL, raising=False)
     monkeypatch.setattr(api, "SEND_TEXT_TIMEOUT", INTERVAL * 2, raising=False)
+    monkeypatch.setattr(api, "CHAT_ACK_TIMEOUT", INTERVAL * 2)
     client = MeshtasticApiClient.__new__(MeshtasticApiClient)
-    client._interface = SimpleNamespace(send_text_message=send_text_message)
+    client._interface = SimpleNamespace(send_text_message=send_text_message, generate_packet_id=lambda: 1)
 
     results = await asyncio.gather(*(client.send_text(str(n), want_ack=want_ack) for n in range(6)))
 
