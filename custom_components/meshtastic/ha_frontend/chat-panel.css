@@ -252,9 +252,9 @@ button { font: inherit; color: inherit; }
 .ignore-mark[role=button]:hover, .ignore-mark[role=button]:focus-visible { opacity: 1; background: var(--secondary-background-color); outline: none; }
 .item:hover .star, .item:focus-within .star, .item:hover .ignore-mark, .item:focus-within .ignore-mark, .star.large { opacity: 1; }
 .star.large, .star.large[role=button] { --mdc-icon-size: 24px; padding: 8px; margin: 0; }
-/* a touch screen has no hover to reveal the marks, and needs more than the icon to hit */
+/* a touch screen has no hover to reveal the marks, and needs more than the icon to hit; the margins leave a gap between two marks */
 @media (hover: none) { .star, .ignore-mark { opacity: 0.7; } .star.on, .ignore-mark.on { opacity: 1; } }
-@media (pointer: coarse) { .item .star[role=button], .item .ignore-mark[role=button] { --mdc-icon-size: 20px; padding: 8px; margin: -8px -4px; } }
+@media (pointer: coarse) { .item .star[role=button], .item .ignore-mark[role=button] { --mdc-icon-size: 20px; padding: 8px; margin: -8px -2px; } }
 
 .avatar {
   width: 40px;
