@@ -629,6 +629,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._partial = new Set(); // the same for those whose newest messages are up to date, but not all older ones
     this._subscription = null; // tells the live updates of this subscription from those of an earlier one
     this._arrived = null; // id -> subscription of the messages received while one is being sent
+    this._shownError = null; // what the last _showError returned
     this._unconfirmed = new Map(); // `${entryId}|${conversation}` -> the message whose sending lost the connection
     this._reloads = new Map(); // `${entryId}|${conversation}` -> updates received during its latest reload
     this._filter = "";
@@ -1089,8 +1090,11 @@ class MeshtasticChatPanel extends HTMLElement {
   }
 
   _isThreadVisible() {
-    if (this._mapView || !this.isConnected) return false;
-    return !this._narrow || (this._showThread && !this._details);
+    return this.isConnected && this._isThreadInLayout();
+  }
+
+  _isThreadInLayout() {
+    return !this._mapView && (!this._narrow || (this._showThread && !this._details));
   }
 
   _language() {
@@ -1272,9 +1276,9 @@ class MeshtasticChatPanel extends HTMLElement {
       if (cached && stillOpen) this._renderMessages({ stickToBottom: true });
       this._clearSent(sending);
     } catch (err) {
-      this._showError(errorText(err));
+      const error = this._showError(errorText(err));
       if ((err?.error?.code ?? err?.code) === ERR_CONNECTION_LOST) {
-        this._unconfirmed.set(key, sending);
+        this._unconfirmed.set(key, { ...sending, error });
         this._settleUnconfirmed(key);
       }
       if (err && err.code === "channel_changed") this._loadGateways();
@@ -1313,7 +1317,7 @@ class MeshtasticChatPanel extends HTMLElement {
     if (!later.some((m) => m.direction === "out" && m.text === lost.text && (m.sent_by ?? null) === user)) return;
     this._unconfirmed.delete(key);
     this._clearSent(lost);
-    if (key === `${this._entryId}|${this._conversation}`) this._errorEl.hidden = true;
+    if (this._shownError === lost.error) lost.error.el.hidden = true; // an error of something else stays
     this._updateComposer();
   }
 
@@ -1524,6 +1528,7 @@ class MeshtasticChatPanel extends HTMLElement {
       busy: null,
       results: {},
     };
+    this._detailsErrorEl = null;
     this._applyLayout();
     this._renderDetails();
     const name = this._detailsEl.querySelector("input[name=name]");
@@ -2067,6 +2072,7 @@ class MeshtasticChatPanel extends HTMLElement {
       details.results = previous.results;
     }
     this._details = details;
+    this._detailsErrorEl = null;
     this._applyLayout();
     this._renderDetails();
     this._renderList();
@@ -2084,6 +2090,7 @@ class MeshtasticChatPanel extends HTMLElement {
   _closeDetails({ render = true } = {}) {
     if (!this._details) return;
     this._details = null;
+    this._detailsErrorEl = null;
     this._unmountMap();
     if (render) {
       this._applyLayout();
@@ -2130,14 +2137,41 @@ class MeshtasticChatPanel extends HTMLElement {
   }
 
   _showError(message) {
-    const target = this._details && this._detailsErrorEl ? this._detailsErrorEl : this._errorEl;
-    for (const element of [this._errorEl, this._detailsErrorEl]) if (element) element.hidden = true; // one message at a time
-    target.textContent = message;
-    target.hidden = false;
+    if (this._shownError) this._shownError.el.hidden = true;
+    // one for each call, so an error can be told from a later one with the same text
+    const error = { el: this._errorTarget() };
+    this._shownError = error;
+    error.el.textContent = message;
+    error.el.hidden = false;
     window.clearTimeout(this._errorTimer);
     this._errorTimer = window.setTimeout(() => {
-      target.hidden = true;
+      error.el.hidden = true;
     }, 8000);
+    return error;
+  }
+
+  // the error line of a pane that is visible now, or once the panel is shown again
+  _errorTarget() {
+    if (this._details && this._detailsErrorEl) return this._detailsErrorEl;
+    if (this._isThreadInLayout()) return this._errorEl;
+    // without the conversation there is the list, except on phones while the map is open
+    return this._narrow && this._mapView ? this._mapErrorEl : this._listErrorEl;
+  }
+
+  // The pane with the error can be hidden before the time of the error is up. Details that are rendered again drop their
+  // own error, but not one that was moved there. When nobody did anything, as after a reconnect, they keep both.
+  _moveError({ keepError = false } = {}) {
+    const error = this._shownError;
+    if (!error || error.el.hidden) return;
+    const isInPanel = this.shadowRoot.contains(error.el); // not when its details were drawn again
+    if (!isInPanel && !error.isMoved && !keepError) return;
+    const target = this._errorTarget();
+    if (target === error.el) return;
+    target.textContent = error.el.textContent;
+    target.hidden = false;
+    if (isInPanel) error.isMoved = true; // it comes from another pane
+    error.el.hidden = true;
+    error.el = target;
   }
 
   // keep the text box of each conversation apart, so a message can't end up in another one
@@ -2395,6 +2429,7 @@ class MeshtasticChatPanel extends HTMLElement {
             <input type="search" placeholder="Search channels and nodes" aria-label="Search channels and nodes" />
           </div>
           <nav class="conversations" aria-label="Conversations"></nav>
+          <div class="error" role="alert" hidden></div>
         </aside>
         <main class="thread">
           <header class="thread-header"></header>
@@ -2438,6 +2473,7 @@ class MeshtasticChatPanel extends HTMLElement {
         </main>
         <section class="fullmap" aria-label="Map of the mesh" hidden></section>
         <aside class="details" aria-label="Details" hidden></aside>
+        <div class="error map-error" role="alert" hidden></div>
       </div>
       <div class="tooltip" role="tooltip" hidden></div>
     `;
@@ -2451,7 +2487,9 @@ class MeshtasticChatPanel extends HTMLElement {
     this._listEl = root.querySelector(".conversations");
     this._headerEl = root.querySelector(".thread-header");
     this._messagesEl = root.querySelector(".messages");
-    this._errorEl = root.querySelector(".error");
+    this._errorEl = root.querySelector(".thread .error");
+    this._listErrorEl = root.querySelector(".sidebar .error");
+    this._mapErrorEl = root.querySelector(".map-error");
     this._detailsEl = root.querySelector(".details");
     this._fullMapEl = root.querySelector(".fullmap");
     this._detailsErrorEl = null;
@@ -2703,6 +2741,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._layoutEl.classList.toggle("show-thread", !!this._showThread);
     this._layoutEl.classList.toggle("show-details", !!this._details);
     this._layoutEl.classList.toggle("show-map", !!this._mapView);
+    this._moveError();
     this._autoGrow();
   }
 
@@ -2711,7 +2750,7 @@ class MeshtasticChatPanel extends HTMLElement {
     this._renderGatewaySelect();
     this._renderList();
     this._renderThread({ keepScroll });
-    this._renderDetails();
+    this._renderDetails({ keepError: true });
   }
 
   _renderGatewaySelect() {
@@ -3148,7 +3187,7 @@ class MeshtasticChatPanel extends HTMLElement {
 
   // ---------- details pane ----------
 
-  _renderDetails() {
+  _renderDetails({ keepError = false } = {}) {
     const el = this._detailsEl;
     if (!el) return;
     const details = this._details;
@@ -3229,7 +3268,9 @@ class MeshtasticChatPanel extends HTMLElement {
       <div class="error" role="alert" hidden></div>
       <div class="details-body">${body}</div>
     `;
+    const isOwnError = !!this._shownError && this._shownError.el === this._detailsErrorEl;
     this._detailsErrorEl = el.querySelector(".error");
+    this._moveError({ keepError: keepError && isOwnError });
     const form = el.querySelector("form.channel-form");
     if (form && draft && draft.index === form.dataset.index) this._restoreChannelFormDraft(form, draft);
     else if (form && details.draft) {
@@ -3373,9 +3414,7 @@ class MeshtasticChatPanel extends HTMLElement {
       return;
     }
     if (this._details !== details || details.outdated) return;
-    const error = this._detailsErrorEl && !this._detailsErrorEl.hidden ? this._detailsErrorEl.textContent : null;
-    this._renderDetails();
-    if (error) this._showError(error);
+    this._renderDetails({ keepError: true });
   }
 
   _nodeDetailsBody(node, details) {

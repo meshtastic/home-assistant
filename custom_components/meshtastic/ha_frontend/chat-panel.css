@@ -175,6 +175,7 @@ button { font: inherit; color: inherit; }
   font: inherit;
 }
 .conversations { flex: 1; overflow-y: auto; padding-bottom: 12px; }
+.sidebar .error { margin-top: 8px; }
 .conversations h2 {
   font-variant-numeric: tabular-nums;
   padding-top: 12px;
@@ -658,6 +659,8 @@ a.chip-button { text-decoration: none; color: inherit; }
 .layout.narrow.show-map .sidebar { display: none; }
 .layout.narrow.show-map .fullmap { display: block; }
 .layout.narrow.show-map.show-details .fullmap { display: none; }
+/* outside the map, which is rendered again while it is open */
+.map-error { position: absolute; left: 0; right: 0; bottom: 16px; z-index: 2; }
 
 .map-probe { position: absolute; left: -9999px; top: 0; width: 200px; height: 100px; visibility: hidden; }
 
