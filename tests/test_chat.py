@@ -462,6 +462,31 @@ async def test_live_update_clears_latest_incoming_when_history_trims_it(hass: Ho
         await async_unload_chat(hass, entry)
 
 
+async def test_live_update_reports_the_stored_count(hass: HomeAssistant) -> None:
+    # a browser reconnecting after the history limit was raised still holds the old
+    # limit, so the update must carry the stored count for the panel to use as-is
+    # instead of capping its estimate and hiding older messages
+    client = FakeClient()
+    entry = _make_entry(hass, client, history_size=500)
+    chat = await async_setup_chat(hass, entry)
+    updates: list[dict[str, Any]] = []
+    remove = async_dispatcher_connect(hass, SIGNAL_CHAT_UPDATE, updates.append)
+    try:
+        for i in range(250):
+            await chat.async_send("channel:1", f"reply {i}")
+        await hass.async_block_till_done()
+        assert updates[-1]["count"] == 250
+        assert chat.summaries()["channel:1"]["count"] == 250
+
+        _fire_text(hass, entry, channel=1, message_id=40, text="again")
+        await hass.async_block_till_done()
+        assert updates[-1]["count"] == 251
+        assert updates[-1]["last_in_ts"] == chat.history("channel:1")[-1]["ts"]
+    finally:
+        remove()
+        await async_unload_chat(hass, entry)
+
+
 @pytest.mark.parametrize(
     ("conversation", "ack", "expected_status", "expected_to", "expected_channel"),
     [

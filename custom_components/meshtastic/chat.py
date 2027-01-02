@@ -497,6 +497,7 @@ class MeshtasticChat:
                 "kind": kind,
                 "conversation": conversation,
                 "message": dict(message),
+                "count": len(self._conversations.get(conversation, [])),
                 "last_in_ts": self._last_in_ts(conversation),
             },
         )
